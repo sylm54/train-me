@@ -34,8 +34,10 @@
  * compact inline cards at the position the agent called them, batching
  * consecutive calls into one cursory line ("Read 4 files · Wrote 3 files ·
  * Checked files"); `ask_question` keeps a full Q&A card (it's conversation)
- * and `spawn_agent` gets its own live subagent card. Reasoning shows only
- * while it's the live phase, never after. Exact inputs/outputs are mirrored
+ * and `spawn_agent` gets its own live subagent card. Reasoning renders as a
+ * duration-only "Thinking…" / "Thought for Xs" card at its position — the
+ * thinking TEXT is never shown in the app; the transcript (.jsonl) is its
+ * backup. Exact inputs/outputs are mirrored
  * to the browser console by the agent runtime. A status bar surfaces the
  * context meter, a session cache-hit rate, the money spent so far
  * (OpenRouter), and high-level subagent activity.
@@ -323,8 +325,8 @@ function ChatViewInner({
               (p.type !== "text" || !((p as { text?: string }).text ?? "").trim()) &&
               !p.type.startsWith("tool-"),
           );
-        // An empty assistant message carries only reasoning (stripped from the
-        // stream) or nothing at all.
+        // An empty assistant message carries only reasoning (the model
+        // thought but never answered) or nothing at all.
         const isEmpty = lastIsUser || (lastAssistantEmpty && messages.length >= 1);
         setEmptyResponse(isEmpty);
         // Completion chime (Settings → Chat toggle): audible "the agent is
@@ -1685,7 +1687,9 @@ const STREAM_STALL_WARN_MS = 10_000;
  * What the main-agent stream is observably doing right now:
  *  - "connecting": request sent, not a single token back yet.
  *  - "thinking":   the trailing activity is reasoning — silence here is
- *                  most likely the model working, not a dead stream.
+ *                  most likely the model working, not a dead stream. The
+ *                  inline ThinkingCard in the transcript renders this
+ *                  phase; the progress row stays empty for it.
  *  - "active":     text/tool output is streaming.
  */
 type StreamPhase = "connecting" | "thinking" | "active";
@@ -1756,22 +1760,10 @@ function StreamPhaseRow({
   }
 
   if (phase === "thinking") {
-    return (
-      <div className="flex items-center gap-2 text-xs text-[var(--color-muted-foreground)] pl-1">
-        <Brain
-          size={13}
-          className="shrink-0 text-[var(--color-pink-500)] animate-[pulse-subtle_2s_ease-in-out_infinite]"
-        />
-        <span>Thinking…</span>
-        {/* Reasoning can pause between batches, so a quiet heartbeat here is
-            informational, not a warning. */}
-        {stalled && (
-          <span className="tabular-nums opacity-50 shrink-0">
-            · no tokens for {formatElapsed(stallSecs)}
-          </span>
-        )}
-      </div>
-    );
+    // The transcript's ThinkingCard owns this phase (with the live elapsed
+    // counter); a quiet row here would just duplicate it. Returning null
+    // also keeps reasoning silences from ever reading as a stall.
+    return null;
   }
 
   // "active": text/tool output was streaming. Silence this long after
@@ -1851,14 +1843,83 @@ function SubagentProgressIndicator({
 
 // ── Per-message rendering: inline cards, no collapsible ───────────────
 
+// ── Thinking card (reasoning, duration-only) ─────────────────────────
+
+/**
+ * Live "thinking" clock, keyed per reasoning part (`"<messageId>#<index>"`).
+ * Reasoning stream chunks carry no timestamps (the SDK's chunk schema is
+ * strict), so the UI measures the span itself while a part streams; once a
+ * chat is reloaded from disk the part instead carries the backend-measured
+ * `startTimeMs`/`endTimeMs`, which take precedence.
+ */
+const thinkingClock = new Map<string, { startedAt: number; measuredMs?: number }>();
+
+/**
+ * Inline card for a reasoning part: "Thinking…" with a live elapsed counter
+ * while the part streams, freezing to "Thought for Xs" when it ends. The
+ * thinking TEXT is never rendered — the .jsonl transcript is its backup.
+ */
+function ThinkingCard({
+  part,
+  clockKey,
+  now,
+}: {
+  part: UIMessage["parts"][number];
+  clockKey: string;
+  now: number;
+}) {
+  const streaming = (part as { state?: string }).state === "streaming";
+  let clock = thinkingClock.get(clockKey);
+  if (streaming) {
+    if (!clock) {
+      clock = { startedAt: Date.now() };
+      thinkingClock.set(clockKey, clock);
+    }
+    const secs = Math.max(0, Math.round((now - clock.startedAt) / 1000));
+    return (
+      <ToolCard status="running">
+        <Brain
+          size={13}
+          className="shrink-0 text-[var(--color-pink-500)] animate-[pulse-subtle_2s_ease-in-out_infinite]"
+        />
+        <span>Thinking…</span>
+        <span className="tabular-nums opacity-50 shrink-0">
+          {formatElapsed(secs)}
+        </span>
+      </ToolCard>
+    );
+  }
+
+  // Done: freeze the live-measured span once (in-session); a reloaded chat
+  // reads the backend-measured span off the part instead.
+  if (clock && clock.measuredMs === undefined) {
+    clock.measuredMs = Math.max(0, Date.now() - clock.startedAt);
+  }
+  const startMs = (part as { startTimeMs?: number }).startTimeMs;
+  const endMs = (part as { endTimeMs?: number }).endTimeMs;
+  const ms =
+    startMs != null && endMs != null && endMs >= startMs
+      ? endMs - startMs
+      : clock?.measuredMs;
+  return (
+    <ToolCard status="done">
+      <Brain size={13} className="shrink-0 text-[var(--color-pink-500)]" />
+      <span>
+        {ms != null ? `Thought for ${formatElapsed(Math.round(ms / 1000))}` : "Thought"}
+      </span>
+    </ToolCard>
+  );
+}
+
 /**
  * Render the parts of a message in place: text streams as markdown, and
  * every tool call renders as a compact card at the position the agent called
  * it — never collapsed to a bottom expandable. Consecutive tool calls batch
  * into ONE cursory card ("Read 4 files · Wrote 3 files · Checked files");
  * `ask_question` keeps its full Q&A card (it's conversation, not internals)
- * and `spawn_agent` gets its own live subagent card. Reasoning renders
- * nothing once finished — live thinking shows in the progress row.
+ * and `spawn_agent` gets its own live subagent card. Reasoning renders as a
+ * duration-only ThinkingCard at its position — the thinking text itself is
+ * never shown in the app (the .jsonl transcript keeps it).
  */
 function ActivityParts({
   message,
@@ -1920,9 +1981,17 @@ function ActivityParts({
         />,
       );
     } else if (part.type === "reasoning") {
-      // Reasoning renders nothing — finished thinking is noise, and live
-      // thinking shows in the progress row. It also never breaks a tool
-      // batch (thinking between calls stays part of the same run).
+      // Duration-only card (content stays backup-only). Breaks a tool run
+      // like any other visible part so cards read in stream order.
+      flushBatch();
+      children.push(
+        <ThinkingCard
+          key={`thinking-${message.id}-${i}`}
+          part={part}
+          clockKey={`${message.id}#${i}`}
+          now={now}
+        />,
+      );
     } else if (part.type.startsWith("tool-")) {
       batch.push(part);
     }

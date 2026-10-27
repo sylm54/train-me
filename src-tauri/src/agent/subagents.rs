@@ -326,6 +326,11 @@ async fn run_copy(
                     s.1.push_str(delta);
                     s.0.push_str(delta);
                 }
+                StepEvent::Reasoning(_) => {
+                    // Subagent thinking is not surfaced anywhere (the main
+                    // chat's transcript is the only reasoning backup); the
+                    // shared stream_step already logs a debug preview.
+                }
                 StepEvent::ToolCall(call) => {
                     // Flush + log any pending text, then DISCARD the
                     // accumulated text — it was inter-step thinking, not the

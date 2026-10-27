@@ -10,10 +10,18 @@
 //!   text-start            { type, id }
 //!   text-delta            { type, id, delta }
 //!   text-end              { type, id }
+//!   reasoning-start       { type, id }
+//!   reasoning-delta       { type, id, delta }
+//!   reasoning-end         { type, id }
 //!   tool-input-available  { type, toolCallId, toolName, input }
 //!   tool-output-available { type, toolCallId, output }
 //!   start-step / finish-step / start { messageId } / finish { finishReason }
 //!   error { errorText }   abort {}
+//!
+//! Reasoning streams like text (the UI renders a duration-only card; the
+//! content lands in the persisted transcript). A reasoning part closes
+//! before a text part or tool call opens — the models that reason emit it
+//! strictly before the answer, so the state machine enforces that order.
 //!
 //! The sequencer is a small state machine that mints ids and enforces the
 //! processor's documented invariants (text-delta requires an open
@@ -41,6 +49,10 @@ pub struct RunStream {
     next_text: usize,
     /// Currently open text part id, if any (text-start sent, no text-end).
     open_text: Option<String>,
+    /// Monotonic counter for reasoning part ids (`r0`, `r1`, …).
+    next_reasoning: usize,
+    /// Currently open reasoning part id, if any.
+    open_reasoning: Option<String>,
     /// Tool calls whose input was announced but whose output hasn't been.
     /// Maps toolCallId → toolName.
     pending_outputs: HashMap<String, String>,
@@ -55,6 +67,8 @@ impl RunStream {
             message_id: message_id.into(),
             next_text: 0,
             open_text: None,
+            next_reasoning: 0,
+            open_reasoning: None,
             pending_outputs: HashMap::new(),
             started: false,
             step_open: false,
@@ -86,9 +100,51 @@ impl RunStream {
         if let Some(end) = self.close_text() {
             out.push(end);
         }
+        if let Some(end) = self.close_reasoning() {
+            out.push(end);
+        }
         self.step_open = true;
         out.push(json!({ "type": "start-step" }));
         out
+    }
+
+    /// Stream one reasoning delta. Opens a reasoning part lazily on the
+    /// first delta of a run of reasoning (closing any open text part —
+    /// the models that reason emit it strictly before/after text runs).
+    /// Empty deltas are dropped.
+    pub fn reasoning_delta(&mut self, delta: &str) -> Vec<Value> {
+        assert!(self.started, "reasoning before start");
+        assert!(!self.finished, "reasoning after finish");
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.open_reasoning.is_none() {
+            if let Some(end) = self.close_text() {
+                out.push(end);
+            }
+            let id = format!("r{}", self.next_reasoning);
+            self.next_reasoning += 1;
+            self.open_reasoning = Some(id.clone());
+            out.push(json!({ "type": "reasoning-start", "id": id }));
+        }
+        let id = self.open_reasoning.clone().expect("just opened");
+        out.push(json!({ "type": "reasoning-delta", "id": id, "delta": delta }));
+        out
+    }
+
+    /// Close the open reasoning part (`reasoning-end`), if one is open.
+    /// Idempotent.
+    pub fn end_reasoning(&mut self) -> Vec<Value> {
+        match self.close_reasoning() {
+            Some(v) => vec![v],
+            None => Vec::new(),
+        }
+    }
+
+    fn close_reasoning(&mut self) -> Option<Value> {
+        let id = self.open_reasoning.take()?;
+        Some(json!({ "type": "reasoning-end", "id": id }))
     }
 
     /// Stream one text delta. Opens a text part lazily on the first delta
@@ -104,6 +160,10 @@ impl RunStream {
         let id = match &self.open_text {
             Some(id) => id.clone(),
             None => {
+                // Reasoning preceding the answer closes before text opens.
+                if let Some(end) = self.close_reasoning() {
+                    out.push(end);
+                }
                 let id = format!("t{}", self.next_text);
                 self.next_text += 1;
                 self.open_text = Some(id.clone());
@@ -143,6 +203,9 @@ impl RunStream {
             .insert(call_id.to_string(), tool_name.to_string());
         let mut out = Vec::new();
         if let Some(end) = self.close_text() {
+            out.push(end);
+        }
+        if let Some(end) = self.close_reasoning() {
             out.push(end);
         }
         out.push(json!({
@@ -194,6 +257,9 @@ impl RunStream {
         if let Some(end) = self.close_text() {
             out.push(end);
         }
+        if let Some(end) = self.close_reasoning() {
+            out.push(end);
+        }
         self.step_open = false;
         out.push(json!({ "type": "finish-step" }));
         out
@@ -235,6 +301,8 @@ impl RunStream {
 pub fn validate_sequence(parts: &[Value]) -> Result<(), String> {
     let mut open_text: Option<String> = None;
     let mut seen_text_ids: std::collections::HashSet<String> = Default::default();
+    let mut open_reasoning: Option<String> = None;
+    let mut seen_reasoning_ids: std::collections::HashSet<String> = Default::default();
     let mut tool_input_ids: std::collections::HashSet<String> = Default::default();
     let mut tool_output_ids: std::collections::HashSet<String> = Default::default();
     let mut started = false;
@@ -268,6 +336,9 @@ pub fn validate_sequence(parts: &[Value]) -> Result<(), String> {
                 }
                 if open_text.is_some() {
                     return Err("text part left open across finish-step".into());
+                }
+                if open_reasoning.is_some() {
+                    return Err("reasoning part left open across finish-step".into());
                 }
                 step_open = false;
             }
@@ -305,6 +376,36 @@ pub fn validate_sequence(parts: &[Value]) -> Result<(), String> {
                     return Err(format!("text-end for non-open text part {id}"));
                 }
                 open_text = None;
+            }
+            "reasoning-start" => {
+                let id = part["id"].as_str().unwrap_or_default().to_string();
+                if open_reasoning.is_some() {
+                    return Err("reasoning-start inside open reasoning part".into());
+                }
+                if !seen_reasoning_ids.insert(id.clone()) {
+                    return Err(format!("duplicate reasoning id {id}"));
+                }
+                open_reasoning = Some(id);
+            }
+            "reasoning-delta" => {
+                let id = part["id"].as_str().unwrap_or_default().to_string();
+                if open_reasoning.as_deref() != Some(id.as_str()) {
+                    return Err(format!(
+                        "reasoning-delta for non-open reasoning part {id}"
+                    ));
+                }
+                if part["delta"].as_str().is_none() {
+                    return Err("reasoning-delta missing delta".into());
+                }
+            }
+            "reasoning-end" => {
+                let id = part["id"].as_str().unwrap_or_default().to_string();
+                if open_reasoning.as_deref() != Some(id.as_str()) {
+                    return Err(format!(
+                        "reasoning-end for non-open reasoning part {id}"
+                    ));
+                }
+                open_reasoning = None;
             }
             "tool-input-available" => {
                 let id = part["toolCallId"].as_str().unwrap_or_default().to_string();
@@ -353,6 +454,9 @@ pub fn validate_sequence(parts: &[Value]) -> Result<(), String> {
     }
     if open_text.is_some() {
         return Err("stream ended with open text part".into());
+    }
+    if open_reasoning.is_some() {
+        return Err("stream ended with open reasoning part".into());
     }
     Ok(())
 }
@@ -406,6 +510,69 @@ mod tests {
         let _ = s.start();
         assert!(s.text_delta("").is_empty());
         assert!(s.end_text().is_empty());
+    }
+
+    /// Reasoning streams before the answer; the part closes when text (or a
+    /// tool call, or the step) opens, and a second thinking block reopens
+    /// with a fresh id.
+    #[test]
+    fn reasoning_streams_before_text_and_tools() {
+        let mut s = RunStream::new("m");
+        let mut out = vec![s.start()];
+        out.extend(s.start_step());
+        out.extend(s.reasoning_delta("hmm "));
+        out.extend(s.reasoning_delta("let me think"));
+        // First text delta closes the reasoning part before opening text.
+        out.extend(s.text_delta("Answer."));
+        out.extend(s.tool_input("c1", "bash", json!({"command": "ls"})));
+        out.extend(s.tool_output("c1", json!({"stdout": "x"})));
+        out.extend(s.finish_step());
+        out.extend(s.start_step());
+        out.extend(s.reasoning_delta("again"));
+        out.extend(s.finish_step());
+        out.extend(s.finish("stop"));
+        validate_sequence(&out).unwrap();
+
+        let kinds: Vec<&str> = out
+            .iter()
+            .filter_map(|p| p["type"].as_str())
+            .collect();
+        // reasoning-end lands before the first text-start; each block got
+        // its own id (r0, r1).
+        let r_end = kinds.iter().position(|k| *k == "reasoning-end").unwrap();
+        let t_start = kinds.iter().position(|k| *k == "text-start").unwrap();
+        assert!(r_end < t_start);
+        assert_eq!(
+            out.iter()
+                .filter(|p| p["type"] == "reasoning-start")
+                .filter(|p| p["id"] == "r0")
+                .count(),
+            1
+        );
+        assert!(out.iter().any(|p| p["type"] == "reasoning-start"
+            && p["id"] == "r1"));
+        // `end_reasoning` outside a run of reasoning is a no-op.
+        assert!(s.end_reasoning().is_empty());
+    }
+
+    #[test]
+    fn validator_catches_broken_reasoning_sequences() {
+        // Delta without start.
+        let bad = vec![
+            json!({"type": "start", "messageId": "m"}),
+            json!({"type": "start-step"}),
+            json!({"type": "reasoning-delta", "id": "r0", "delta": "x"}),
+        ];
+        assert!(validate_sequence(&bad).is_err());
+
+        // Reasoning left open across finish-step.
+        let bad = vec![
+            json!({"type": "start", "messageId": "m"}),
+            json!({"type": "start-step"}),
+            json!({"type": "reasoning-start", "id": "r0"}),
+            json!({"type": "finish-step"}),
+        ];
+        assert!(validate_sequence(&bad).is_err());
     }
 
     #[test]

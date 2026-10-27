@@ -48,6 +48,23 @@ pub(crate) fn text_part(text: &str) -> Value {
     json!({ "type": "text", "text": text, "state": "done" })
 }
 
+/// A finished reasoning (thinking) part. The text is BACKUP-ONLY — the UI
+/// never renders reasoning content, but the .jsonl transcript keeps it (this
+/// is the reasoning's only copy). `startTimeMs`/`endTimeMs` bracket the
+/// thinking span (epoch ms, first→last delta) and power the UI's
+/// "Thought for Xs" card; omitted when the step had no measurable span.
+pub(crate) fn reasoning_part(text: &str, start_ms: Option<i64>, end_ms: Option<i64>) -> Value {
+    let mut v = json!({ "type": "reasoning", "text": text, "state": "done" });
+    let obj = v.as_object_mut().expect("reasoning part is an object");
+    if let Some(s) = start_ms {
+        obj.insert("startTimeMs".into(), json!(s));
+    }
+    if let Some(e) = end_ms {
+        obj.insert("endTimeMs".into(), json!(e));
+    }
+    v
+}
+
 /// A finished tool part (`tool-<name>` type — the static-tool shape
 /// `useChat` renders and `convertToModelMessages` splits back into
 /// tool-call + tool-result model messages).
@@ -412,6 +429,40 @@ mod tests {
                 other => panic!("expected tool result, got {other:?}"),
             },
             other => panic!("expected user, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_part_carries_timing_when_measured() {
+        let timed = reasoning_part("thinking…", Some(1000), Some(4500));
+        assert_eq!(timed["type"], "reasoning");
+        assert_eq!(timed["state"], "done");
+        assert_eq!(timed["startTimeMs"], 1000);
+        assert_eq!(timed["endTimeMs"], 4500);
+
+        // No measurable span → no timing fields.
+        let bare = reasoning_part("hmm", None, None);
+        assert!(bare.get("startTimeMs").is_none());
+        assert!(bare.get("endTimeMs").is_none());
+
+        // Reasoning parts never enter the model history (ui_to_rig skips
+        // them), so a transcript with one still converts cleanly.
+        let msgs = ui_to_rig_messages(&[json!({
+            "id": "a1", "role": "assistant",
+            "parts": [
+                {"type": "step-start"},
+                {"type": "reasoning", "text": "secret thoughts", "state": "done",
+                 "startTimeMs": 1, "endTimeMs": 2},
+                {"type": "text", "text": "answer", "state": "done"}
+            ]
+        })]);
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            Message::Assistant { content, .. } => {
+                assert_eq!(content.len(), 1);
+                assert!(matches!(&content[0], AssistantContent::Text(t) if t.text == "answer"));
+            }
+            other => panic!("expected assistant, got {other:?}"),
         }
     }
 

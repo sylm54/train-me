@@ -76,9 +76,10 @@ pub(crate) const MAX_STEPS: u32 = 40;
 /// forever with no error part ever sent: the eternal mobile "No data for
 /// Xs — the stream may be stuck" spinner. Generous on purpose: reasoning
 /// models can legitimately go quiet for a while (reasoning deltas count as
-/// progress here even though they're stripped from the UI stream), and
-/// rig's SSE reconnect backoff peaks at 5 s between attempts. The UI's
-/// 10 s stall hint fires long before this gives up for real.
+/// progress here even though their content is backup-only — the UI renders
+/// a duration card, never the text), and rig's SSE reconnect backoff peaks
+/// at 5 s between attempts. The UI's 10 s stall hint fires long before this
+/// gives up for real.
 pub(crate) const STREAM_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Tauri event name all agent bus events go out on (usage, activity, and
@@ -196,6 +197,8 @@ impl Gate {
 pub(crate) enum StepEvent<'a> {
     /// A text delta.
     Text(&'a str),
+    /// A reasoning (thinking) delta.
+    Reasoning(&'a str),
     /// A completed tool call (full arguments available).
     ToolCall(&'a ToolCall),
 }
@@ -210,12 +213,13 @@ pub(crate) struct StepOutcome {
     pub choice: Vec<AssistantContent>,
 }
 
-/// Stream ONE model call, forwarding text deltas and completed tool calls to
-/// `on_event` as they arrive. Reasoning content is never forwarded (the JS
-/// `stripReasoningFromStream` drops it from the UI stream and logs to
-/// console; here it's logged at debug). Returns `Ok(None)` when cancelled —
-/// the stream is dropped mid-flight, which tears down the underlying HTTP
-/// response.
+/// Stream ONE model call, forwarding text deltas, reasoning deltas, and
+/// completed tool calls to `on_event` as they arrive. Reasoning content is
+/// still excluded from the replayable choice (the UI renders only a
+/// duration card for it), but it is forwarded as [`StepEvent::Reasoning`]
+/// and persisted from there — the .jsonl transcript is the reasoning's
+/// backup. Returns `Ok(None)` when cancelled — the stream is dropped
+/// mid-flight, which tears down the underlying HTTP response.
 ///
 /// The stream is also watched: if no item arrives for `no_progress` (the
 /// connect-included first item counts — the SSE source connects lazily on
@@ -274,9 +278,12 @@ pub(crate) async fn stream_step(
             }
             StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
                 reasoning_seen.push_str(&reasoning);
+                on_event(StepEvent::Reasoning(&reasoning));
             }
             StreamedAssistantContent::Reasoning { reasoning, .. } => {
-                reasoning_seen.push_str(&reasoning.display_text());
+                let text = reasoning.display_text();
+                reasoning_seen.push_str(&text);
+                on_event(StepEvent::Reasoning(&text));
             }
             StreamedAssistantContent::Final(f) => {
                 out.usage = Some(f.usage);
@@ -299,8 +306,10 @@ pub(crate) async fn stream_step(
         }
     }
     if !reasoning_seen.is_empty() {
-        // stripReasoningFromStream logged reasoning to the browser console at
-        // reasoning-end; mirror that at debug (truncated).
+        // The old stripReasoningFromStream logged reasoning to the browser
+        // console at reasoning-end; mirror that at debug (truncated). The
+        // full text now reaches the transcript via the runner's step
+        // tracking instead of being dropped.
         let preview: String = reasoning_seen.chars().take(200).collect();
         log::debug!(
             "[main] reasoning ({} chars): {preview}…",
@@ -783,6 +792,12 @@ impl AgentRuntime {
             }
 
             let mut step_text = String::new();
+            // This step's reasoning (thinking), tracked runner-side (not via
+            // StepOutcome) so an abort mid-thinking can still persist the
+            // partial span. Timing brackets the first→last delta.
+            let mut step_reasoning = String::new();
+            let mut step_reasoning_start: Option<i64> = None;
+            let mut step_reasoning_end: Option<i64> = None;
             let mut step_calls: Vec<ToolCall> = Vec::new();
             let request = CompletionRequest {
                 model: Some(handle.model.clone()),
@@ -807,6 +822,17 @@ impl AgentRuntime {
                             Self::send_chunk(channel, chunk);
                         }
                     }
+                    StepEvent::Reasoning(delta) => {
+                        let now = super::now_ms();
+                        if step_reasoning_start.is_none() {
+                            step_reasoning_start = Some(now);
+                        }
+                        step_reasoning_end = Some(now);
+                        step_reasoning.push_str(delta);
+                        for chunk in s.reasoning_delta(delta) {
+                            Self::send_chunk(channel, chunk);
+                        }
+                    }
                     StepEvent::ToolCall(call) => {
                         step_calls.push(call.clone());
                         for chunk in s.tool_input(
@@ -825,12 +851,23 @@ impl AgentRuntime {
                 {
                 Ok(Some(o)) => o,
                 Ok(None) => {
-                    // Cancelled mid-stream: persist partial text, best-effort,
-                    // then signal abort on the UI stream.
+                    // Cancelled mid-stream: persist partial reasoning + text,
+                    // best-effort, then signal abort on the UI stream.
                     info.steps += 1;
                     info.aborted = true;
-                    if !step_text.trim().is_empty() {
-                        run_parts.push(convert::text_part(&step_text));
+                    let step_had_content =
+                        !step_reasoning.is_empty() || !step_text.trim().is_empty();
+                    if step_had_content {
+                        if !step_reasoning.is_empty() {
+                            run_parts.push(convert::reasoning_part(
+                                &step_reasoning,
+                                step_reasoning_start,
+                                step_reasoning_end,
+                            ));
+                        }
+                        if !step_text.trim().is_empty() {
+                            run_parts.push(convert::text_part(&step_text));
+                        }
                         let msg = convert::assistant_message(&message_id, run_parts);
                         self.persist_transcript(
                             app,
@@ -838,6 +875,18 @@ impl AgentRuntime {
                             chat_id,
                             [all_messages.clone(), vec![msg]].concat(),
                         );
+                    }
+                    // Close any open reasoning/text part so the UI's
+                    // in-memory copy ends `done` (a part left `streaming`
+                    // would pin the "Thinking…" status forever).
+                    {
+                        let mut s = stream.lock();
+                        for chunk in s.end_reasoning() {
+                            Self::send_chunk(channel, chunk);
+                        }
+                        for chunk in s.end_text() {
+                            Self::send_chunk(channel, chunk);
+                        }
                     }
                     Self::send_chunk(channel, stream.lock().abort());
                     self.activity(app, chat_id, "aborted", None);
@@ -848,8 +897,19 @@ impl AgentRuntime {
                     // whatever accumulated, stop.
                     let msg = format!("model stream failed: {e}");
                     info.steps += 1;
-                    if !step_text.trim().is_empty() {
-                        run_parts.push(convert::text_part(&step_text));
+                    let step_had_content =
+                        !step_reasoning.is_empty() || !step_text.trim().is_empty();
+                    if step_had_content {
+                        if !step_reasoning.is_empty() {
+                            run_parts.push(convert::reasoning_part(
+                                &step_reasoning,
+                                step_reasoning_start,
+                                step_reasoning_end,
+                            ));
+                        }
+                        if !step_text.trim().is_empty() {
+                            run_parts.push(convert::text_part(&step_text));
+                        }
                         let msg_json = convert::assistant_message(&message_id, run_parts);
                         self.persist_transcript(
                             app,
@@ -857,6 +917,17 @@ impl AgentRuntime {
                             chat_id,
                             [all_messages.clone(), vec![msg_json]].concat(),
                         );
+                    }
+                    // Close open parts before the terminal chunk (see the
+                    // abort path above).
+                    {
+                        let mut s = stream.lock();
+                        for chunk in s.end_reasoning() {
+                            Self::send_chunk(channel, chunk);
+                        }
+                        for chunk in s.end_text() {
+                            Self::send_chunk(channel, chunk);
+                        }
                     }
                     Self::send_chunk(channel, stream.lock().error(&msg));
                     self.activity(app, chat_id, "error", Some(&msg));
@@ -886,9 +957,17 @@ impl AgentRuntime {
             // This step's parts: the step boundary the UI stream produced
             // (the start-step chunk) is persisted as a step-start part —
             // one UIMessage, step-delimited, exactly what useChat would
-            // hold. Text first, then tool parts (stream order).
+            // hold. Stream order: reasoning (backup-only; the UI shows a
+            // duration card), then text, then tool parts.
             let mut step_parts: Vec<Value> = Vec::new();
             step_parts.push(convert::step_start_part());
+            if !step_reasoning.is_empty() {
+                step_parts.push(convert::reasoning_part(
+                    &step_reasoning,
+                    step_reasoning_start,
+                    step_reasoning_end,
+                ));
+            }
             if !step_text.is_empty() {
                 step_parts.push(convert::text_part(&step_text));
             }
