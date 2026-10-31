@@ -729,6 +729,85 @@ await s.mark("mid"); // resolves null immediately once ended
     assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
 }
 
+/// Like `write_fake_manifest`, but with a zone the loopZone math can
+/// target: [static .2, zone "warm" {mark, static .2}, static .2].
+fn write_zone_manifest(data_dir: &PathBuf, src: &str) {
+    let agent_dir = data_dir.join("agent_data");
+    std::fs::create_dir_all(agent_dir.join("hypnos")).unwrap();
+    std::fs::write(
+        agent_dir.join(src),
+        "<voice speaker=\"female\">a <zone name=\"warm\">warm <mark name=\"core\"/></zone> b</voice>\n",
+    )
+    .unwrap();
+    let script_bytes = std::fs::read(agent_dir.join(src)).unwrap();
+    let track_dir = data_dir.join("tracks").join(crate::manifest::manifest_id(src));
+    std::fs::create_dir_all(&track_dir).unwrap();
+    std::fs::write(track_dir.join("seg-0.wav"), [0u8; 44]).unwrap();
+    let manifest = json!({
+        "version": crate::manifest::MANIFEST_VERSION,
+        "hash": crate::manifest::hash_bytes(&script_bytes),
+        "script": src,
+        "root": {
+            "type": "sequence",
+            "children": [
+                { "type": "static", "file": "seg-0.wav", "duration": 0.2 },
+                { "type": "zone", "name": "warm", "child": { "type": "sequence", "children": [
+                    { "type": "mark", "name": "core" },
+                    { "type": "static", "file": "seg-0.wav", "duration": 0.2 },
+                ]}},
+                { "type": "static", "file": "seg-0.wav", "duration": 0.2 },
+            ],
+        },
+    });
+    std::fs::write(
+        track_dir.join("manifest.json"),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn headless_loop_zone_n_passes_end_and_continue() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    write_zone_manifest(&data_dir, "hypnos/loop.xml");
+    let rt = Runtime::new_headless(data_dir.clone());
+    // Two passes of the 0.2s zone, then the rest plays out to the
+    // pass-extended end (~0.8s) — `end` must settle, not park forever.
+    let body = r#"
+import { play } from "tm:audio";
+const s = await play("hypnos/loop.xml");
+await s.zone("warm");
+s.loopZone("warm", 2);
+await s.end;
+"#;
+    let started = std::time::Instant::now();
+    let info = run_to_settle(&rt, &data_dir, "routine:loopn:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn headless_loop_zone_without_n_loops_until_stop() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    write_zone_manifest(&data_dir, "hypnos/loop.xml");
+    let rt = Runtime::new_headless(data_dir.clone());
+    // No `n`: the loop is unbounded — the re-armed zone mark resolves on
+    // a later pass, and only `stop` ends the handle.
+    let body = r#"
+import { play } from "tm:audio";
+const s = await play("hypnos/loop.xml");
+await s.zone("warm");
+s.loopZone("warm");
+await s.mark("core");
+s.stop();
+await s.end;
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:loopforever:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
 #[test]
 fn shared_array_buffer_and_atomics_are_removed_from_bodies() {
     // The worker overwrites both globals with undefined after Context

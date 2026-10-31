@@ -73,7 +73,7 @@ interface AudioOpEvent {
   op: string;
   handle?: string | null;
   src?: string;
-  args?: { tree?: Segment; duration?: number | null; name?: string; value?: number };
+  args?: { tree?: Segment; duration?: number | null; name?: string; value?: number; n?: number };
 }
 
 const STATE_PUSH_MIN_MS = 200;
@@ -86,6 +86,7 @@ export class RunAudio {
   private readonly listeners = new Set<() => void>();
   private unlisteners: UnlistenFn[] = [];
   private refCount = 0;
+  private attached = false;
 
   constructor(readonly runId: string) {}
 
@@ -141,6 +142,10 @@ export class RunAudio {
     for (const entry of this.entries.values()) this.finishEntry(entry);
     for (const un of this.unlisteners) un();
     this.unlisteners = [];
+    if (this.attached) {
+      this.attached = false;
+      void invoke("tm_audio_detach", { runId: this.runId }).catch(() => undefined);
+    }
   }
 
   // ── Event handling ──────────────────────────────────────────────────────
@@ -153,6 +158,12 @@ export class RunAudio {
         this.apply(e.payload);
       }),
     );
+    // Register as the run's audio surface AFTER the listener is live, so
+    // a play op can never race the registration: Rust routes plays to
+    // the webview only when a surface is registered — otherwise the
+    // nominal clock, and no op is ever lost to a missing listener.
+    this.attached = true;
+    void invoke("tm_audio_attach", { runId: this.runId }).catch(() => undefined);
   }
 
   private apply(op: AudioOpEvent): void {
@@ -238,7 +249,17 @@ export class RunAudio {
         entry.spine = null;
         entry.phase = "playing";
         this.updateRow(entry);
-        this.startWalk(entry, cutFrom(path, op.op === "loopZone" ? wrapZone : undefined));
+        const wrap =
+          op.op === "loopZone"
+            ? (zone: Segment) =>
+                wrapZone(
+                  zone,
+                  typeof op.args?.n === "number"
+                    ? Math.max(1, Math.trunc(op.args.n))
+                    : Number.MAX_SAFE_INTEGER,
+                )
+            : undefined;
+        this.startWalk(entry, cutFrom(path, wrap));
         break;
       }
     }
@@ -468,10 +489,11 @@ function findPath(root: Segment, name: string): Segment[] | null {
   return null;
 }
 
-/** loopZone's wrap: the target zone in an endless loop (Rust tracks the
- * pass count and ends the handle when the passes are done). */
-function wrapZone(zone: Segment): Segment {
-  return { type: "loop", loops: Number.MAX_SAFE_INTEGER, child: zone };
+/** loopZone's wrap: the target zone looped `loops` times in total — the
+ * loop node ends the walk after the final pass and playback continues
+ * with what follows the cut. An absent `n` loops until stop/seek. */
+function wrapZone(zone: Segment, loops: number): Segment {
+  return { type: "loop", loops, child: zone };
 }
 
 // ── Registry ────────────────────────────────────────────────────────────────

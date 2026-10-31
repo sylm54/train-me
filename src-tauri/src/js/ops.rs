@@ -88,6 +88,11 @@ pub struct RunShared {
     pub settled_emitted: AtomicBool,
     /// Set on teardown — nominal audio drivers stop themselves.
     pub torn_down: AtomicBool,
+    /// Mounted webview audio surfaces (Stage/AudioStrip register via
+    /// `tm_audio_attach`): an attached run with zero surfaces plays on
+    /// the nominal clock — nothing would consume its play ops or ever
+    /// report `started`.
+    pub audio_sinks: std::sync::atomic::AtomicUsize,
     /// The worker's settle report, published at thread exit (tests wait
     /// on the condvar via `RunHandle::join`).
     pub settle: std::sync::Mutex<Option<super::worker::SettleInfo>>,
@@ -120,6 +125,7 @@ impl RunShared {
             fail_reason: parking_lot::Mutex::new(None),
             settled_emitted: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
+            audio_sinks: std::sync::atomic::AtomicUsize::new(0),
             settle: std::sync::Mutex::new(None),
             settle_cv: std::sync::Condvar::new(),
         })
@@ -468,10 +474,15 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
                 Ok(Err(e)) => return complete(&req.run, req.op_id, Err(e)),
                 Err(e) => return complete(&req.run, req.op_id, Err(e)),
             };
-            if run.is_attached() {
+            if run.is_attached() && run.audio_sinks.load(Ordering::Relaxed) > 0 {
                 // The webview starts the walk and reports `started`; the
                 // pending-start registry maps that report back to this op
-                // + tree so the worker can build the handle object.
+                // + tree so the worker can build the handle object. Only
+                // when an audio surface is mounted — a run nobody is
+                // watching (a program started by the `js` action with no
+                // run view open) would never get its `started`, so it
+                // falls through to the nominal clock below; a handle
+                // that starts nominal stays nominal.
                 super::register_pending_start(&run.run_id, &handle, req.op_id, prepared.clone());
                 run.emit_seq(
                     "tm-audio-op",
@@ -490,9 +501,10 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
                     ]),
                 );
             } else {
-                // Headless: silent nominal clock. `end` resolves after
-                // the nominal duration; marks/zones fire when the clock
-                // crosses their offsets; pause/seek adjust the clock.
+                // Headless, or attached with no mounted audio surface:
+                // silent nominal clock. `end` resolves after the nominal
+                // duration; marks/zones fire when the clock crosses
+                // their offsets; pause/seek adjust the clock.
                 spawn_nominal_driver(run.clone(), handle.clone(), prepared.clone());
                 send_worker(
                     &run,
@@ -501,7 +513,15 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
             }
         }
         OpKind::AudioControl { handle, ctl, name, value, position, span, n } => {
-            if req.run.is_attached() {
+            // A handle that started nominal (headless, or attached with
+            // no audio surface at play time) stays nominal: its controls
+            // go to the clock, never to a webview that has no entry for
+            // it.
+            let nominal = {
+                let clocks = nominal_clocks().lock();
+                clocks.contains_key(&nominal_key(&req.run.run_id, &handle))
+            };
+            if req.run.is_attached() && !nominal {
                 let mut payload = Map::new();
                 payload.insert("op".into(), Value::String(ctl.as_str().into()));
                 payload.insert("handle".into(), Value::String(handle.clone()));
@@ -514,6 +534,9 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
                 }
                 if let Some(v) = position {
                     args.insert("position".into(), serde_json::json!(v));
+                }
+                if let Some(v) = n {
+                    args.insert("n".into(), serde_json::json!(v));
                 }
                 if !args.is_empty() {
                     payload.insert("args".into(), Value::Object(args));
@@ -1565,6 +1588,10 @@ struct NominalClock {
     /// Loop window: (start, span) — when position reaches start + span it
     /// rewinds to start.
     loop_window: Option<(f64, f64)>,
+    /// Rewinds still owed on the loop window (loopZone with `n`: the
+    /// extra passes after the current one). `u32::MAX` for an unbounded
+    /// loop (no `n`).
+    loop_passes_left: u32,
     /// Node offsets still ahead of the playhead, ascending.
     pending: Vec<(f64, String)>,
     /// Nodes inside the loop window, re-seeded each iteration.
@@ -1617,6 +1644,7 @@ fn spawn_nominal_driver(
         playing: true,
         end,
         loop_window: None,
+        loop_passes_left: 0,
         pending: offsets,
         loop_nodes: Vec::new(),
     }));
@@ -1632,12 +1660,20 @@ fn spawn_nominal_driver(
             let (position, ended, crossed) = {
                 let mut c = clock.lock();
                 // Loop rewinds (loopZone): position folds back into the
-                // window and the window's nodes re-arm.
+                // window and the window's nodes re-arm, once per owed
+                // pass — when the passes run out the window drops and
+                // the clock continues past the zone to the
+                // (pass-extended) end.
                 if let Some((start, span)) = c.loop_window {
                     let p = c.position();
                     if p >= start + span {
-                        c.rebase(start + ((p - start) % span));
-                        c.pending = c.loop_nodes.clone();
+                        if c.loop_passes_left > 0 {
+                            c.loop_passes_left -= 1;
+                            c.rebase(start + ((p - start) % span));
+                            c.pending = c.loop_nodes.clone();
+                        } else {
+                            c.loop_window = None;
+                        }
                     }
                 }
                 let position = c.position();
@@ -1792,14 +1828,22 @@ fn nominal_ctl(
                         // Until stop/seek: loop forever, never reaches the
                         // original end.
                         c.loop_window = Some((start, span));
+                        c.loop_passes_left = u32::MAX;
                         c.end = None;
                     }
                     Some(n) => {
-                        c.end = Some(start + span * n.max(1) as f64);
-                        // After the final pass, the rest of the script
-                        // continues — modelled by clearing the window and
-                        // letting the clock run to `end`.
-                        c.loop_window = if n > 1 {
+                        // The current pass is #1; `n - 1` extra passes
+                        // follow, each extending the timeline by `span`.
+                        // After the final pass the window drops and the
+                        // clock runs on to the (extended) end — "play it
+                        // n times in total, then continue with what
+                        // follows".
+                        let extra = n.saturating_sub(1).min(u32::MAX as i64) as u32;
+                        c.loop_passes_left = extra;
+                        if let Some(e) = c.end {
+                            c.end = Some(e + span * extra as f64);
+                        }
+                        c.loop_window = if extra > 0 {
                             Some((start, span))
                         } else {
                             None
@@ -1811,6 +1855,10 @@ fn nominal_ctl(
         AudioCtl::Stop => {
             c.playing = false;
             c.end = Some(c.position());
+            // A stopped loop must not keep folding the clock back into
+            // its window — the end set above could then never be reached.
+            c.loop_window = None;
+            c.loop_passes_left = 0;
         }
         AudioCtl::SetVolume => {}
     }

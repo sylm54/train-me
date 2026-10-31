@@ -2148,6 +2148,8 @@ pub fn run() {
             js::tm_widget_done,
             js::tm_audio_event,
             js::tm_audio_control,
+            js::tm_audio_attach,
+            js::tm_audio_detach,
             js::tm_widget_result,
             js::tm_give_up,
             js::tm_teardown_run,

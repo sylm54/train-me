@@ -169,6 +169,9 @@ impl Runtime {
                 // never observe the run still registered or its `tm:db`
                 // pool still alive.
                 registry.runs.lock().remove(&run_id_cleanup);
+                // A play parked on a `started` report that can no longer
+                // arrive dies with the run, not with the process.
+                pending_starts().lock().remove(&run_id_cleanup);
                 // The run's `tm:db` connections die with it (natural
                 // settle and consumed teardown; `give_up_blocking` calls
                 // `drop_run_dbs` itself — it cannot rely on this thread,
@@ -208,7 +211,11 @@ impl Runtime {
         live.shared.torn_down.store(true, std::sync::atomic::Ordering::Relaxed);
         live.worker_tx
             .send(WorkerMsg::Teardown)
-            .map_err(|_| format!("run `{run_id}` worker disconnected"))
+            .map_err(|_| format!("run `{run_id}` worker disconnected"))?;
+        // A play that never got its `started` report must not outlive
+        // the run in the pending-start registry.
+        pending_starts().lock().remove(run_id);
+        Ok(())
     }
 
     /// Teardown + engine fail path (give up). Runs the failure engine
@@ -233,6 +240,9 @@ impl Runtime {
         // handles) would outlive the run exactly when it misbehaved
         // most (§3.3).
         ops::drop_run_dbs(run_id);
+        // Same purge as `teardown`: a parked pending start must not
+        // outlive the run.
+        pending_starts().lock().remove(run_id);
 
         let outcome = crate::schedule::fail_run_inner(&agent_dir, &state_dir, app, run_id)?;
         Ok(outcome)
@@ -449,6 +459,48 @@ pub fn tm_audio_event(
     live.worker_tx
         .send(WorkerMsg::AudioEvent { handle, event: kind, position })
         .map_err(|_| "run worker disconnected".to_string())
+}
+
+/// The webview registers a mounted audio surface (Stage/AudioStrip wire
+/// this once their `tm-audio-op` listener is live). An attached run with
+/// zero surfaces plays audio on the nominal clock, exactly like
+/// headless: nothing would consume the play ops or ever report
+/// `started`, so a play would park forever.
+#[tauri::command]
+pub fn tm_audio_attach(run_id: String, state: State<'_, crate::AppState>) -> Result<(), String> {
+    bump_audio_sinks(&state, &run_id, 1)
+}
+
+/// The mirror of `tm_audio_attach` on surface unmount.
+#[tauri::command]
+pub fn tm_audio_detach(run_id: String, state: State<'_, crate::AppState>) -> Result<(), String> {
+    bump_audio_sinks(&state, &run_id, -1)
+}
+
+fn bump_audio_sinks(
+    state: &State<'_, crate::AppState>,
+    run_id: &str,
+    delta: i64,
+) -> Result<(), String> {
+    let inner = runtime(state)?;
+    let runs = inner.runs.lock();
+    let live = runs
+        .get(run_id)
+        .ok_or_else(|| format!("no live run `{run_id}`"))?;
+    let sinks = &live.shared.audio_sinks;
+    if delta >= 0 {
+        sinks.fetch_add(delta as usize, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        // Clamp at zero — a stray detach (run restarted, surface remount
+        // racing the old unmount) must not underflow into a huge count
+        // that would route audio to a webview that is not listening.
+        let _ = sinks.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |n| Some((n as i64 + delta).max(0) as usize),
+        );
+    }
+    Ok(())
 }
 
 /// The chrome strip's audio controls, routed through Rust so `end`
