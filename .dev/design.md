@@ -28,10 +28,11 @@ during the design pass; later phases do not need to re-derive them.
 - `Module::evaluate(&self, context) -> JsResult<JsPromise>` (`src/module/mod.rs:581`) — a module with TLA settles through the returned promise; `Module::load(context) -> JsPromise` loads the import graph first, `Module::link(context) -> JsResult<()>` links.
 - `Module::synthetic(export_names: &[JsString], evaluation_steps: SyntheticModuleInitializer, path: Option<PathBuf>, realm: Option<Realm>, context) -> Self` (`src/module/mod.rs:306`); the initializer is `Fn(&SyntheticModule, &T, &mut Context) -> JsResult<()> + Copy` with `T: Trace` captures and calls `synthetic.set_export(name, value)` (`src/module/synthetic.rs:201`, `:95`).
 - `JsPromise::new_pending(context) -> (Self, ResolvingFunctions)` (`src/object/builtins/jspromise.rs:219`), `resolve`/`reject`/`state`/`then` all present.
-- `JsValue::from_json(&serde_json::Value, context)` and `JsValue::to_json(context)` (`src/value/conversions/serde_json.rs:40`, `:115`) — the JSON boundary for op args/results.
+- `JsValue::from_json(&serde_json::Value, context)` and `JsValue::to_json(context)` (`src/value/conversions/serde_json.rs:40`, `:115`) — the JSON boundary for op args/results (JSON-typed only — bytes go the side-channel, below).
 - `Source::from_bytes(bytes)` and `Source::from_reader(reader, path: Option<&Path>)` (`boa_parser-0.22.0/src/source/mod.rs:39`, `:115`) — the entry module gets its file path via `from_reader`.
 - boa features (`boa_engine-0.22.0/Cargo.toml`): default = `float16, xsum, temporal`. We take `default-features = false` plus `annex-b` (legacy regex/html-comment syntax authors may use); Temporal is dropped to save compile time. Relax later if a body needs it.
-- No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add) — the `TimeoutJob`/`IntervalJob` arms of our executor can safely drop.
+- No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add). Core *does* enqueue `TimeoutJob`s from `Atomics.waitAsync` with a timeout (`src/builtins/atomics/futex.rs:562`, enqueued at `:594`) — dropping the `TimeoutJob`/`IntervalJob` executor arms is panic-safe but means such promises silently never settle; nothing in this app's authoring surface creates them.
+- Byte arrays cross the engine boundary as real buffers: `JsArrayBuffer::from_byte_block(AlignedVec<u8>, ctx)` and `JsArrayBuffer::to_vec()` (`src/object/builtins/jsarraybuffer.rs:103`, `:285`), `JsUint8Array::from_array_buffer(buffer, ctx)` / `from_iter` (`src/object/builtins/jstypedarray.rs:1020`, `:1074`) — the `tm:fs` bytes API does not go through JSON (`JsValue::to_json` is JSON-typed only).
 
 **Existing code this design builds on:**
 
@@ -99,9 +100,9 @@ even if backgrounded) vs `RunMode::Headless` (no Tauri app at all — the
 | --- | --- |
 | `src-tauri/src/js/mod.rs` | Public surface: `Runtime` (manager in `AppState`), `StartSpec`, `RunHandle`, `RunMode`, `start()`, settle callbacks into the engine. |
 | `src-tauri/src/js/worker.rs` | Per-run OS thread: builds the `Context`, evaluates the entry module, owns the message loop, owns all worker-side run state (widget entries, audio state cache, pending-op map). |
-| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`), a waker closure into the worker loop, `TimeoutJob`/`IntervalJob` dropped (nothing creates them — no `boa_wintertc`). `run_jobs` drains to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures, no external IO). |
+| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`), a waker closure into the worker loop, `TimeoutJob`/`IntervalJob` dropped — no host surface creates them (see §0; the trade-off is that an `Atomics.waitAsync` promise with a timeout would silently never settle, which no authoring surface here produces). `run_jobs` drains to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures, no external IO). |
 | `src-tauri/src/js/loader.rs` | `TmModuleLoader`: resolves `tm:*` specifiers to per-run synthetic modules (§3.1) and every other specifier to files under the agent sandbox root; per-run module cache (`RefCell<HashMap<String, Module>>`) so one `(referrer, specifier)` pair yields the same `Module` across imports within a run (spec requirement, `src/module/loader/mod.rs:161`). |
-| `src-tauri/src/js/ops.rs` | The op bridge: host fn → `OpRequest { run_id, op_id, kind: OpKind, args: serde_json::Value }` over an `mpsc` to tokio; completions come back as `WorkerMsg::OpCompleted { op_id, result: Result<serde_json::Value, String> }`. Holds `pending: HashMap<u64, ResolvingFunctions>` on the worker. |
+| `src-tauri/src/js/ops.rs` | The op bridge: host fn → `OpRequest { run_id, op_id, kind: OpKind, args: serde_json::Value, bytes: Option<Vec<u8>> }` over an `mpsc` to tokio; completions come back as `WorkerMsg::OpCompleted { op_id, result: Result<OpValue, String> }` where `enum OpValue { Json(serde_json::Value), Bytes(Vec<u8>) }`. The `bytes` field is the side-channel `tm:fs`'s byte APIs use — arbitrary bytes never ride the JSON envelope (`JsValue::to_json` is JSON-typed only). Worker-side conversions live here too: `OpValue::Bytes` → `JsArrayBuffer::from_byte_block` + a `JsUint8Array::from_array_buffer` view; a `writeBytes` argument is read on the worker via `JsArrayBuffer::to_vec` (§0) and shipped in `bytes`. Holds `pending: HashMap<u64, ResolvingFunctions>` on the worker. |
 | `src-tauri/src/js/store.rs` | Rust port of `src/widgets/store.ts`: widget records, prop validation via `js/widgets.rs`, done/once promise slabs, bounded event queues, removal-settles-null, script-visible state snapshots. |
 | `src-tauri/src/js/widgets.rs` | Widget prop validators ported from `src/widgets/*.tsx` validators + the new `stack`/`progress`/`stat`/`chart` types (§5). No React here — validation only. |
 | `src-tauri/src/js/modules/{ui,audio,fs,db,data,agent}.rs` | The `tm:` module surfaces (§3). Each exports a table of `(name, native fn, arity)` used to build the synthetic module and, where useful, shared `Send` run state (`Arc<RunShared>`). |
@@ -122,7 +123,7 @@ leaves the thread):
 2. Entry module: `Module::parse(Source::from_reader(body.as_bytes(), Some(Path::new(&format!("/{rel_path}")))), None, &mut ctx)`. The path makes boa's error messages and the loader's relative resolution file-accurate.
 3. `module.load(&mut ctx)` → poll its `JsPromise` to settlement by draining `executor.run_jobs(&mut ctx)` between message-poll steps; then `module.link(&mut ctx)?`; then `module.evaluate(&mut ctx)?` → `JsPromise` (`src/module/mod.rs:400`, `:537`, `:581`).
 4. Loop:
-   - drain `try_recv` messages; for each `OpCompleted` resolve the matching pending `JsPromise` (`JsValue::from_json`) and record side results; for `WidgetEvent`/`WidgetState`/`AudioState` update worker-side caches and settle waiter promises; for `Teardown` break;
+   - drain `try_recv` messages; for each `OpCompleted` resolve the matching pending `JsPromise` (`JsValue::from_json` for `OpValue::Json`; buffer construction for `OpValue::Bytes`, §2.1) and record side results; for `WidgetEvent`/`WidgetState`/`AudioState` update worker-side caches and settle waiter promises; for `Teardown` break;
    - `executor.run_jobs(&mut ctx)` until the queues are empty;
    - check settle conditions: `fail` flag set → failure; entry promise `state()` is `Fulfilled` → success; `Rejected` → failure with the error's message (plus stack, §2.4);
    - if nothing happened, `rx.recv()` (park) — tokio completions and webview invokes arrive as messages, so there is no timer bookkeeping on the worker.
@@ -149,17 +150,25 @@ fn native_wait(_this: JsValue, args: &[JsValue], ctx: &mut Context)
     let op_id = shared.next_op_id();                   // Arc<RunShared>
     worker.pending.insert(op_id, resolve_fns);
     shared.op_tx.send(OpRequest { run_id, op_id,
-        kind: OpKind::Wait { secs }, args: json!(null) });  // to tokio
+        kind: OpKind::Wait { secs }, args: json!(null), bytes: None });
     Ok(promise.into())
 }
 ```
 
 The tokio side (`js::ops` dispatcher task, plus `spawn_blocking` for
-rusqlite/`std::fs`) executes `OpKind` and replies. `wait` is
-`tokio::time::sleep` — **Rust-owned timing**, honored by the debug time
-machine via `crate::debug_time` where the run clock is read. Give-up clears
-all pending ops by dropping the `RunShared` completion route (teardown
-message wins).
+rusqlite/`std::fs`) executes `OpKind` and replies — `OpValue::Json` for
+almost everything, `OpValue::Bytes` for `readBytes` (§2.1). **Rust-owned
+timing**, debug-time-machine aware: `wait` computes its deadline as
+`debug_time::now() + secs` (`debug_time.rs:43` — wall clock + debug
+offset) and re-checks it on a sliced sleep loop (each slice sleeps
+`min(remaining, 1s)` on `tokio::time::sleep`, then re-reads the shifted
+clock), so a debug time-machine skip fast-forwards pending waits the same
+way it moves window/lapse logic — a plain `sleep` would read the OS clock
+and desynchronize the body from the engine (with §8 auto-start, a skip
+would tear down a body that is still legitimately waiting). In release
+builds the offset is const-0 (`debug_time.rs:25`) and the loop is just a
+sleep. Give-up clears all pending ops by dropping the `RunShared`
+completion route (teardown message wins).
 
 `fail(reason)` records the reason into `RunShared` (`first-wins`, exactly
 today's `failReason`, `routineRuntime.ts:125`) and returns
@@ -231,7 +240,7 @@ export interface AudioHandle { /* §4.4 — pause/resume/stop/setVolume/
 export function readText(path: string): Promise<string>;
 export function writeText(path: string, contents: string): Promise<null>;
 export function appendText(path: string, contents: string): Promise<null>;
-export function readBytes(path: string): Promise<Uint8Array>;
+export function readBytes(path: string): Promise<Uint8Array>;   // bytes ride the op bridge's side-channel, not JSON (§2.1)
 export function writeBytes(path: string, bytes: Uint8Array): Promise<null>;
 export function list(path?: string): Promise<FileEntry[]>;   // { path, kind: "file"|"dir", bytes, modified }
 export function mkdir(path: string): Promise<null>;
@@ -310,7 +319,7 @@ cb) → unsubscribe`, `await w.once(event)` (`null` when removed), `w.remove()`,
   and a rusqlite connection agree on the on-disk image. Bodies that want
   concurrency within a run share one `Database` handle.
 - `activity.db` is the user-visible event stream, written by the app's
-  rusqlite path (`activity_db.rs`, `log_activity`). The sandbox sqlite
+  rusqlite path (`log_activity`, `schedule.rs:153`). The sandbox sqlite
   builtin may *read* it; agent-collected data must live in its own files.
   `data.md` says exactly this; the validator warns when a `tm:db`/`sqlite`
   open path names `activity.db` for write.
@@ -319,6 +328,11 @@ cb) → unsubscribe`, `await w.once(event)` (`null` when removed), `w.remove()`,
 
 ```toml
 boa_engine = { version = "0.22.0", default-features = false, features = ["annex-b"] }
+# Direct dep for `futures_lite::future::block_on` in TmJobExecutor (the same
+# approach boa's own SimpleJobExecutor uses internally). Already in the graph
+# as a transitive dep (Cargo.lock: futures-lite 2.6.1); declaring it pins it
+# for our use instead of relying on boa's internals keeping it.
+futures-lite = "2.6"
 ```
 
 Same 0.22 line as the pinned parser crates. `boa_runtime` /
@@ -381,7 +395,8 @@ per-widget error boundary stays.
 - **Headless audio** (no webview): `prepare`/`play` call the Rust render
   path directly (the manifest pipeline is already Rust — the webview merely
   invokes it); `end` resolves after the manifest's nominal duration on a
-  tokio timer; marks/zones resolve when the nominal clock crosses their
+  tokio timer (the same debug-time-aware sliced deadline helper `wait`
+  uses, §2.3); marks/zones resolve when the nominal clock crosses their
   offsets; `pause`/`seek` etc. adjust the nominal clock. Silent by
   definition. `attached` (`tm:ui`) tells bodies which world they are in.
 
@@ -733,13 +748,15 @@ Phases land in order; each phase leaves `cargo test --manifest-path
 src-tauri/Cargo.toml` and `npm run build` green. Later phases must not
 re-litigate earlier ones.
 
-1. **A — runtime core (headless-first).** Cargo dep
-   (`boa_engine 0.22`, §3.4); `js/` skeleton (mod/worker/executor/loader/
-   ops); `tm:ui` (wait/show/hide stub/headless rules/log/notify/fail) +
-   `tm:data` (vars/runId); validators switch to module-goal parsing +
-   offset change (§2.4). Rust unit tests: TLA module evaluates; `wait`
-   ordering; headless `show` returns the stub handle; `fail` first-wins;
-   sandbox file imports resolve and are per-run; parse-error line mapping.
+1. **A — runtime core (headless-first).** Cargo deps (§3.4:
+   `boa_engine 0.22` + `futures-lite`); `js/` skeleton
+   (mod/worker/executor/loader/ops); `tm:ui`
+   (wait/show/hide stub/headless rules/log/notify/fail) + `tm:data`
+   (vars/runId); validators switch to module-goal parsing + offset change
+   (§2.4). Rust unit tests: TLA module evaluates; `wait` ordering (incl.
+   a debug-time skip fast-forwarding a pending wait); headless `show`
+   returns the stub handle; `fail` first-wins; sandbox file imports
+   resolve and are per-run; parse-error line mapping.
 2. **B — sessions move onto it.** `tm:ui` full handle surface; `js/store.rs`
    + `js/widgets.rs` (ported validators); event/commands protocol (§4.1–
    4.2); `v2_start_run` starts the run in Rust (body/vars stop crossing to
@@ -751,7 +768,9 @@ re-litigate earlier ones.
    media/beatmeter adaptation. Rust validators for the new types.
 4. **D — programs + `js` action.** Grammar, `run_program`, Today Programs
    section, run pill + generic run view, `Action::Js` (fire-and-forget).
-5. **E — `tm:fs` + `tm:db` + full `tm:data`.** File APIs; rusqlite pool +
+5. **E — `tm:fs` + `tm:db` + full `tm:data`.** File APIs (incl. the bytes
+   side-channel round-trip: `writeBytes`/`readBytes` through the op bridge,
+   binary-identical); rusqlite pool +
    journal pinning (§3.3); `points`/`occurrences`/`chastity`/`today`.
    `goalProgress` lands with G (it needs the `goal_days` schema). `data.md`
    rules.
