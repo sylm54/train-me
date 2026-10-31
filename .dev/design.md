@@ -33,6 +33,10 @@ during the design pass; later phases do not need to re-derive them.
 - boa features (`boa_engine-0.22.0/Cargo.toml`): default = `float16, xsum, temporal`. We take `default-features = false` plus `annex-b` (legacy regex/html-comment syntax authors may use); Temporal is dropped to save compile time. Relax later if a body needs it.
 - No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add). Core *does* enqueue `TimeoutJob`s from `Atomics.waitAsync` with a timeout (`src/builtins/atomics/futex.rs:562`, enqueued at `:594`) — dropping the `TimeoutJob`/`IntervalJob` executor arms is panic-safe but means such promises silently never settle; nothing in this app's authoring surface creates them.
 - Byte arrays cross the engine boundary as real buffers: `JsArrayBuffer::from_byte_block(AlignedVec<u8>, ctx)` and `JsArrayBuffer::to_vec()` (`src/object/builtins/jsarraybuffer.rs:103`, `:285`), `JsUint8Array::from_array_buffer(buffer, ctx)` / `from_iter` (`src/object/builtins/jstypedarray.rs:1020`, `:1074`) — the `tm:fs` bytes API does not go through JSON (`JsValue::to_json` is JSON-typed only).
+- `Job::FinalizationRegistryCleanupJob(NativeAsyncJob)` exists (`src/job.rs:757`; variant docs `:730-755`): the job **suspends awaiting an engine signal** — routing it into the async queue and `block_on`-ing it parks the run thread forever, and boa's docs recommend running it separately from other jobs and excluding it from `run_jobs` exit conditions (`SimpleJobExecutor` keeps a dedicated `finalization_registry_jobs` queue, `src/job.rs:873`). The host hook is spec-optional ("Implementations may omit FinalizationRegistry callbacks for any reason", `src/job.rs:746`).
+- Module loading itself rides the custom executor: `SourceTextModule` enqueues its load continuation as an async job (`src/module/source.rs:618`), and dynamic `import()` calls the loader through the same machinery (`src/vm/opcode/call/mod.rs:352`) — draining `run_jobs` settles `Module::load` and `import()` expressions alike.
+- `ContextBuilder::build()` is fallible (`JsResult<Context>`, `src/context/mod.rs:1195`). `JsValue::to_json` returns `JsResult<Option<Value>>` — `Ok(None)` is `undefined` (`src/value/conversions/serde_json.rs:115`); the op bridge maps it to JSON `null` (§2.3).
+- **Strict mode:** modules are strict by spec — and bodies are *already* strict today: the iframe shim IIFE opens with `"use strict"` (`bridge.ts:109-110`) and the body is a direct `eval` inside it, which inherits strictness. The move to modules is therefore not a strictness change; §2.4 makes strictness an explicit, documented contract instead of an accident.
 
 **Existing code this design builds on:**
 
@@ -100,7 +104,7 @@ even if backgrounded) vs `RunMode::Headless` (no Tauri app at all — the
 | --- | --- |
 | `src-tauri/src/js/mod.rs` | Public surface: `Runtime` (manager in `AppState`), `StartSpec`, `RunHandle`, `RunMode`, `start()`, settle callbacks into the engine. |
 | `src-tauri/src/js/worker.rs` | Per-run OS thread: builds the `Context`, evaluates the entry module, owns the message loop, owns all worker-side run state (widget entries, audio state cache, pending-op map). |
-| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`), a waker closure into the worker loop, `TimeoutJob`/`IntervalJob` dropped — no host surface creates them (see §0; the trade-off is that an `Atomics.waitAsync` promise with a timeout would silently never settle, which no authoring surface here produces). `run_jobs` drains to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures, no external IO). |
+| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`), a waker closure into the worker loop. Every non-enumerated arm is handled *deliberately*: `TimeoutJob`/`IntervalJob` dropped (no host surface creates them — the trade-off is that an `Atomics.waitAsync` promise with a timeout would silently never settle, which no authoring surface here produces); `Job::FinalizationRegistryCleanupJob` dropped **by explicit match arm, not an accidental `_ =>` catch-all** (the enum is `#[non_exhaustive]`) — the job suspends awaiting an engine signal, so queueing-and-`block_on`-ing it would park the run thread forever (`src/job.rs:757`, docs `:730-755`), and the host hook is spec-optional: `FinalizationRegistry` cleanup callbacks simply never fire (`SimpleJobExecutor` instead keeps them in a separate queue, `src/job.rs:873` — more machinery than this app needs). `run_jobs` drains `PromiseJob`/`AsyncJob`/`GenericJob` to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures — module loads and dynamic imports settle this way, §0 — no external IO). |
 | `src-tauri/src/js/loader.rs` | `TmModuleLoader`: resolves `tm:*` specifiers to per-run synthetic modules (§3.1) and every other specifier to files under the agent sandbox root; per-run module cache (`RefCell<HashMap<String, Module>>`) so one `(referrer, specifier)` pair yields the same `Module` across imports within a run (spec requirement, `src/module/loader/mod.rs:161`). |
 | `src-tauri/src/js/ops.rs` | The op bridge: host fn → `OpRequest { run_id, op_id, kind: OpKind, args: serde_json::Value, bytes: Option<Vec<u8>> }` over an `mpsc` to tokio; completions come back as `WorkerMsg::OpCompleted { op_id, result: Result<OpValue, String> }` where `enum OpValue { Json(serde_json::Value), Bytes(Vec<u8>) }`. The `bytes` field is the side-channel `tm:fs`'s byte APIs use — arbitrary bytes never ride the JSON envelope (`JsValue::to_json` is JSON-typed only). Worker-side conversions live here too: `OpValue::Bytes` → `JsArrayBuffer::from_byte_block` + a `JsUint8Array::from_array_buffer` view; a `writeBytes` argument is read on the worker via `JsArrayBuffer::to_vec` (§0) and shipped in `bytes`. Holds `pending: HashMap<u64, ResolvingFunctions>` on the worker. |
 | `src-tauri/src/js/store.rs` | Rust port of `src/widgets/store.ts`: widget records, prop validation via `js/widgets.rs`, done/once promise slabs, bounded event queues, removal-settles-null, script-visible state snapshots. |
@@ -119,9 +123,9 @@ even if backgrounded) vs `RunMode::Headless` (no Tauri app at all — the
 Thread body (all of this is single-threaded per run; the `Context` never
 leaves the thread):
 
-1. Build `Context` via `ContextBuilder::new().job_executor(Rc executor).module_loader(Rc loader).build()` (`src/context/mod.rs:1151`, `:1158`, `:1195`). No `boa_runtime` extensions; the global object is bare ECMAScript — programs talk to the host only through `tm:` imports.
+1. Build `Context` via `ContextBuilder::new().job_executor(Rc executor).module_loader(Rc loader).build()?` — fallible (`JsResult<Context>`, `src/context/mod.rs:1195`). No `boa_runtime` extensions; the global object is bare ECMAScript — programs talk to the host only through `tm:` imports.
 2. Entry module: `Module::parse(Source::from_reader(body.as_bytes(), Some(Path::new(&format!("/{rel_path}")))), None, &mut ctx)`. The path makes boa's error messages and the loader's relative resolution file-accurate.
-3. `module.load(&mut ctx)` → poll its `JsPromise` to settlement by draining `executor.run_jobs(&mut ctx)` between message-poll steps; then `module.link(&mut ctx)?`; then `module.evaluate(&mut ctx)?` → `JsPromise` (`src/module/mod.rs:400`, `:537`, `:581`).
+3. `module.load(&mut ctx)` → its settlement is driven by the executor itself (module loading enqueues async jobs, `src/module/source.rs:618`; §0), so poll its `JsPromise` by draining `executor.run_jobs(&mut ctx)` between message-poll steps; then `module.link(&mut ctx)?`; then `module.evaluate(&mut ctx)?` → `JsPromise` (`src/module/mod.rs:400`, `:537`, `:581`).
 4. Loop:
    - drain `try_recv` messages; for each `OpCompleted` resolve the matching pending `JsPromise` (`JsValue::from_json` for `OpValue::Json`; buffer construction for `OpValue::Bytes`, §2.1) and record side results; for `WidgetEvent`/`WidgetState`/`AudioState` update worker-side caches and settle waiter promises; for `Teardown` break;
    - `executor.run_jobs(&mut ctx)` until the queues are empty;
@@ -157,7 +161,12 @@ fn native_wait(_this: JsValue, args: &[JsValue], ctx: &mut Context)
 
 The tokio side (`js::ops` dispatcher task, plus `spawn_blocking` for
 rusqlite/`std::fs`) executes `OpKind` and replies — `OpValue::Json` for
-almost everything, `OpValue::Bytes` for `readBytes` (§2.1). **Rust-owned
+almost everything, `OpValue::Bytes` for `readBytes` (§2.1). Arg
+extraction converts outgoing values with `JsValue::to_json`; its
+`Ok(None)` (an `undefined` argument, `serde_json.rs:115`) is sent as JSON
+`null` — the boundary is defined as undefined≡null, and host fns that
+care distinguish absence via `args.len()` before conversion.
+**Rust-owned
 timing**, debug-time-machine aware: `wait` computes its deadline as
 `debug_time::now() + secs` (`debug_time.rs:43` — wall clock + debug
 offset) and re-checks it on a sliced sleep loop (each slice sleeps
@@ -193,6 +202,16 @@ evaluated verbatim:
   carry `(line, col)` — `validators.rs:726`; runtime stack line numbers are
   remapped only when present, and the doc for authors says errors are
   reported as file-absolute lines whenever boa provides them.)
+- **Bodies are strict-mode code — explicitly.** Modules are strict by
+  spec, and bodies already run strict today: the iframe shim opens with
+  `"use strict"` (`bridge.ts:109-110`) and the body is a direct `eval`
+  inside it. So the module switch changes nothing here — but the contract
+  moves from accidental to written: FORMAT.md and `tm.d.ts` state that
+  bodies are strict (implicit globals throw `ReferenceError` at runtime,
+  `with`/octal literals/duplicate parameters are parse errors). No
+  validator warning for implicit globals: assignment to an undeclared name
+  is *syntactically* fine in strict code — the failure is a runtime
+  `ReferenceError` the validator's parse-only check cannot see.
 
 ### 2.5 Files deleted by this area
 
@@ -225,7 +244,7 @@ export function wait(seconds: number): Promise<null>;
 export function show(id: string, props: WidgetProps): Promise<WidgetHandle>;
 export function hide(target: string | WidgetHandle): Promise<null>;
 export function notify(text: string): Promise<null>;
-export function fail(reason: string): Promise<never>;
+export function fail(reason: string): never;   // throws synchronously (rejects the module); `never` in tm.d.ts says so
 export function log(feature: string, action: string, details?: unknown): Promise<null>;
 export const attached: boolean;   // true when a webview renders this run
 // (widget events: w.on/w.once — handles below; screens poll + wait, §7)
@@ -237,6 +256,8 @@ export interface AudioHandle { /* §4.4 — pause/resume/stop/setVolume/
     setSpeed/position/duration/playing/end/mark/zone/timeUntil/seek/loopZone */ }
 
 // tm:fs — general files under the agent sandbox root (agent_data/)
+// Mutating ops are refused on app-managed paths (§3.3): activity.db and
+// docs/internal/** are read-only to bodies.
 export function readText(path: string): Promise<string>;
 export function writeText(path: string, contents: string): Promise<null>;
 export function appendText(path: string, contents: string): Promise<null>;
@@ -319,10 +340,32 @@ cb) → unsubscribe`, `await w.once(event)` (`null` when removed), `w.remove()`,
   and a rusqlite connection agree on the on-disk image. Bodies that want
   concurrency within a run share one `Database` handle.
 - `activity.db` is the user-visible event stream, written by the app's
-  rusqlite path (`log_activity`, `schedule.rs:153`). The sandbox sqlite
-  builtin may *read* it; agent-collected data must live in its own files.
-  `data.md` says exactly this; the validator warns when a `tm:db`/`sqlite`
-  open path names `activity.db` for write.
+  rusqlite path (`log_activity`, `schedule.rs:153`; the file lives inside
+  the sandbox root, `bash.rs:100-105`). The sandbox sqlite builtin may
+  *read* it; agent-collected data must live in its own files.
+
+**App-managed-path carve-outs (enforced, not advised).** Two things under
+the sandbox root are app-owned and must survive arbitrary bodies — the
+event stream and the app's own docs (which will include `tm.d.ts`
+itself). The runtime *rejects* (not warns) these paths:
+
+- `tm:fs` mutating ops — `writeText`/`writeBytes`/`appendText`/`mkdir`/
+  `remove`/`move` (either end)/`copy` (destination) — refuse
+  `activity.db` and everything under `docs/internal/`. Reads stay open
+  (a raw byte read of a live DB can observe a mid-commit image; harmless
+  to the DB itself — use `tm:db` readonly for coherent reads).
+- `tm:db` refuses non-`readonly` opens of `activity.db`, and any open
+  under `docs/internal/` (there are no DBs there).
+
+**Threat model, stated once in `data.md`:** everything else under
+`agent_data/` is the same trust level the bash sandbox already grants —
+the agent can already overwrite any of those files through bashkit's
+read-write `RealFs` (`bash.rs:144`), so `tm:fs` adds no new power. That
+includes raw byte writes to a Turso/rusqlite DB file, which bypass
+journaling entirely — the one-engine-per-file rule covers engines, not
+`writeBytes("my.db", …)`. The contract for bodies: never touch a DB file
+with two engines or with raw writes; the app's carve-outs above are
+defense-in-depth for the files the *app* needs, not a sandbox boundary.
 
 ### 3.4 Cargo.toml
 
@@ -703,7 +746,7 @@ declare module "tm:ui" {
   export function show(id: string, props: WidgetProps): Promise<WidgetHandle>;
   export function hide(target: string | WidgetHandle): Promise<null>;
   export function notify(text: string): Promise<null>;
-  export function fail(reason: string): Promise<never>;
+  export function fail(reason: string): never;   // throws (sync) — rejects the module
   export function log(feature: string, action: string, details?: unknown): Promise<null>;
   export const attached: boolean;
 }
@@ -716,17 +759,22 @@ declare module "tm:agent" { /* wake, decide, DecisionRequest/Decision (§9.3) */
 ```
 
 - `internal-docs/runtime-api.md` rewritten around the module imports (no
-  ambient `tm`, no iframe); `internal-docs/data.md` gains the
-  one-engine-per-file / journal-mode rules and "activity.db is read-only to
-  you"; `internal-docs/feature-files.md` gains programs, screens, and the
-  goal grammar; a new short `internal-docs/screens-programs.md` can fold
-  into feature-files instead — one place, no duplication.
+  ambient `tm`, no iframe) and states the execution contract explicitly:
+  bodies are ES modules with top-level `await`, **strict mode** (§2.4),
+  errors report file-absolute lines, `fail()` throws. `internal-docs/
+  data.md` gains the one-engine-per-file / journal-mode rules, the
+  app-managed-path carve-outs + threat model (§3.3), and "activity.db is
+  read-only to you"; `internal-docs/feature-files.md` gains programs,
+  screens, and the goal grammar; a new short
+  `internal-docs/screens-programs.md` can fold into feature-files instead
+  — one place, no duplication.
 - **FORMAT.md**: rewritten to describe capability, never version labels —
   "format v3" language and version talk die everywhere; compatibility is
   mechanical via the manifest's `min_app_version`. §3 (JS runtime
   contract) is replaced by the `tm:` module reference (pointing at
-  `docs/internal/tm.d.ts` as the typed source); §4 containers gain
-  `js/*.js` + `screens/*.js` + the `goal` keys; habits section is deleted.
+  `docs/internal/tm.d.ts` as the typed source, strict mode named);
+  §4 containers gain `js/*.js` + `screens/*.js` + the `goal` keys; habits
+  section is deleted.
 - `examples/`: `routine.js` rewritten with `import { show, wait, … } from
   "tm:ui"`; add `examples/program.js`, `examples/screen.js`,
   `examples/task-goal.js`, `examples/task-goal-time.js`; delete
@@ -752,17 +800,26 @@ re-litigate earlier ones.
    `boa_engine 0.22` + `futures-lite`); `js/` skeleton
    (mod/worker/executor/loader/ops); `tm:ui`
    (wait/show/hide stub/headless rules/log/notify/fail) + `tm:data`
-   (vars/runId); validators switch to module-goal parsing + offset change
-   (§2.4). Rust unit tests: TLA module evaluates; `wait` ordering (incl.
-   a debug-time skip fast-forwarding a pending wait); headless `show`
-   returns the stub handle; `fail` first-wins; sandbox file imports
-   resolve and are per-run; parse-error line mapping.
-2. **B — sessions move onto it.** `tm:ui` full handle surface; `js/store.rs`
+   (vars/runId). `check_js_syntax` stays script-goal in this phase — the
+   validator switch is bound to the runtime switch in B (below). Rust
+   unit tests (they parse bodies as modules directly, validator
+   untouched): TLA module evaluates; `wait` ordering (incl. a debug-time
+   skip fast-forwarding a pending wait); headless `show` returns the stub
+   handle; `fail` first-wins; sandbox file imports resolve and are
+   per-run; worker-side error-line remap.
+2. **B — sessions move onto it (validator + runtime switch together).**
+   `tm:ui` full handle surface; `js/store.rs`
    + `js/widgets.rs` (ported validators); event/commands protocol (§4.1–
    4.2); `v2_start_run` starts the run in Rust (body/vars stop crossing to
    the webview); ScriptSessionView + Stage rewrite (§4.3); audio manager
-   rewrite (§4.4); voice save round-trip; **delete** `bridge.ts`,
-   `routineRuntime.ts`, iframe path, webview `WidgetStore`.
+   rewrite (§4.4); voice save round-trip; **in the same phase**,
+   `check_js_syntax` switches to module-goal parsing with the §2.4 offset
+   change — module syntax (`import`/`export`/TLA) must not validate legal
+   a moment before the runtime can execute it (the iframe wrapper wraps
+   the body in a function, where `import` declarations are illegal, so a
+   module-valid file would die instantly at eval between the two
+   switches); **delete** `bridge.ts`, `routineRuntime.ts`, iframe path,
+   webview `WidgetStore`.
 3. **C — flow layout + widgets.** Flow Stage; `stack` (+child placement
    props); `progress`/`stat`/`chart`; delete `area`/`z` everywhere;
    media/beatmeter adaptation. Rust validators for the new types.
@@ -770,7 +827,9 @@ re-litigate earlier ones.
    section, run pill + generic run view, `Action::Js` (fire-and-forget).
 5. **E — `tm:fs` + `tm:db` + full `tm:data`.** File APIs (incl. the bytes
    side-channel round-trip: `writeBytes`/`readBytes` through the op bridge,
-   binary-identical); rusqlite pool +
+   binary-identical; and the §3.3 carve-outs: every mutating op on
+   `activity.db`/`docs/internal/**` rejects, `tm:db` readonly-only on
+   `activity.db`); rusqlite pool +
    journal pinning (§3.3); `points`/`occurrences`/`chastity`/`today`.
    `goalProgress` lands with G (it needs the `goal_days` schema). `data.md`
    rules.
