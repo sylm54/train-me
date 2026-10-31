@@ -229,23 +229,28 @@ export function lint(rootArg: string): number {
     const agentDir = join(root, part, "agent_files");
     if (!statSync(agentDir, { throwIfNoEntry: false })?.isDirectory()) continue;
 
-    // Containers. Routines/tasks are v3 `.js` scripts (comment front-matter
-    // + JS body); habits stay `.md`. Mirrors the app's validator, which only
-    // picks the matching extension per directory.
-    const containers: [string, (c: string, d: Diag[]) => ParsedContainer | null, string][] = [
-      ["routines", validateRoutine, ".js"],
-      ["habits", validateHabit, ".md"],
-      ["tasks", validateTask, ".js"],
+    // Containers. Routines/tasks are v3 scripts (`.js` verbatim or `.ts` —
+    // TypeScript, checked + stripped by the app's embedded compiler); habits
+    // stay `.md`. The CLI parses front matter only — body checking (.js
+    // syntax, .ts typecheck) is the app validator's job.
+    const containers: [string, (c: string, d: Diag[]) => ParsedContainer | null, string[]][] = [
+      ["routines", validateRoutine, [".js", ".ts"]],
+      ["habits", validateHabit, [".md"]],
+      ["tasks", validateTask, [".js", ".ts"]],
     ];
-    for (const [dir, validate, ext] of containers) {
+    for (const [dir, validate, exts] of containers) {
       const full = join(agentDir, dir);
       if (!statSync(full, { throwIfNoEntry: false })?.isDirectory()) continue;
       for (const f of readdirSync(full).sort()) {
-        if (!f.toLowerCase().endsWith(ext)) continue;
+        const matchedExt = exts.find((ext) => f.toLowerCase().endsWith(ext));
+        if (!matchedExt) continue;
         const diags: Diag[] = [];
         let parsed: ParsedContainer | null = null;
         try {
-          parsed = validate(readFileSync(join(full, f), "utf-8"), diags);
+          parsed =
+            matchedExt === ".js" || matchedExt === ".ts"
+              ? validate(readFileSync(join(full, f), "utf-8"), diags, matchedExt as ".js" | ".ts")
+              : validate(readFileSync(join(full, f), "utf-8"), diags);
         } catch (e) {
           diags.push({ severity: "error", message: `unexpected error: ${e}` });
         }
@@ -474,8 +479,12 @@ export function lint(rootArg: string): number {
     }
   }
   for (const template of allTemplates) {
-    // Bare names map to `tasks/<name>.js` (v3 templates are .js scripts).
-    const rel = template.endsWith(".js") ? template : `tasks/${template}.js`;
+    // Bare names map to `tasks/<name>.js` (or the `.ts` sibling).
+    const rel = template.endsWith(".js")
+      ? template
+      : existsInAnyPart(`tasks/${template}.ts`) && !existsInAnyPart(`tasks/${template}.js`)
+        ? `tasks/${template}.ts`
+        : `tasks/${template}.js`;
     if (!existsInAnyPart(rel)) {
       refDiags.push({
         severity: "error",
