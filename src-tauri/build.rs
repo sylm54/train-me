@@ -39,13 +39,18 @@ fn main() {
     // mode schedule.rs documents for the notification plugin). Declaring
     // the dependency on the linker line gives every linked target (the
     // app included — identical declaration to a stock Win32 app) a
-    // manifest entry that resolves comctl32 v6.
-    println!(
-        "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
-         name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
-         publicKeyToken='6595b64144ccf1df' language='*' \
-         processorArchitecture='*'"
-    );
+    // manifest entry that resolves comctl32 v6. The flag is MSVC-only,
+    // so gate it on the target (CARGO_CFG_TARGET_OS, not the host):
+    // emitting it for Android puts it on the NDK clang link line, which
+    // rejects it as a missing file.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
+             name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+             publicKeyToken='6595b64144ccf1df' language='*' \
+             processorArchitecture='*'"
+        );
+    }
 
     tauri_build::build()
 }
