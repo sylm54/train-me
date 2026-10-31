@@ -8,9 +8,16 @@ source of truth for the feature-file grammar — the framework CLI mirror
 (`tools/framework-cli`) follows it, never the other way around.
 
 Line references below were verified against the working tree during the
-design pass (commit `e964828`). boa API facts were verified against the
-vendored 0.22.0 sources under
-`~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+design pass and re-verified after **work areas A+B landed** (commits
+`f1fe277` — boa runtime replaces the iframe bridge — and `361da27` —
+test-clock serialization). Areas A and B are recorded below as *as-built*
+(they are the foundation later phases build on); areas C–K are the
+forward contract. boa API facts were verified against the vendored 0.22.0
+sources under
+`~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`
+(`JobExecutor` at `boa_engine-0.22.0/src/job.rs:795`, `ModuleLoader` at
+`src/module/loader/mod.rs:148` — re-checked this pass) and are exercised
+by the landed runtime's test suite (`src-tauri/src/js/tests.rs`).
 
 ---
 
@@ -36,21 +43,20 @@ during the design pass; later phases do not need to re-derive them.
 - `Job::FinalizationRegistryCleanupJob(NativeAsyncJob)` exists (`src/job.rs:757`; variant docs `:730-755`): the job **suspends awaiting an engine signal** — routing it into the async queue and `block_on`-ing it parks the run thread forever, and boa's docs recommend running it separately from other jobs and excluding it from `run_jobs` exit conditions (`SimpleJobExecutor` keeps a dedicated `finalization_registry_jobs` queue, `src/job.rs:873`). The host hook is spec-optional ("Implementations may omit FinalizationRegistry callbacks for any reason", `src/job.rs:746`).
 - Module loading itself rides the custom executor: `SourceTextModule` enqueues its load continuation as an async job (`src/module/source.rs:618`), and dynamic `import()` calls the loader through the same machinery (`src/vm/opcode/call/mod.rs:352`) — draining `run_jobs` settles `Module::load` and `import()` expressions alike.
 - `ContextBuilder::build()` is fallible (`JsResult<Context>`, `src/context/mod.rs:1195`). `JsValue::to_json` returns `JsResult<Option<Value>>` — `Ok(None)` is `undefined` (`src/value/conversions/serde_json.rs:115`); the op bridge maps it to JSON `null` (§2.3).
-- **Strict mode:** modules are strict by spec — and bodies are *already* strict today: the iframe shim IIFE opens with `"use strict"` (`bridge.ts:109-110`) and the body is a direct `eval` inside it, which inherits strictness. The move to modules is therefore not a strictness change; §2.4 makes strictness an explicit, documented contract instead of an accident.
+- **Strict mode:** modules are strict by spec — and bodies were already strict before the switch: the (deleted) iframe shim opened with `"use strict"` and `eval`'d the body inside it. The landed module runtime (`validators.rs:689` `check_js_syntax`, module-goal) therefore changed nothing about strictness; §2.4 makes strictness an explicit, documented contract (the docs pass, area K, is what writes it down).
 
 **Existing code this design builds on:**
 
-- Worker-thread pattern for `!Send` engines: `src-tauri/src/bash.rs:106` (`create_bash_sandbox`) — dedicated OS thread, `mpsc` requests, `oneshot` replies, tokio multi-thread runtime inside the thread for `block_on`.
-- Sandbox path containment: `bash::resolve_under(root, rel)` (used across `schedule.rs`, e.g. `src-tauri/src/schedule.rs:1154`).
-- Widget store semantics (event queue, `once` waiters, removal-settles-null, state snapshots): `src/widgets/store.ts` — ported to Rust, not reinvented.
-- Widget prop validation + framework props (`area`/`z`, to be deleted): `src/widgets/registry.tsx:179` (`validateWidgetProps`).
-- Run claim / window guard / actions: `schedule.rs:1111` (`v2_start_run`), `:1378` (`finish_run_inner` window guard), `:221` (`execute_actions`), `Action::Agent` → `AGENT_WAKE` hook at `schedule.rs:278`.
-- Run-context vars: `schedule.rs:914` (`build_run_context`).
-- Habit day accounting (count/minutes, min/max, immediate max-breach, day resolve): `schedule.rs:1572` (`habit_log_inner`), `:730` (`habit_day_resolve`).
+- Worker-thread pattern for `!Send` engines: `src-tauri/src/bash.rs:106` (`create_bash_sandbox`) — dedicated OS thread, `mpsc` requests, `oneshot` replies, tokio multi-thread runtime inside the thread for `block_on`. The js runtime follows it (`js/mod.rs:161`, `std::thread::Builder` per run).
+- Sandbox path containment: `bash::resolve_under(root, rel)` (used across `schedule.rs`).
+- Widget store semantics (event queue, `once` waiters, removal-settles-null, state snapshots): originally `src/widgets/store.ts`, now ported to Rust as `src-tauri/src/js/store.rs` (area A landed; the webview class is deleted).
+- Widget prop validation: Rust-side since area A — `js/widgets.rs:132` (`validate_widget_props`), per-type validators in the same file; the webview `src/widgets/registry.tsx` keeps only the component map + `WidgetControl` contract.
+- Run claim / window guard / actions: `schedule.rs:1132` (`v2_start_run`), `:1437` (`finish_run_inner` window guard), `:228` (`execute_actions`), `Action::Agent` → `AGENT_WAKE` hook at `schedule.rs:286` (dispatch at `:296`).
+- Run-context vars: `schedule.rs:921` (`build_run_context`).
+- Habit day accounting (count/minutes, min/max, immediate max-breach, day resolve): `schedule.rs:1642` (`habit_log_inner`), `:737` (`habit_day_resolve`); `habit_days` schema in `ensure_schema`, `schedule.rs:62`/`:87`.
 - Headless precedent: `agent_wakes.rs:785` (`cold_wake` building `AgentRuntime::new_headless(data_dir)` with no Tauri app/webview).
 - Agent provider layer for `tm.agent.decide`: `agent/providers.rs:80` (`ModelHandle`, non-streaming `completion()` at `:114`), `config_for` slot fallback at `:128`.
-- Audio playback is webview-side by design (HTML media via the loopback server — `src/lib/runtime/scriptHandle.ts` ManifestPlayer walk; the loopback server exists because Android chokes on `asset://` streaming, `src-tauri/Cargo.toml` axum comment).
-- Parse-error line mapping today: `validators.rs:689` (`check_js_syntax`) wraps bodies in `(async () => {\n...\n})` and maps `file_line = body_first_line + L - 2`; the iframe shim reproduces the same one-line offset (`bridge.ts:336`).
+- Audio playback is webview-side by design (HTML media via the loopback server; the loopback server exists because Android chokes on `asset://` streaming, `src-tauri/Cargo.toml` axum comment). Since area A the webview audio manager is `src/lib/runtime/scriptHandle.ts` (rewritten, event-driven — §4.4).
 - Docs seeding: `bash.rs:621` (`seed_internal_docs`, `include_str!` from `src-tauri/internal-docs/` → `agent_data/docs/internal/`, overwritten on change); examples seeding at `bash.rs:559`.
 
 ---
@@ -87,143 +93,103 @@ Four run kinds share one runtime: **routine** sessions, **task** sessions,
 **programs** (`js/*.js`, new), and **screens** (`screens/*.js`, new —
 stay-mounted, never settle). Screens and a session can be mounted at once;
 each run context is an independent thread, so N simultaneous contexts are
-free.
+free. As built, `RunKind` (`js/ops.rs:46`) has the `Routine`/`Task` arms;
+`Program` and `Screen` land in areas D and F.
 
 Mode is orthogonal to kind: `RunMode::Attached(AppHandle)` (webview alive,
 even if backgrounded) vs `RunMode::Headless` (no Tauri app at all — the
-`agent_wakes` cold path). UI ops degrade deterministically headless
-(§8).
+`agent_wakes` cold path) — `js/ops.rs:38`. UI ops degrade deterministically
+headless (§8).
 
 ---
 
-## 2. Work area A — the JS runtime in Rust (`src-tauri/src/js/`)
+## 2. Work area A — the JS runtime in Rust (`src-tauri/src/js/`) — **LANDED** (`f1fe277`)
 
-### 2.1 New files and responsibilities
+This area is implemented; the record below is what later phases build on.
+`AppState` holds `pub js: Arc<js::Runtime>` (`src-tauri/src/lib.rs:96`);
+`js::Runtime::new_headless(data_dir)` exists for the cold path/tests.
+
+### 2.1 Files and responsibilities (as built)
 
 | File | Responsibility |
 | --- | --- |
-| `src-tauri/src/js/mod.rs` | Public surface: `Runtime` (manager in `AppState`), `StartSpec`, `RunHandle`, `RunMode`, `start()`, settle callbacks into the engine. |
-| `src-tauri/src/js/worker.rs` | Per-run OS thread: builds the `Context`, evaluates the entry module, owns the message loop, owns all worker-side run state (widget entries, audio state cache, pending-op map). |
-| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`), a waker closure into the worker loop. Every non-enumerated arm is handled *deliberately*: `TimeoutJob`/`IntervalJob` dropped (no host surface creates them — the trade-off is that an `Atomics.waitAsync` promise with a timeout would silently never settle, which no authoring surface here produces); `Job::FinalizationRegistryCleanupJob` dropped **by explicit match arm, not an accidental `_ =>` catch-all** (the enum is `#[non_exhaustive]`) — the job suspends awaiting an engine signal, so queueing-and-`block_on`-ing it would park the run thread forever (`src/job.rs:757`, docs `:730-755`), and the host hook is spec-optional: `FinalizationRegistry` cleanup callbacks simply never fire (`SimpleJobExecutor` instead keeps them in a separate queue, `src/job.rs:873` — more machinery than this app needs). `run_jobs` drains `PromiseJob`/`AsyncJob`/`GenericJob` to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures — module loads and dynamic imports settle this way, §0 — no external IO). |
-| `src-tauri/src/js/loader.rs` | `TmModuleLoader`: resolves `tm:*` specifiers to per-run synthetic modules (§3.1) and every other specifier to files under the agent sandbox root; per-run module cache (`RefCell<HashMap<String, Module>>`) so one `(referrer, specifier)` pair yields the same `Module` across imports within a run (spec requirement, `src/module/loader/mod.rs:161`). |
-| `src-tauri/src/js/ops.rs` | The op bridge: host fn → `OpRequest { run_id, op_id, kind: OpKind, args: serde_json::Value, bytes: Option<Vec<u8>> }` over an `mpsc` to tokio; completions come back as `WorkerMsg::OpCompleted { op_id, result: Result<OpValue, String> }` where `enum OpValue { Json(serde_json::Value), Bytes(Vec<u8>) }`. The `bytes` field is the side-channel `tm:fs`'s byte APIs use — arbitrary bytes never ride the JSON envelope (`JsValue::to_json` is JSON-typed only). Worker-side conversions live here too: `OpValue::Bytes` → `JsArrayBuffer::from_byte_block` + a `JsUint8Array::from_array_buffer` view; a `writeBytes` argument is read on the worker via `JsArrayBuffer::to_vec` (§0) and shipped in `bytes`. Holds `pending: HashMap<u64, ResolvingFunctions>` on the worker. |
-| `src-tauri/src/js/store.rs` | Rust port of `src/widgets/store.ts`: widget records, prop validation via `js/widgets.rs`, done/once promise slabs, bounded event queues, removal-settles-null, script-visible state snapshots. |
-| `src-tauri/src/js/widgets.rs` | Widget prop validators ported from `src/widgets/*.tsx` validators + the new `stack`/`progress`/`stat`/`chart` types (§5). No React here — validation only. |
-| `src-tauri/src/js/modules/{ui,audio,fs,db,data,agent}.rs` | The `tm:` module surfaces (§3). Each exports a table of `(name, native fn, arity)` used to build the synthetic module and, where useful, shared `Send` run state (`Arc<RunShared>`). |
-| `src-tauri/src/js/audio.rs` | Worker-side audio handle state cache (`position/duration/playing` per handle), nominal-position math ported from `src/lib/runtime/scriptTree.ts` (`collectNodeNames`, `nominalOffsetOf`, `segmentDuration`) for headless mark/zone/timeUntil. |
+| `src-tauri/src/js/mod.rs` | Public surface: `Runtime` (manager, run registry, idempotent `start` for re-opened runs), `StartSpec`, `RunHandle`, `teardown`/`give_up_blocking`, and all `tm_*` Tauri commands. |
+| `src-tauri/src/js/worker.rs` | Per-run OS thread (`js-<run_id>`): builds the `Context`, `Module::parse` → `load` (settled by draining `run_jobs`) → `link` → `evaluate`, owns the message loop, pending-op promise map, first-wins `fail`, settle callback into the engine, and `remap_error_lines` (boa line → file line). |
+| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`), a waker closure into the worker loop. `TimeoutJob`/`IntervalJob` dropped (no host surface creates them — the trade-off is that an `Atomics.waitAsync` promise with a timeout would silently never settle, which no authoring surface here produces); `Job::FinalizationRegistryCleanupJob` dropped **by explicit match arm, not an accidental `_ =>` catch-all** (the enum is `#[non_exhaustive]`) — the job suspends awaiting an engine signal, so queueing-and-`block_on`-ing it would park the run thread forever (`src/job.rs:757`, docs `:730-755`), and the host hook is spec-optional: `FinalizationRegistry` cleanup callbacks simply never fire. `run_jobs` drains `PromiseJob`/`AsyncJob`/`GenericJob` to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures — module loads and dynamic imports settle this way, §0). |
+| `src-tauri/src/js/loader.rs` | `TmModuleLoader`: resolves `tm:*` specifiers to per-run synthetic modules (§3.1) and every other specifier to files under the agent sandbox root; per-run module cache so one `(referrer, specifier)` pair yields the same `Module` across imports within a run. |
+| `src-tauri/src/js/ops.rs` | The tokio side: `RuntimeEnv`, `RunMode`/`RunKind`/`RunShared`, `OpRequest`/`OpKind` dispatcher (one spawned task per op — concurrent), `WorkerMsg` enum, debug-time-aware sliced `wait`, manifest pipeline + headless nominal audio clock, `Snapshot` for late attach. `OpKind` today: `Wait`, `Log`, `Notify`, `WidgetSave`, `AudioPrepare`, `AudioPlay`, `AudioControl`. `tm:fs`/`tm:db`/full `tm:data` (§3.3) and `tm:agent` (§9.3) add ops here. |
+| `src-tauri/src/js/store.rs` | Rust port of the old webview widget store: widget records, event queues, done/once waiters, removal-settles-null, state snapshots, `Snapshot` replies. |
+| `src-tauri/src/js/widgets.rs` | All per-type widget prop validators + the framework `area`/`z` props (still present — §5.1 deletes them). No React here — validation only. |
+| `src-tauri/src/js/modules/mod.rs` | `synthetic_module(core, EXPORTS, build)` — the shared builder for `tm:` modules (`Module::synthetic` + `SyntheticModuleInitializer::from_copy_closure_with_captures` over a `Trace`-safe `CoreCapture`). **This is the extension point for the phase 5/9 module files (`fs.rs`, `db.rs`, `agent.rs`).** |
+| `src-tauri/src/js/modules/{ui,audio,data}.rs` | The landed `tm:` surfaces (§3): `ui` = wait/show/hide/notify/fail/log/attached + the widget-handle native object; `audio` = prepare/play + `AudioHandle`; `data` = vars/runId (full `tm:data` lands in phase 5). |
+| `src-tauri/src/js/audio.rs` | Worker-side audio handle state cache + the prepared-script tree; nominal-position math ported from `src/lib/runtime/scriptTree.ts` for headless mark/zone/timeUntil. |
+| `src-tauri/src/js/tests.rs` | Runtime-core tests (24): TLA modules, wait ordering + debug-time skip, headless stubs, per-run imports, nominal-clock audio, concurrency, teardown, examples parse. |
 
-`AppState` gains `pub js: Arc<js::Runtime>` (`src-tauri/src/lib.rs:81`).
-`js::Runtime::new_headless(data_dir: PathBuf)` exists for the cold path
-(mirrors `AgentRuntime::new_headless`, `agent/runner.rs:376`).
+`src-tauri/build.rs` declares the Common-Controls v6 manifest dependency for
+test binaries (js tests root the Tauri command machinery, whose comctl32
+imports otherwise kill the test exe with `STATUS_ENTRYPOINT_NOT_FOUND`).
 
-### 2.2 Run lifecycle (worker thread)
+### 2.2 Run lifecycle (worker thread) — as built
 
-`js::Runtime::start(spec)` spawns a named thread `js-<run_id>` and returns a
-`RunHandle { run_id, tx: mpsc::Sender<WorkerMsg>, settle: oneshot… }`.
-Thread body (all of this is single-threaded per run; the `Context` never
-leaves the thread):
+`js::Runtime::start(spec)` spawns the thread and registers a `LiveRun`;
+`start` on an already-live run id returns the existing handle (session view
+re-open → `tm_attach_run`). Loop as designed: drain `try_recv` messages
+(`OpCompleted` resolves pending promises, `WidgetEvent`/`WidgetState`/
+`WidgetDone`/`AudioEvent`/`AudioStarted`/`AudioCtl`/`WidgetSaveResult`/
+`GetSnapshot` update caches and settle waiters, `Teardown` breaks) →
+`executor.run_jobs` → settle checks (fail flag; entry promise
+fulfilled/rejected) → park on `rx.recv()`. Teardown mid-`await` drops the
+context (pending promises are GC'd, the body never resumes). Known
+limitation, accepted and documented for authors: a **synchronous** infinite
+loop cannot be interrupted; with per-run threads the damage is one parked
+thread and the engine-side give-up still fails the run.
 
-1. Build `Context` via `ContextBuilder::new().job_executor(Rc executor).module_loader(Rc loader).build()?` — fallible (`JsResult<Context>`, `src/context/mod.rs:1195`). No `boa_runtime` extensions; the global object is bare ECMAScript — programs talk to the host only through `tm:` imports.
-2. Entry module: `Module::parse(Source::from_reader(body.as_bytes(), Some(Path::new(&format!("/{rel_path}")))), None, &mut ctx)`. The path makes boa's error messages and the loader's relative resolution file-accurate.
-3. `module.load(&mut ctx)` → its settlement is driven by the executor itself (module loading enqueues async jobs, `src/module/source.rs:618`; §0), so poll its `JsPromise` by draining `executor.run_jobs(&mut ctx)` between message-poll steps; then `module.link(&mut ctx)?`; then `module.evaluate(&mut ctx)?` → `JsPromise` (`src/module/mod.rs:400`, `:537`, `:581`).
-4. Loop:
-   - drain `try_recv` messages; for each `OpCompleted` resolve the matching pending `JsPromise` (`JsValue::from_json` for `OpValue::Json`; buffer construction for `OpValue::Bytes`, §2.1) and record side results; for `WidgetEvent`/`WidgetState`/`AudioState` update worker-side caches and settle waiter promises; for `Teardown` break;
-   - `executor.run_jobs(&mut ctx)` until the queues are empty;
-   - check settle conditions: `fail` flag set → failure; entry promise `state()` is `Fulfilled` → success; `Rejected` → failure with the error's message (plus stack, §2.4);
-   - if nothing happened, `rx.recv()` (park) — tokio completions and webview invokes arrive as messages, so there is no timer bookkeeping on the worker.
-5. On settle/teardown: run `RunOutcome` callback (engine finish/fail for sessions, log-only for programs, nothing for screens), drop the `Context`, exit thread.
+### 2.3 Host functions returning `JsPromise` — as built
 
-`Teardown` mid-`await` simply drops the context (pending promises are GC'd,
-the body never resumes) — same end state as today's reject-everything
-teardown (`routineRuntime.ts:234`). Known limitation, accepted and
-documented for authors: a **synchronous** infinite loop cannot be
-interrupted; with per-run threads the damage is one parked thread and the
-engine-side give-up still fails the run.
+Every async host fn creates a pending `JsPromise`, registers its
+resolving functions under an op id, and sends an `OpRequest` over the
+unbounded channel to the tokio dispatcher (§2.1 `ops.rs`). Timing is
+Rust-owned and debug-time-machine aware: `Wait` computes its deadline from
+`debug_time::now()` and re-checks on a sliced sleep loop (each slice
+`min(remaining, 1s)`, then re-read the shifted clock), so a debug
+time-machine skip fast-forwards pending waits the same way it moves
+window/lapse logic. (The test that exercises this shifts the process-global
+engine clock; `debug_time::TEST_CLOCK` serializes it against schedule
+tests reading the clock — `361da27`.) In release builds the offset is
+const-0 and the loop is just a sleep. `fail(reason)` is first-wins and
+returns `Err(JsError)`; if the body catches it and resolves anyway, the
+settle check still reports failure with the recorded reason.
 
-### 2.3 Host functions returning `JsPromise`
+### 2.4 Line offsets (validator ↔ runtime alignment) — as built
 
-Every async host fn follows one pattern (ops live on tokio; the worker only
-resolves):
+Bodies are parsed and evaluated verbatim as modules on both sides:
 
-```rust
-fn native_wait(_this: JsValue, args: &[JsValue], ctx: &mut Context)
-    -> JsResult<JsValue>
-{
-    let secs = f64::from_js(&args[0], ctx)?;          // arg extraction
-    let (promise, resolve_fns) = JsPromise::new_pending(ctx);
-    let op_id = shared.next_op_id();                   // Arc<RunShared>
-    worker.pending.insert(op_id, resolve_fns);
-    shared.op_tx.send(OpRequest { run_id, op_id,
-        kind: OpKind::Wait { secs }, args: json!(null), bytes: None });
-    Ok(promise.into())
-}
-```
-
-The tokio side (`js::ops` dispatcher task, plus `spawn_blocking` for
-rusqlite/`std::fs`) executes `OpKind` and replies — `OpValue::Json` for
-almost everything, `OpValue::Bytes` for `readBytes` (§2.1). Arg
-extraction converts outgoing values with `JsValue::to_json`; its
-`Ok(None)` (an `undefined` argument, `serde_json.rs:115`) is sent as JSON
-`null` — the boundary is defined as undefined≡null, and host fns that
-care distinguish absence via `args.len()` before conversion.
-**Rust-owned
-timing**, debug-time-machine aware: `wait` computes its deadline as
-`debug_time::now() + secs` (`debug_time.rs:43` — wall clock + debug
-offset) and re-checks it on a sliced sleep loop (each slice sleeps
-`min(remaining, 1s)` on `tokio::time::sleep`, then re-reads the shifted
-clock), so a debug time-machine skip fast-forwards pending waits the same
-way it moves window/lapse logic — a plain `sleep` would read the OS clock
-and desynchronize the body from the engine (with §8 auto-start, a skip
-would tear down a body that is still legitimately waiting). In release
-builds the offset is const-0 (`debug_time.rs:25`) and the loop is just a
-sleep. Give-up clears all pending ops by dropping the `RunShared`
-completion route (teardown message wins).
-
-`fail(reason)` records the reason into `RunShared` (`first-wins`, exactly
-today's `failReason`, `routineRuntime.ts:125`) and returns
-`Err(JsError)`; if the body catches it and resolves anyway, the settle
-check still reports failure with the recorded reason.
-
-### 2.4 Line offsets (validator ↔ runtime alignment)
-
-With modules, the wrapper dies on **both** sides — bodies are parsed and
-evaluated verbatim:
-
-- `validators.rs::check_js_syntax` switches from the `(async () => {…})`
-  script wrapper to `parser.parse_module(...)` (boa `Parser` module-goal;
-  the `Scope`/`Interner` inputs stay as-is). Mapping becomes
-  `file_line = body_first_line + L - 1` (`js_body_first_line`,
-  `format.rs:506`). `import`/`export` and top-level `await` become *legal*
-  (they were wrapper-rejected before); the destructure line of the old
-  wrapper (`const { wait, … } = tm;`) disappears from runtime too.
-- Runtime rejections: surface `JsError`'s message; when the error object's
-  `stack` string carries `at line L` fragments, remap with the same
-  formula before logging/reporting. (Parse-error positions are verified to
-  carry `(line, col)` — `validators.rs:726`; runtime stack line numbers are
-  remapped only when present, and the doc for authors says errors are
-  reported as file-absolute lines whenever boa provides them.)
+- `validators.rs::check_js_syntax` (`validators.rs:689`) parses
+  module-goal (`parser.parse_module`) and maps
+  `file_line = body_first_line + L - 1`, clamped to the body's last line
+  (`validators.rs:711`; `js_body_first_line` at `format.rs:506`).
+  `import`/`export` and top-level `await` are legal (they execute — the
+  landed runtime evaluates modules with real TLA).
+- Runtime rejections: the worker surfaces `JsError` messages through
+  `remap_error_lines` (`js/worker.rs`), applied at parse/link/evaluate and
+  on settle (`js/worker.rs:198`, `:230`, `:236`); errors are reported as
+  file-absolute lines whenever boa provides them.
 - **Bodies are strict-mode code — explicitly.** Modules are strict by
-  spec, and bodies already run strict today: the iframe shim opens with
-  `"use strict"` (`bridge.ts:109-110`) and the body is a direct `eval`
-  inside it. So the module switch changes nothing here — but the contract
-  moves from accidental to written: FORMAT.md and `tm.d.ts` state that
-  bodies are strict (implicit globals throw `ReferenceError` at runtime,
-  `with`/octal literals/duplicate parameters are parse errors). No
-  validator warning for implicit globals: assignment to an undeclared name
-  is *syntactically* fine in strict code — the failure is a runtime
-  `ReferenceError` the validator's parse-only check cannot see.
+  spec; bodies were already strict before (see §0). The contract is
+  written down for authors in area K (FORMAT.md + `tm.d.ts`): implicit
+  globals throw `ReferenceError` at runtime, `with`/octal literals/
+  duplicate parameters are parse errors. No validator warning for implicit
+  globals: assignment to an undeclared name is *syntactically* fine in
+  strict code — the failure is a runtime `ReferenceError` the validator's
+  parse-only check cannot see.
 
-### 2.5 Files deleted by this area
+### 2.5 Files deleted by this area — deleted
 
-- `src/lib/runtime/bridge.ts` (iframe shim + postMessage RPC)
-- `src/lib/runtime/routineRuntime.ts` (iframe lifecycle + parent ops)
-- The hidden-iframe creation path, `SANDBOX_SRCDOC`, and the `tm` ambient
-  object entirely.
-
-`src/lib/runtime/scriptHandle.ts` is *rewritten*, not deleted: it becomes
-the event-driven webview audio manager (§4.4) keeping
-prepare/play/pause/seek/loopZone and the nominal-timeline walk
-(`ManifestPlayer` stays a webview component).
+`src/lib/runtime/bridge.ts`, `src/lib/runtime/routineRuntime.ts`, the
+hidden-iframe creation path, the ambient `tm` object, and the webview
+`src/widgets/store.ts` are gone. `src/lib/runtime/` now holds
+`runRenderer.ts` (per-run record store fed by events), the rewritten
+`scriptHandle.ts` (event-driven audio manager, §4.4), and `scriptTree.ts`.
 
 ---
 
@@ -232,9 +198,28 @@ prepare/play/pause/seek/loopZone and the nominal-timeline walk
 Importable virtual modules instead of an ambient `tm`. The loader
 recognizes exactly the bare specifiers `tm:ui`, `tm:audio`, `tm:fs`,
 `tm:db`, `tm:data`, `tm:agent`; anything else resolves as a sandbox file
-(§3.2). Each `tm:` module is built per run as a `Module::synthetic` whose
-initializer `set_export`s native functions (`src/module/mod.rs:306`,
-`src/module/synthetic.rs:201`). `tm.d.ts` (§10) is the authoring contract.
+(§3.2). Each `tm:` module is built per run via
+`modules/mod.rs::synthetic_module` whose initializer `set_export`s native
+functions (`src/module/mod.rs:306`, `src/module/synthetic.rs:201`). As
+built, `tm:ui`, `tm:audio`, and `tm:data` (vars/runId only) exist;
+`tm:fs`, `tm:db`, the full `tm:data`, and `tm:agent` are phase 5/9 work
+(§3.3, §9.3) — unknown `tm:` specifiers are load errors today
+(`js/modules/mod.rs:5`). `tm.d.ts` (§10) is the authoring contract.
+
+**Op-bridge extension for bytes (phase 5).** The dispatcher's
+`OpRequest`/reply path carries JSON only today. For `tm:fs` byte APIs,
+extend the envelope with a side channel: `OpRequest` gains
+`bytes: Option<Vec<u8>>` (outgoing `writeBytes` argument) and the reply
+becomes `Result<OpValue, String>` with `enum OpValue { Json(Value),
+Bytes(Vec<u8>) }` — arbitrary bytes never ride the JSON envelope
+(`JsValue::to_json` is JSON-typed only, §0). Worker-side conversions:
+`OpValue::Bytes` → `JsArrayBuffer::from_byte_block` + a
+`JsUint8Array::from_array_buffer` view; a `writeBytes` argument is read on
+the worker via `JsArrayBuffer::to_vec` (§0). Arg extraction converts
+outgoing values with `JsValue::to_json`; its `Ok(None)` (an `undefined`
+argument, `serde_json.rs:115`) is sent as JSON `null` — the boundary is
+defined as undefined≡null, and host fns that care distinguish absence via
+`args.len()` before conversion.
 
 ### 3.1 Module list with signatures
 
@@ -304,7 +289,7 @@ getter over the worker-side snapshot cache), `w.set(patch)`, `w.on(event,
 cb) → unsubscribe`, `await w.once(event)` (`null` when removed), `w.remove()`,
 `w.save(name)` (voice round-trip, §4.5).
 
-### 3.2 File-module resolution (the loader's non-`tm:` path)
+### 3.2 File-module resolution (the loader's non-`tm:` path) — **LANDED**
 
 - Specifiers starting `./`/`../`/`/` resolve against
   `referrer.path()` (`src/module/loader/mod.rs:122`); bare specifiers
@@ -367,23 +352,27 @@ journaling entirely — the one-engine-per-file rule covers engines, not
 with two engines or with raw writes; the app's carve-outs above are
 defense-in-depth for the files the *app* needs, not a sandbox boundary.
 
-### 3.4 Cargo.toml
+### 3.4 Cargo.toml — **LANDED**
 
 ```toml
 boa_engine = { version = "0.22.0", default-features = false, features = ["annex-b"] }
+boa_parser = "0.22.0"
+boa_ast = "0.22.0"
+boa_interner = "0.22.0"
 # Direct dep for `futures_lite::future::block_on` in TmJobExecutor (the same
 # approach boa's own SimpleJobExecutor uses internally). Already in the graph
-# as a transitive dep (Cargo.lock: futures-lite 2.6.1); declaring it pins it
-# for our use instead of relying on boa's internals keeping it.
+# as a transitive dep; declared to pin it for our use.
 futures-lite = "2.6"
 ```
 
-Same 0.22 line as the pinned parser crates. `boa_runtime` /
-`boa_wintertc` are **not** added.
+All present in `src-tauri/Cargo.toml` (`:172-181`) since area A. Same
+0.22 line as the parser crates. `boa_runtime` / `boa_wintertc` are **not**
+added. Area E needs no new boa crates; rusqlite is already a dependency
+(the engine's own DBs use it).
 
 ---
 
-## 4. Work area C — runtime ↔ webview protocol
+## 4. Work area C — runtime ↔ webview protocol — **LANDED** (`f1fe277`)
 
 ### 4.1 Rust → webview (Tauri events; payloads carry `run_id` + per-run `seq`)
 
@@ -391,59 +380,66 @@ Same 0.22 line as the pinned parser crates. `boa_runtime` /
 | --- | --- | --- |
 | `tm-run-started` | `{ run_id, kind: "routine"\|"task"\|"program"\|"screen", title, headless }` | a run context came up; renderers may attach |
 | `tm-widget-op` | `{ run_id, seq, op: "add"\|"patch"\|"remove", id, record? }` | widget tree ops; `record = { id, type, props, state }` (Rust-validated); `patch` is the merged new props |
-| `tm-audio-op` | `{ run_id, seq, op, handle, src?, args? }` | `prepare`, `play`, `pause`, `resume`, `stop`, `setVolume`, `setSpeed`, `seek`, `loopZone` — driven by the webview audio manager |
+| `tm-audio-op` | `{ run_id, seq, op, handle, src?, args? }` | `prepare`, `play`, `pause`, `resume`, `stop`, `setVolume`, `setSpeed`, `seek`, `loopZone`, **`prepareDone`** (as-built addition — clears the audio chrome row) — driven by the webview audio manager |
 | `tm-widget-request` | `{ run_id, widget_id, op: "save", name, req_id }` | script-initiated widget round-trip (voice save) |
-| `tm-run-settled` | `{ run_id, ok, reason? }` | run finished/failed/abandoned |
+| `tm-run-settled` | `{ run_id, ok, reason?, lines, balance }` | run finished/failed/abandoned. As-built addition: `lines`/`balance` ride the settle event so the session view renders its outcome screen without a second invoke |
 | `v2-notify` | `{ title, body }` | `notify()` — reused as-is (NoticeToasts already fronts it) |
 
-Ordering: `seq` is a monotonic per-run counter; renderers apply ops in seq
-order and re-sync from `tm_attach_run` after any gap.
+Ordering: `seq` is a monotonic per-run counter (widget + audio ops share
+it, `js/ops.rs` `RunShared::seq`); renderers apply ops in seq order and
+re-sync from `tm_attach_run` after any gap.
 
 ### 4.2 Webview → Rust (invoke commands, registered in `lib.rs`)
 
 | Command | Payload | Meaning |
 | --- | --- | --- |
-| `tm_attach_run` | `run_id` | → `{ seq, records: WidgetRecord[], audio: AudioRow[] }` snapshot for late attach (session open, screen navigation, program overlay) |
+| `tm_attach_run` | `run_id` | → `Snapshot { seq, records, audio }` for late attach (session open, screen navigation, program overlay); the worker replies via a oneshot (`js/mod.rs:299`) |
 | `tm_widget_event` | `{ run_id, widget_id, event, payload }` | widget event → run store (queues/resolves `once`, fans to `on`) |
 | `tm_widget_state` | `{ run_id, widget_id, state }` | script-visible state snapshot → worker cache (`w.state`) |
 | `tm_widget_done` | `{ run_id, widget_id, value }` | widget completion → resolves `w.done` |
-| `tm_audio_event` | `{ run_id, handle, event: "started"\|"ended"\|"error"\|"node"\|"position", position?, name? }` | audio manager reports; Rust caches nominal state and resolves `end`/`mark`/`zone` promises |
+| `tm_audio_event` | `{ run_id, handle, event: "started"\|"ended"\|"error"\|"node"\|"position", position?, name? }` | audio manager reports; `started` resolves a pending play through the dispatcher-side registry (`js/mod.rs:264`), the rest update caches and settle `end`/`mark`/`zone` promises |
+| `tm_audio_control` | `{ run_id, handle, op, name?, value?, n? }` | **as-built addition** — the chrome strip's pause/resume/stop/seek/loopZone route through Rust so `end` settles exactly like the script's own ops |
 | `tm_widget_result` | `{ run_id, req_id, ok: true, path }\|{ ok: false, error }` | answers `tm-widget-request` |
-| `tm_give_up` | `run_id` | teardown + engine fail path (replaces the frontend's `failRun` call for teardown-initiated gives-up) |
+| `tm_give_up` | `run_id` | teardown + engine fail path (replaces the frontend's old `failRun`); runs `fail_run_inner` via `spawn_blocking` and emits the settle event itself |
+| `tm_teardown_run` | `run_id` | **as-built addition** — teardown without an engine fail (navigation away from a live run); the worker reports `tm-run-settled { ok: false, reason: "torn down" }` unless something already settled |
 
-### 4.3 Stage host (webview)
+### 4.3 Stage host (webview) — as built, one layout change pending (§5)
 
-`src/widgets/stage.tsx` becomes a dumb scroll container: it subscribes to a
-`RunRenderer` store (per `run_id`, fed by `tm-widget-op`/`tm_attach_run`)
-and renders blocks in order (§5). No `WidgetStore` class in the webview at
-all — deleted. Widget components keep receiving `WidgetControl`
-(`setState`/`complete`/`emit` become thin invokes of the commands above;
-`observeAudio` subscribes to the audio manager's position feed). The
-per-widget error boundary stays.
+`src/widgets/stage.tsx` is a dumb renderer: it subscribes to the per-run
+`RunRenderer` store (`src/lib/runtime/runRenderer.ts`, fed by
+`tm-widget-op`/`tm_attach_run`) and renders records in creation order,
+each wrapped in the per-widget error boundary. `WidgetControl`
+(`registry.tsx:52`) is thin invokes of `tm_widget_state`/`tm_widget_done`/
+`tm_widget_event` plus `observeAudio` into the audio manager. Placement
+still applies the 6×6 grid (`stage.tsx:35-50`, `AREA_PRESET_RECTS` at
+`:36-43`) — the flow layout lands with §5. `ScriptSessionView.tsx`
+consumes `tm-run-started`/`tm-run-settled` (with `lines`/`balance`),
+attaches via `tm_attach_run`, gives up via `tm_give_up`, and tears down on
+navigation via `tm_teardown_run`.
 
-### 4.4 Audio (webview playback, Rust-owned API + timing truth)
+### 4.4 Audio (webview playback, Rust-owned API + timing truth) — as built
 
-- The rewritten `scriptHandle.ts` (audio manager) keeps the manifest
-  pipeline (`manifest_status` → `render_manifest` → `read_manifest`,
-  import splicing, `ManifestPlayer` walk, nominal positions) and the chrome
-  rows. It is driven by `tm-audio-op` events instead of bridge RPCs, and
-  reports back via `tm_audio_event` (~5 Hz position, node crossings,
-  started/ended).
+- The rewritten `scriptHandle.ts` keeps the manifest pipeline
+  (`manifest_status` → `render_manifest` → `read_manifest`, import
+  splicing, `ManifestPlayer` walk, nominal positions) and the chrome rows.
+  It is driven by `tm-audio-op` events instead of bridge RPCs, and reports
+  back via `tm_audio_event` (position feed, node crossings,
+  started/ended); the chrome controls go through `tm_audio_control`.
 - Rust holds the handle table: `play` resolves the script's promise when
-  the webview reports `started` (or immediately in headless mode); `end`,
-  `mark`, `zone` promises settle on Rust's receipt of `ended`/`node`; the
-  `position`/`duration`/`playing` getters read the worker-side cache fed by
-  `position` events. `timeUntil` computes from the ported nominal math
+  the webview reports `started` (pending-start registry, `js/mod.rs:264`)
+  or immediately headless; `end`/`mark`/`zone` promises settle on Rust's
+  receipt of `ended`/`node`; `position`/`duration`/`playing` getters read
+  the worker-side cache. `timeUntil` computes from the ported nominal math
   (`js/audio.rs`) against the cached position.
 - **Headless audio** (no webview): `prepare`/`play` call the Rust render
-  path directly (the manifest pipeline is already Rust — the webview merely
-  invokes it); `end` resolves after the manifest's nominal duration on a
-  tokio timer (the same debug-time-aware sliced deadline helper `wait`
-  uses, §2.3); marks/zones resolve when the nominal clock crosses their
-  offsets; `pause`/`seek` etc. adjust the nominal clock. Silent by
-  definition. `attached` (`tm:ui`) tells bodies which world they are in.
+  path directly (the manifest pipeline is already Rust); `end` resolves
+  after the manifest's nominal duration on the same debug-time-aware
+  sliced deadline `wait` uses; marks/zones resolve when the nominal clock
+  crosses their offsets; `pause`/`seek` etc. adjust the nominal clock.
+  Silent by definition. `attached` (`tm:ui`) tells bodies which world they
+  are in.
 
-### 4.5 Voice save round-trip
+### 4.5 Voice save round-trip — as built
 
 `w.save(name)` → op → `tm-widget-request` → the mounted voice widget
 component encodes + writes via the existing recorder path
@@ -460,8 +456,12 @@ voice widget — headless run").
 One layout: a **vertical flow of self-sizing blocks** in a scroll
 container. `show()` appends a block (full width, content height, creation
 order); `hide`/`w.remove` removes it. The 6×6 grid, `area` prop, `z` prop,
-`AREA_PRESET_RECTS`, and per-type `layout` defaults all die
-(`src/widgets/registry.tsx:36-55`, `:109-112`, `src/widgets/stage.tsx:34-67`).
+`AREA_PRESET_RECTS`, and per-type `layout` defaults all die. Post-B these
+live at: `src/widgets/stage.tsx:35-50` (grid tracks) with
+`AREA_PRESET_RECTS` at `:36-43`, and Rust-side
+`js/widgets.rs` — the `area` docs at `:14`, `layout_defaults` at `:98`,
+framework-prop fields/validation at `:125-189`; `src/widgets/registry.tsx`
+keeps the dead `AreaPreset`/`AreaRect`/`Area` types to delete.
 
 ### 5.2 The `stack` widget (replaces overlay/grid)
 
@@ -534,11 +534,13 @@ actions; scheduling is routines). The action is
 actions (which stay).
 
 - `format.rs`: `parse_program` (front-matter + verbatim module body),
-  `Action::Js { src }`, validator reference checks (`js` → existing file).
-  `schedule.rs::execute_action`'s `Action::Js` arm enqueues a run via
-  `state.js.start(...)` fire-and-forget (like `Action::Agent`'s detach,
-  `schedule.rs:278`) and returns `"program started: <src>"`; activity
-  feature `program`.
+  `Action::Js { src }` on the existing enum (`format.rs:552` — today's
+  arms: Agent, Exemption, Notification, Points, Roulette, Script, Task),
+  validator reference checks (`js` → existing file).
+  `schedule.rs::execute_action` (`schedule.rs:246`) gains the `Action::Js`
+  arm: it enqueues a run via `state.js.start(...)` fire-and-forget (like
+  `Action::Agent`'s detach, `schedule.rs:286-296`) and returns
+  `"program started: <src>"`; activity feature `program`.
 - On demand: Today gains a **Programs** section listing `js/*.js` (parse
   for titles/diags) with a Run button → invoke `run_program(path)` →
   `state.js.start(StartSpec::Program { … }, Attached)`.
@@ -550,10 +552,14 @@ actions (which stay).
 - Settle: success/failure is log-only (`log_activity("program", "done"|"fail", …)`)
   — no actions to fire.
 
-`StartSpec` enum (in `js/mod.rs`): `Routine { run_id, ref_id }`, `Task {
-iid, template }`, `Program { rel_path }`, `Screen { rel_path }` — all
-carrying body + vars + mode; the engine call-backs differ per arm
-(sessions call `finish_run_inner`/fail path, programs just log).
+`StartSpec` (as built, `js/mod.rs:47`) carries `kind: RunKind`, `run_id`,
+`title`, `body`, `entry_path`, `vars`, `mode`, `body_first_line`. Area E
+adds `RunKind::Program` and area F `RunKind::Screen` (`js/ops.rs:46`, with
+`as_str` arms for the `tm-run-started` payload). The engine settle
+callback (`engine_settle`, `js/worker.rs:318`) today unconditionally takes
+the session path (`finish_run_inner`/`fail_run_inner`); with the new kinds
+it grows a `RunKind` switch — programs log
+(`log_activity("program", "done"|"fail", …)`), screens record nothing.
 
 ---
 
@@ -576,7 +582,8 @@ navigation.
   involved at open time).
 - Body shape: `show` blocks, then loop on widget events —
   `while (true) { const pick = await w.once("pick"); … }` — never
-  resolving. Teardown on navigation (or app close) drops the context;
+  resolving. Teardown on navigation (or app close) drops the context
+  (`tm_teardown_run` — the command already exists, §4.2);
   nothing is recorded as success/failure. `wait` keeps working; screens
   poll engine data through `tm:data` + `wait` if they want live-ish
   updates.
@@ -592,18 +599,22 @@ navigation.
 ## 8. Work area G — headless runs
 
 - `RunMode::Headless` = the manager was built without an `AppHandle`
-  (`js::Runtime::new_headless(data_dir)`), used from the Android cold path
-  (`agent_wakes.rs:785` pattern). Everything engine-side (rusqlite stores,
-  bash sandbox-less file ops, render pipeline, providers) already works off
-  plain paths — the headless agent runtime proves it.
+  (`js::Runtime::new_headless(data_dir)`, `js/ops.rs:38`), used from the
+  Android cold path (`agent_wakes.rs:785` pattern). Everything
+  engine-side (rusqlite stores, bash sandbox-less file ops, render
+  pipeline, providers) already works off plain paths — the headless agent
+  runtime proves it. The degrade rules below **landed with areas A+B**
+  (tests: `js/tests.rs:238` stub handle, `:263` attached-only ops,
+  `:451`/`:475` nominal-clock audio); what remains for area J is the
+  *scheduling* policy (below).
 - Degrade rules (uniform, documented in `tm.d.ts` + `runtime-api.md`):
   - `show` resolves to a **stub handle for an already-gone widget**:
     `w.done` and `w.once(event)` resolve `null` immediately, `w.state` is
     the initial snapshot, `w.set`/`w.on`/`w.remove`/`w.save` are no-ops
     (`save` rejects). This is the widget-store's existing
-    removal-settles-null semantics (`store.ts:186`) — a headless run is
-    simply one where every widget is born removed. Bodies branch on
-    `tm:ui.attached`.
+    removal-settles-null semantics — a headless run is simply one where
+    every widget is born removed (`js/modules/ui.rs:181`). Bodies branch
+    on `tm:ui.attached`.
   - `hide`/`notify` (toast part) no-op; `notify` still logs activity.
   - audio goes to the silent nominal clock (§4.4).
   - everything else (`wait`, `log`, `tm:fs`, `tm:db`, `tm:data`,
@@ -651,7 +662,7 @@ Rules:
 
 - A template with `goal` and **no body** → the zero-friction do-surface:
   Today renders a log button (count goals) / a minutes prompt (minutes
-  goals) — today's habit-card UX (`v2_habit_log` flow, `schedule.rs:1551`)
+  goals) — today's habit-card UX (`v2_habit_log` flow, `schedule.rs:1622`)
   reimplemented on `v2_goal_log`.
 - A template with `goal` **and** a body → running the session marks
   progress on completion: count goals +1 per completed run; minutes goals
@@ -661,22 +672,26 @@ Rules:
   file wears one hat; `tasks/*.js` is the type that wears both).
 - Engine: `goal_days (template TEXT, day TEXT, count INTEGER, status
   TEXT, PRIMARY KEY(template, day))` replaces `habit_days` (schema in
-  `ensure_schema`, `schedule.rs:87`; no migration — clean slate).
+  `ensure_schema`, `schedule.rs:62`/`:87`; no migration — clean slate).
   Accounting ported from `habit_log_inner`/`habit_day_resolve`
-  (`schedule.rs:1572`, `:730`): max-type breach (`count > target` at log
+  (`schedule.rs:1642`, `:737`): max-type breach (`count > target` at log
   time) fails immediately; min-type success fires the moment the target is
   reached; **lazy day-end evaluation** in reconcile: an open `goal_day`
   from a previous local day resolves success (min: reached; max: not
   exceeded) or failure; minutes accumulate per log (1..=1440 per call).
 - Streak protection: an active exemption suppresses the day-end failure →
   status `exempt` (streak-neutral, like `lapsed-exempt` today,
-  `schedule.rs:983`). `format::Scope::Habits` dies; the exemption grammar
-  takes `routines | tasks | all` (validators suggest `tasks` for `habits`).
-- Frontend: `HabitCard`/`HabitDetail`/`v2_habit_log`/`v2_habit_history`
-  are replaced by goal-aware `TaskCard` variants; `habits/*.md` parsing
-  (`parse_habit`, `format.rs:985`), the `habits/` seed dir, and
-  habit validators are deleted. `build_run_context` gains goal-template
-  stats (`streak` over `goal_days`).
+  `schedule.rs:692`). `format::Scope::Habits` dies (`format.rs:537`); the
+  exemption grammar takes `routines | tasks | all` (validators suggest
+  `tasks` for `habits`).
+- Frontend: `HabitCard`/`HabitDetail`/`v2_habit_log` (`schedule.rs:1622`)/
+  `v2_habit_history` (`schedule.rs:1769`) are replaced by goal-aware
+  `TaskCard` variants; `habits/*.md` parsing (`parse_habit`,
+  `format.rs:985`), the `habits/` seed dir, habit validators, and the
+  Today habit machinery (`TodayView.tsx:45-83`, the `habitLog`/
+  `fetchHabitDetail` flow) are deleted. `build_run_context`
+  (`schedule.rs:921`) gains goal-template stats (`streak` over
+  `goal_days`).
 - `tm:data.goalProgress` exposes the history to bodies/screens.
 
 ### 9.2 Chastity app-level surface
@@ -693,8 +708,9 @@ Rules:
 ### 9.3 Agent ops (`tm:agent`)
 
 - `wake(message)`: routes through the existing `AGENT_WAKE` hook
-  (`schedule.rs:212`, `register_agent_wake`) — the `agent {message}`
-  action's queue, fire-and-forget, one line of code behind the host fn.
+  (`schedule.rs:215`, `register_agent_wake` at `:220`) — the `agent
+  {message}` action's queue, fire-and-forget, one line of code behind the
+  host fn.
   Headless: enqueues on the headless agent runtime (cold path builds one
   anyway); if none exists, rejects with a clear message.
 - `decide(req)`: cheap constrained classifier over
@@ -736,8 +752,13 @@ type Decision = {
   the `tm:` modules. Lives at `src-tauri/internal-docs/tm.d.ts`, seeded to
   `agent_data/docs/internal/tm.d.ts` by `seed_internal_docs` (`bash.rs:621`
   — add the entry; it overwrites on app updates like the other internal
-  docs). Sketch (abridged; the shipped file is complete and
-  comment-annotated):
+  docs). **Note:** the docs are currently *stale relative to the landed
+  runtime* — `internal-docs/runtime-api.md` still documents the deleted
+  `(async (tm) => {…})` wrapper and ambient `tm` object, and FORMAT.md
+  still opens with "# Feature Format v3"; this phase is what brings every
+  surface back in lockstep, so it must not be deferred past the phases
+  that change authoring (phases 4–7). Sketch (abridged; the shipped file
+  is complete and comment-annotated):
 
 ```ts
 // tm:ui
@@ -793,60 +814,66 @@ declare module "tm:agent" { /* wake, decide, DecisionRequest/Decision (§9.3) */
 ## 11. Build order
 
 Phases land in order; each phase leaves `cargo test --manifest-path
-src-tauri/Cargo.toml` and `npm run build` green. Later phases must not
-re-litigate earlier ones.
+src-tauri/Cargo.toml` and `bun run build` green. Later phases must not
+re-litigate earlier ones. Phase letters are *sequence labels*; the
+sections each phase implements are the `§` references in its entry (the
+work-area letters in §2–§10 headings group by topic and do not match
+phase letters one-to-one — cite `§` sections, not letters, when in
+doubt).
 
-1. **A — runtime core (headless-first).** Cargo deps (§3.4:
-   `boa_engine 0.22` + `futures-lite`); `js/` skeleton
-   (mod/worker/executor/loader/ops); `tm:ui`
-   (wait/show/hide stub/headless rules/log/notify/fail) + `tm:data`
-   (vars/runId). `check_js_syntax` stays script-goal in this phase — the
-   validator switch is bound to the runtime switch in B (below). Rust
-   unit tests (they parse bodies as modules directly, validator
-   untouched): TLA module evaluates; `wait` ordering (incl. a debug-time
-   skip fast-forwarding a pending wait); headless `show` returns the stub
-   handle; `fail` first-wins; sandbox file imports resolve and are
-   per-run; worker-side error-line remap.
-2. **B — sessions move onto it (validator + runtime switch together).**
-   `tm:ui` full handle surface; `js/store.rs`
-   + `js/widgets.rs` (ported validators); event/commands protocol (§4.1–
-   4.2); `v2_start_run` starts the run in Rust (body/vars stop crossing to
-   the webview); ScriptSessionView + Stage rewrite (§4.3); audio manager
-   rewrite (§4.4); voice save round-trip; **in the same phase**,
-   `check_js_syntax` switches to module-goal parsing with the §2.4 offset
-   change — module syntax (`import`/`export`/TLA) must not validate legal
-   a moment before the runtime can execute it (the iframe wrapper wraps
-   the body in a function, where `import` declarations are illegal, so a
-   module-valid file would die instantly at eval between the two
-   switches); **delete** `bridge.ts`, `routineRuntime.ts`, iframe path,
-   webview `WidgetStore`.
+1. **A — runtime core (headless-first). — LANDED (`f1fe277`)** Cargo
+   deps; `js/` skeleton (mod/worker/executor/loader/ops); `tm:ui`
+   (wait/show/hide/headless rules/log/notify/fail) + `tm:data`
+   (vars/runId); 24 runtime-core tests (TLA modules, wait ordering incl.
+   the debug-time skip, headless stub handles, first-wins `fail`, per-run
+   file imports, error-line remap) in `js/tests.rs`. The debug-clock test
+   serialization with schedule tests landed as `361da27`.
+2. **B — sessions move onto it. — LANDED (`f1fe277`)** Full widget-handle
+   surface; `js/store.rs` + `js/widgets.rs` (all validators ported);
+   event/commands protocol (§4.1–4.2 incl. the as-built additions);
+   `v2_start_run` starts the run Rust-side (`schedule.rs:1150` — the
+   body/vars never cross to the webview); ScriptSessionView + Stage
+   rewrite; audio manager rewrite incl. the headless nominal clock (§4.4 —
+   pulled forward from J, done here); voice save round-trip;
+   `check_js_syntax` switched to module-goal with the §2.4 offset in the
+   same commit; `bridge.ts`, `routineRuntime.ts`, the iframe path, and the
+   webview `WidgetStore` deleted; examples rewritten to `tm:` imports.
 3. **C — flow layout + widgets.** Flow Stage; `stack` (+child placement
-   props); `progress`/`stat`/`chart`; delete `area`/`z` everywhere;
-   media/beatmeter adaptation. Rust validators for the new types.
-4. **D — programs + `js` action.** Grammar, `run_program`, Today Programs
-   section, run pill + generic run view, `Action::Js` (fire-and-forget).
+   props); `progress`/`stat`/`chart`; delete `area`/`z` everywhere
+   (`stage.tsx:35-50`, `js/widgets.rs:14`/`:98`/`:125-189`,
+   `registry.tsx` area types); media/beatmeter adaptation. Rust validators
+   for the new types (`js/widgets.rs`).
+4. **D — programs + `js` action.** Grammar (`parse_program`, `Action::Js`
+   on `format.rs:552`), `run_program`, Today Programs section, run pill +
+   generic run view, `Action::Js` (fire-and-forget); `RunKind::Program` +
+   the `engine_settle` switch arm (`js/worker.rs:318`).
 5. **E — `tm:fs` + `tm:db` + full `tm:data`.** File APIs (incl. the bytes
    side-channel round-trip: `writeBytes`/`readBytes` through the op bridge,
    binary-identical; and the §3.3 carve-outs: every mutating op on
    `activity.db`/`docs/internal/**` rejects, `tm:db` readonly-only on
-   `activity.db`); rusqlite pool +
-   journal pinning (§3.3); `points`/`occurrences`/`chastity`/`today`.
-   `goalProgress` lands with G (it needs the `goal_days` schema). `data.md`
-   rules.
+   `activity.db`); rusqlite pool + journal pinning (§3.3);
+   `points`/`occurrences`/`chastity`/`today` on `tm:data`
+   (`js/modules/data.rs`). `goalProgress` lands with G (it needs the
+   `goal_days` schema). `data.md` rules.
 6. **F — screens.** `parse_screen`, `open_screen`, ScreenView, teardown-on-
-   navigation, simultaneous contexts smoke test (screen + session).
+   navigation (`tm_teardown_run` — the command already exists), `RunKind::
+   Screen`, simultaneous contexts smoke test (screen + session).
 7. **G — habits fold into tasks.** `goal` grammar + `goal_days` + day-end
-   reconcile + log commands + Today cards merge; delete habits parsing,
-   commands, cards, `Scope::Habits`; `tm:data.goalProgress`.
+   reconcile + log commands + Today cards merge; delete habits parsing
+   (`format.rs:985`), commands (`schedule.rs:1622`/`:1769`), cards,
+   `Scope::Habits` (`format.rs:537`); `tm:data.goalProgress`.
 8. **H — chastity chip.** `chastity-changed` event + chip/card (§9.2).
 9. **I — agent ops.** `tm:agent.wake` + `decide` (provider slot, JSON
    constraint, local fallback) + tests with a stub provider.
 10. **J — headless + auto-start.** `RunMode` plumbing through reconcile;
     routine auto-start policy; generalized alarms + `headless_due_pass`
-    (Android); headless audio nominal clock (§4.4) if not already in B/E.
-11. **K — docs lockstep.** `tm.d.ts`, FORMAT.md rewrite, internal-docs,
-    examples, framework-cli mirror, seeding lists — one phase so the
-    surfaces cannot drift apart.
+    (Android). (Headless audio and the headless UI degrade rules already
+    landed in A/B — this phase is the *scheduling* policy only.)
+11. **K — docs lockstep.** `tm.d.ts`, FORMAT.md rewrite (the "v3" title
+    dies), internal-docs (runtime-api.md is stale — §10), examples,
+    framework-cli mirror (`tools/framework-cli/src/validate.ts`,
+    `lint.ts`), seeding lists — one phase so the surfaces cannot drift
+    apart.
 
-Deletions happen in the phase that obsoletes them (B deletes the iframe;
+Deletions happen in the phase that obsoletes them (B deleted the iframe;
 G deletes habits) — no compat shims anywhere.
