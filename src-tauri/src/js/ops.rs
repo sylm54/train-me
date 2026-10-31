@@ -19,7 +19,7 @@
 //! the same clock.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -46,6 +46,9 @@ pub enum RunMode {
 pub enum RunKind {
     Routine,
     Task,
+    /// `js/*.js` programs: no occurrence, no success/failure actions —
+    /// the settle path is log-only (`engine_settle`, `js/worker.rs`).
+    Program,
 }
 
 impl RunKind {
@@ -53,6 +56,7 @@ impl RunKind {
         match self {
             RunKind::Routine => "routine",
             RunKind::Task => "task",
+            RunKind::Program => "program",
         }
     }
 }
@@ -195,6 +199,44 @@ pub enum OpKind {
     /// `w.save(name)` (voice round-trip) — `tm-widget-request` to the
     /// mounted voice widget, answered by a `tm_widget_result` invoke.
     WidgetSave { widget_id: String, name: String },
+    // ── tm:fs (§3.1/§3.3) — every path jailed under the sandbox root ──
+    FsReadText { path: String },
+    FsWriteText { path: String, contents: String },
+    FsAppendText { path: String, contents: String },
+    /// Resolves `OpValue::Bytes` — bytes never ride the JSON envelope.
+    FsReadBytes { path: String },
+    /// The bytes arrive on `OpRequest._bytes` (the side-channel this op
+    /// set is the first user of).
+    FsWriteBytes { path: String },
+    /// `None` lists the sandbox root.
+    FsList { path: Option<String> },
+    FsMkdir { path: String },
+    /// Recursive for dirs.
+    FsRemove { path: String },
+    /// Both ends are jailed; either end on an app-managed path refuses.
+    FsMove { from: String, to: String },
+    /// The destination is checked against app-managed paths (the source
+    /// is just read).
+    FsCopy { from: String, to: String },
+    FsExists { path: String },
+    // ── tm:db (§3.3) — rusqlite, one engine per file, DELETE pinned ────
+    /// `handle` is the worker-minted id the Database object binds to;
+    /// the connection lands in the per-run dispatcher-side pool.
+    DbOpen { path: String, readonly: bool, handle: String },
+    DbQuery { handle: String, sql: String, params: Vec<Value> },
+    DbExec { handle: String, sql: String, params: Vec<Value> },
+    DbClose { handle: String },
+    // ── tm:data (§3.1) — engine-curated reads, schema stays private ────
+    DataPoints { days: Option<f64> },
+    DataOccurrences { container: String, limit: Option<f64> },
+    DataChastity,
+    DataToday,
+    // ── tm:agent (§9.3) ────────────────────────────────────────────────
+    /// Same queue the `agent {message}` action uses (AGENT_WAKE hook).
+    AgentWake { message: String },
+    /// Constrained classifier over the provider layer; never errors —
+    /// falls back to deterministic constants (see `agent/decide.rs`).
+    AgentDecide { req: Value },
 }
 
 /// Handle-control ops (both the script's methods and the chrome strip).
@@ -244,6 +286,9 @@ pub enum WorkerMsg {
     WidgetDone { widget_id: String, value: Value },
     /// `tm_widget_result` — `req_id` is the pending save op's id.
     WidgetSaveResult { req_id: u64, result: Result<String, String> },
+    /// `tm:db.open` succeeded: the connection is pooled dispatcher-side;
+    /// the worker builds the `Database` object and resolves the op.
+    DbOpened { op_id: u64, handle: String },
     /// Chrome-strip control (same handling as the script-side ops).
     AudioCtl {
         handle: String,
@@ -283,8 +328,7 @@ pub struct OpRequest {
     pub op_id: u64,
     pub kind: OpKind,
     pub args: Value,
-    /// The bytes side-channel (unused by the current op set; `tm:fs`'s
-    /// byte APIs land here in a later phase).
+    /// The bytes side-channel (`tm:fs`'s `writeBytes` is its user).
     pub _bytes: Option<Vec<u8>>,
 }
 
@@ -497,7 +541,376 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
             // Completion arrives later as WidgetSaveResult; the promise
             // stays pending here.
         }
+        // ── tm:fs ───────────────────────────────────────────────────────
+        OpKind::FsReadText { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, rel) = jail(&agent_dir, &path)?;
+                let bytes = std::fs::read(&abs).map_err(|e| format!("read `{rel}`: {e}"))?;
+                String::from_utf8(bytes)
+                    .map(|s| OpValue::Json(Value::String(s)))
+                    .map_err(|_| {
+                        format!("`{rel}` is not valid UTF-8 — read it with readBytes")
+                    })
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsWriteText { path, contents } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                write_jailed(&agent_dir, &path, contents.as_bytes())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsAppendText { path, contents } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, rel) = jail(&agent_dir, &path)?;
+                ensure_writable_rel(&rel)?;
+                use std::io::Write;
+                if let Some(parent) = abs.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&abs)
+                    .map_err(|e| format!("append `{rel}`: {e}"))?;
+                f.write_all(contents.as_bytes())
+                    .map_err(|e| format!("append `{rel}`: {e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsReadBytes { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, rel) = jail(&agent_dir, &path)?;
+                std::fs::read(&abs)
+                    .map(OpValue::Bytes)
+                    .map_err(|e| format!("read `{rel}`: {e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsWriteBytes { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let bytes = req._bytes.clone().unwrap_or_default();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                write_jailed(&agent_dir, &path, &bytes)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsList { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, rel) = match &path {
+                    Some(p) => jail(&agent_dir, p)?,
+                    None => (agent_dir.clone(), String::new()),
+                };
+                if !abs.exists() {
+                    return Err(format!("list `{rel}`: no such directory"));
+                }
+                let mut entries = Vec::new();
+                let rd = std::fs::read_dir(&abs)
+                    .map_err(|e| format!("list `{rel}`: {e}"))?;
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let child_rel = if rel.is_empty() {
+                        name
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    let meta = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let kind = if meta.is_dir() { "dir" } else { "file" };
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .map(|t| {
+                            let dt: chrono::DateTime<chrono::Utc> = t.into();
+                            dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        });
+                    entries.push(serde_json::json!({
+                        "path": child_rel,
+                        "kind": kind,
+                        "bytes": meta.len(),
+                        "modified": modified.map(Value::String).unwrap_or(Value::Null),
+                    }));
+                }
+                entries.sort_by(|a, b| {
+                    a["path"].as_str().unwrap().cmp(b["path"].as_str().unwrap())
+                });
+                Ok(OpValue::Json(Value::Array(entries)))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsMkdir { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, rel) = jail(&agent_dir, &path)?;
+                ensure_writable_rel(&rel)?;
+                std::fs::create_dir_all(&abs).map_err(|e| format!("mkdir `{rel}`: {e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsRemove { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, rel) = jail(&agent_dir, &path)?;
+                ensure_writable_rel(&rel)?;
+                if !abs.exists() {
+                    return Err(format!("remove `{rel}`: no such file or directory"));
+                }
+                if abs.is_dir() {
+                    std::fs::remove_dir_all(&abs)
+                } else {
+                    std::fs::remove_file(&abs)
+                }
+                .map_err(|e| format!("remove `{rel}`: {e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsMove { from, to } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (from_abs, from_rel) = jail(&agent_dir, &from)?;
+                let (to_abs, to_rel) = jail(&agent_dir, &to)?;
+                ensure_writable_rel(&from_rel)?;
+                ensure_writable_rel(&to_rel)?;
+                if !from_abs.exists() {
+                    return Err(format!("move `{from_rel}`: no such file or directory"));
+                }
+                if let Some(parent) = to_abs.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+                }
+                std::fs::rename(&from_abs, &to_abs)
+                    .map_err(|e| format!("move `{from_rel}` → `{to_rel}`: {e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsCopy { from, to } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (from_abs, from_rel) = jail(&agent_dir, &from)?;
+                let (to_abs, to_rel) = jail(&agent_dir, &to)?;
+                ensure_writable_rel(&to_rel)?;
+                if !from_abs.exists() {
+                    return Err(format!("copy `{from_rel}`: no such file or directory"));
+                }
+                if from_abs.is_dir() {
+                    copy_dir(&from_abs, &to_abs)
+                        .map_err(|e| format!("copy `{from_rel}` → `{to_rel}`: {e}"))
+                } else {
+                    if let Some(parent) = to_abs.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+                    }
+                    std::fs::copy(&from_abs, &to_abs)
+                        .map(|_| ())
+                        .map_err(|e| format!("copy `{from_rel}` → `{to_rel}`: {e}"))
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::FsExists { path } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let (abs, _) = jail(&agent_dir, &path)?;
+                Ok(OpValue::Json(Value::Bool(abs.exists())))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            complete(&req.run, req.op_id, result);
+        }
+        // ── tm:db ───────────────────────────────────────────────────────
+        OpKind::DbOpen { path, readonly, handle } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let run_id = req.run.run_id.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                open_jailed_db(&agent_dir, &path, readonly)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match result {
+                Ok(conn) => {
+                    db_pools()
+                        .lock()
+                        .entry(run_id)
+                        .or_default()
+                        .insert(handle.clone(), conn);
+                    send_worker(
+                        &req.run,
+                        WorkerMsg::DbOpened { op_id: req.op_id, handle },
+                    );
+                }
+                Err(e) => complete(&req.run, req.op_id, Err(e)),
+            }
+        }
+        OpKind::DbQuery { handle, sql, params } => {
+            db_query_op(&req.run, req.op_id, handle, sql, params, false).await;
+        }
+        OpKind::DbExec { handle, sql, params } => {
+            db_query_op(&req.run, req.op_id, handle, sql, params, true).await;
+        }
+        OpKind::DbClose { handle } => {
+            let removed = db_pools()
+                .lock()
+                .get_mut(&req.run.run_id)
+                .and_then(|m| m.remove(&handle));
+            match removed {
+                Some(_) => complete(&req.run, req.op_id, Ok(OpValue::Json(Value::Null))),
+                None => complete(
+                    &req.run,
+                    req.op_id,
+                    Err(format!("database handle `{handle}` is closed")),
+                ),
+            }
+        }
+        // ── tm:data ─────────────────────────────────────────────────────
+        OpKind::DataPoints { days } => {
+            let state_dir = req.run.state_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                data_points(&state_dir, days)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::DataOccurrences { container, limit } => {
+            let state_dir = req.run.state_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                data_occurrences(&state_dir, &container, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::DataChastity => {
+            let state_dir = req.run.state_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                Ok(data_chastity(&state_dir))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::DataToday => {
+            let agent_dir = req.run.agent_dir.clone();
+            let state_dir = req.run.state_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || data_today(&agent_dir, &state_dir))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        // ── tm:agent ────────────────────────────────────────────────────
+        OpKind::AgentWake { message } => {
+            let result = crate::schedule::wake_agent(&message);
+            complete(&req.run, req.op_id, result.map(|_| OpValue::Json(Value::Null)));
+        }
+        OpKind::AgentDecide { req: decision_req } => {
+            let data_dir = env.data_dir.clone();
+            let result = crate::agent::decide::decide(&data_dir, decision_req).await;
+            complete(&req.run, req.op_id, result.map(OpValue::Json));
+        }
     }
+}
+
+// ============================================================================
+// Sandbox jail + app-managed carve-outs (§3.3)
+// ============================================================================
+
+/// Resolve a `tm:fs`/`tm:db` path under the sandbox root
+/// (`bash::resolve_under` — traversal escapes are op errors). Returns the
+/// absolute path plus the normalized forward-slash sandbox-relative path
+/// (the string the carve-out checks and `list`'s output use; `""` is the
+/// root).
+fn jail(agent_dir: &Path, rel: &str) -> Result<(PathBuf, String), String> {
+    let abs = crate::bash::resolve_under(agent_dir, rel)?;
+    let stripped = abs.strip_prefix(agent_dir).unwrap_or(&abs);
+    let norm = stripped.to_string_lossy().replace('\\', "/");
+    Ok((abs, norm))
+}
+
+/// App-managed paths (§3.3, enforced not advised): the activity log —
+/// `activity.db` plus its journal sidecars — and everything under
+/// `docs/internal/` are app-owned and must survive arbitrary bodies.
+/// Mutating `tm:fs` ops refuse them; reads stay open (a raw byte read of
+/// a live DB can observe a mid-commit image — harmless to the DB itself).
+fn ensure_writable_rel(rel: &str) -> Result<(), String> {
+    if rel == "activity.db" || rel.starts_with("activity.db-") {
+        return Err(format!(
+            "`{rel}` is app-managed (the activity log) — read-only to bodies; query it via a readonly tm:db open"
+        ));
+    }
+    if rel == "docs/internal" || rel.starts_with("docs/internal/") {
+        return Err(format!(
+            "`{rel}` is app-managed documentation — read-only to bodies"
+        ));
+    }
+    Ok(())
+}
+
+/// Jail + carve-out + write (parent dirs created, mirroring the bash
+/// sandbox's `write_file_under`).
+fn write_jailed(agent_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let (abs, rel) = jail(agent_dir, rel)?;
+    ensure_writable_rel(&rel)?;
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+    }
+    std::fs::write(&abs, bytes).map_err(|e| format!("write `{rel}`: {e}"))
+}
+
+/// Recursive directory copy (removal is recursive by design; copy
+/// matches so a duplicated tree is a real duplicate).
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// `log`'s detail stringification: strings pass through, anything else
@@ -507,6 +920,332 @@ fn json_detail_string(v: Value) -> String {
         Value::String(s) => s,
         other => other.to_string(),
     }
+}
+
+// ============================================================================
+// tm:db — rusqlite, one engine per file, DELETE journal pinned (§3.3)
+// ============================================================================
+
+/// Per-run `tm:db` connection pool, dispatcher-side: run_id → handle →
+/// Connection. Pool lifetime is tied to the RUN, not to `close()` — a
+/// body that never calls `close` must not leak DELETE-mode connections
+/// past the run (§3.3).
+static DB_POOLS: std::sync::OnceLock<
+    parking_lot::Mutex<HashMap<String, HashMap<String, rusqlite::Connection>>>,
+> = std::sync::OnceLock::new();
+
+fn db_pools(
+) -> &'static parking_lot::Mutex<HashMap<String, HashMap<String, rusqlite::Connection>>> {
+    DB_POOLS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+/// Close every connection the run opened. Called from BOTH run-end
+/// paths: the worker thread's exit closure (natural settle and consumed
+/// teardown — `js/mod.rs`) and directly inside `give_up_blocking` (a
+/// worker parked in a synchronous loop never consumes `Teardown`, so
+/// routing cleanup through the worker alone would leak connections
+/// exactly when the run misbehaved most, §3.3).
+pub fn drop_run_dbs(run_id: &str) {
+    db_pools().lock().remove(run_id);
+}
+
+#[cfg(test)]
+pub(crate) fn db_pool_has_run(run_id: &str) -> bool {
+    db_pools().lock().contains_key(run_id)
+}
+
+/// Open a sandbox-jailed SQLite connection with the §3.3 rules applied:
+/// any open under `docs/internal/` refuses; non-readonly opens of
+/// `activity.db` refuse; writable opens pin `journal_mode = DELETE` (the
+/// bash `sqlite` builtin is Turso and snapshots only the main file — a
+/// WAL sidecar would lose committed transactions across a snapshot
+/// round-trip; DELETE is the on-disk contract both engines agree on).
+fn open_jailed_db(
+    agent_dir: &Path,
+    path: &str,
+    readonly: bool,
+) -> Result<rusqlite::Connection, String> {
+    let (abs, rel) = jail(agent_dir, path)?;
+    if rel == "docs/internal" || rel.starts_with("docs/internal/") {
+        return Err(format!(
+            "tm:db: `{rel}` is app-managed documentation — databases may not live there"
+        ));
+    }
+    if (rel == "activity.db" || rel.starts_with("activity.db-")) && !readonly {
+        return Err(
+            "`activity.db` is app-managed (the activity log) — open it readonly".into(),
+        );
+    }
+    if !readonly {
+        ensure_writable_rel(&rel)?;
+    }
+    let conn = if readonly {
+        rusqlite::Connection::open_with_flags(
+            &abs,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+    } else {
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+        }
+        rusqlite::Connection::open(&abs)
+    }
+    .map_err(|e| format!("open `{rel}`: {e}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(3))
+        .map_err(|e| format!("open `{rel}`: {e}"))?;
+    if !readonly {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .map_err(|e| format!("`{rel}`: journal pin failed: {e}"))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(format!("`{rel}`: journal_mode is `{mode}` — could not pin DELETE"));
+        }
+    }
+    Ok(conn)
+}
+
+/// Shared body of `DbQuery`/`DbExec`: take the connection out of the run
+/// pool (exclusive use for the op's duration), run the statement on a
+/// blocking thread, then hand it back — unless the run ended while the
+/// query was in flight (`drop_run_dbs` removed the run's map), in which
+/// case the connection drops here: no connection outlives the run by
+/// more than one op (§3.3).
+async fn db_query_op(
+    run: &Arc<RunShared>,
+    op_id: u64,
+    handle: String,
+    sql: String,
+    params: Vec<Value>,
+    exec: bool,
+) {
+    let run_id = run.run_id.clone();
+    let Some(conn) = db_pools()
+        .lock()
+        .get_mut(&run_id)
+        .and_then(|m| m.remove(&handle))
+    else {
+        return complete(
+            run,
+            op_id,
+            Err(format!("database handle `{handle}` is closed")),
+        );
+    };
+    let sql_params: Vec<rusqlite::types::Value> =
+        match params.iter().map(json_to_sql).collect::<Result<Vec<_>, _>>() {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(m) = db_pools().lock().get_mut(&run_id) {
+                    m.insert(handle, conn);
+                }
+                return complete(run, op_id, Err(e));
+            }
+        };
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let out = if exec {
+            db_exec(&conn, &sql, &sql_params)
+        } else {
+            db_query(&conn, &sql, &sql_params)
+        };
+        (conn, out)
+    })
+    .await;
+    let (conn, out) = match joined {
+        Ok(pair) => pair,
+        Err(e) => return complete(run, op_id, Err(e.to_string())),
+    };
+    if let Some(run_map) = db_pools().lock().get_mut(&run_id) {
+        run_map.insert(handle, conn);
+    }
+    complete(run, op_id, out.map(OpValue::Json));
+}
+
+fn db_query(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[rusqlite::types::Value],
+) -> Result<Value, String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare: {e}"))?;
+    let names: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params.iter()))
+        .map_err(|e| format!("query: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| format!("query: {e}"))? {
+        let mut record = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let value = row
+                .get_ref(i)
+                .map_err(|e| format!("query: {e}"))?;
+            record.insert(name.clone(), sql_to_json(value)?);
+        }
+        out.push(Value::Object(record));
+    }
+    Ok(Value::Array(out))
+}
+
+fn db_exec(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[rusqlite::types::Value],
+) -> Result<Value, String> {
+    let changes = conn
+        .execute(sql, rusqlite::params_from_iter(params.iter()))
+        .map_err(|e| format!("exec: {e}"))?;
+    Ok(serde_json::json!({ "changes": changes }))
+}
+
+/// JSON op params → rusqlite values. Scalars only — a row's columns are
+/// scalars, and an object/array param is a caller bug worth a loud error.
+fn json_to_sql(v: &Value) -> Result<rusqlite::types::Value, String> {
+    use rusqlite::types::Value as Sql;
+    match v {
+        Value::Null => Ok(Sql::Null),
+        Value::Bool(b) => Ok(Sql::Integer(*b as i64)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Sql::Integer(i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Sql::Real(f))
+            } else {
+                Err("params: number out of range".into())
+            }
+        }
+        Value::String(s) => Ok(Sql::Text(s.clone())),
+        other => Err(format!("params must be scalars (got {other})")),
+    }
+}
+
+fn sql_to_json(v: rusqlite::types::ValueRef<'_>) -> Result<Value, String> {
+    use rusqlite::types::ValueRef;
+    Ok(match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => serde_json::json!(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Value::Array(b.iter().map(|x| serde_json::json!(x)).collect()),
+    })
+}
+
+// ============================================================================
+// tm:data — engine-curated reads (the DB schema stays private, §3.1)
+// ============================================================================
+
+fn engine_db(path: PathBuf) -> Result<rusqlite::Connection, String> {
+    let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(3))
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+/// RFC 3339 timestamp → local day (`%Y-%m-%d`), the engine's day key.
+fn local_day_of(ts: &str) -> Option<String> {
+    crate::economy::parse_ts(ts).map(|d| {
+        d.with_timezone(&chrono::Local)
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string()
+    })
+}
+
+/// `points(days?)` — balance plus a per-local-day delta/balance series
+/// (balance at each day's END), oldest first, last `days` days
+/// (default 30).
+fn data_points(state_dir: &Path, days: Option<f64>) -> Result<Value, String> {
+    let econ = engine_db(state_dir.join("economy.db"))?;
+    let balance = crate::economy::balance(&econ)?;
+    let days = days.unwrap_or(30.0).clamp(1.0, 365.0) as usize;
+    let mut stmt = econ
+        .prepare("SELECT ts, delta FROM ledger ORDER BY id ASC")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    let mut series: Vec<(String, i64, i64)> = Vec::new();
+    for (ts, delta) in rows {
+        let Some(day) = local_day_of(&ts) else { continue };
+        match series.last_mut() {
+            Some((d, sum, bal)) if *d == day => {
+                *sum += delta;
+                *bal += delta;
+            }
+            _ => {
+                // A new day starts from the running balance, not from zero
+                // — `balance` is the balance at that day's END.
+                let prev = series.last().map(|(_, _, b)| *b).unwrap_or(0);
+                series.push((day, delta, prev + delta));
+            }
+        }
+    }
+    let out: Vec<Value> = series
+        .iter()
+        .rev()
+        .take(days)
+        .rev()
+        .map(|(day, delta, bal)| serde_json::json!({ "day": day, "delta": delta, "balance": bal }))
+        .collect();
+    Ok(serde_json::json!({ "balance": balance, "series": out }))
+}
+
+/// `occurrences(container, { limit })` — newest-first `{ day, status }`
+/// history for one routine, day = local day of resolution (or start /
+/// creation for runs that never resolved). Default limit 90.
+fn data_occurrences(state_dir: &Path, container: &str, limit: Option<f64>) -> Result<Value, String> {
+    let sched = engine_db(state_dir.join("schedule.db"))?;
+    let limit = limit.unwrap_or(90.0).clamp(1.0, 1000.0) as i64;
+    let mut stmt = sched
+        .prepare(
+            "SELECT COALESCE(resolved, started, created) AS at, status FROM occurrences \
+             WHERE container = ?1 ORDER BY at DESC LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![container, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let out: Vec<Value> = rows
+        .filter_map(Result::ok)
+        .map(|(at, status)| {
+            let day = local_day_of(&at).unwrap_or(at);
+            serde_json::json!({ "day": day, "status": status })
+        })
+        .collect();
+    Ok(Value::Array(out))
+}
+
+/// `chastity()` — lock state only; the hidden code never crosses to
+/// bodies (§9.2).
+fn data_chastity(state_dir: &Path) -> Value {
+    let st = crate::chastity::ChastityState::load(&state_dir.join("chastity.json"));
+    serde_json::json!({ "locked": st.locked, "lockedAt": st.locked_at })
+}
+
+/// `today()` — the engine's v2 summary shape, curated: the local day,
+/// the balance, today's routine timeline, the habit day-cards, and the
+/// open task instances. Everything else the Today view shows (store,
+/// ledger rows, pending queue) is engine-internal noise for a body.
+fn data_today(agent_dir: &Path, state_dir: &Path) -> Result<Value, String> {
+    let summary = crate::schedule::v2_summary_core(agent_dir, state_dir)?;
+    let day = local_day_of(&crate::economy::now_ts()).unwrap_or_default();
+    Ok(serde_json::json!({
+        "day": day,
+        "balance": summary.balance,
+        "timeline": to_json_value(&summary.timeline)?,
+        "habits": to_json_value(&summary.habits)?,
+        "tasks": to_json_value(&summary.tasks)?,
+    }))
+}
+
+fn to_json_value<T: serde::Serialize + ?Sized>(v: &T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
 fn complete(run: &Arc<RunShared>, op_id: u64, result: Result<OpValue, String>) {

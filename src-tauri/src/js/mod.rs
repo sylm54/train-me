@@ -164,6 +164,11 @@ impl Runtime {
                 let result = worker::run_worker(worker_spec);
                 // Self-deregister: the run context is gone either way.
                 registry.runs.lock().remove(&run_id_cleanup);
+                // The run's `tm:db` connections die with it (natural
+                // settle and consumed teardown; `give_up_blocking` calls
+                // `drop_run_dbs` itself — it cannot rely on this thread,
+                // which a stuck worker never reaches, §3.3).
+                ops::drop_run_dbs(&run_id_cleanup);
                 result
             })
             .map_err(|e| format!("failed to spawn run thread: {e}"))?;
@@ -214,6 +219,12 @@ impl Runtime {
         shared.torn_down.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = shared.worker_tx.send(WorkerMsg::Teardown);
         drop(shared);
+        // Close the run's `tm:db` connections HERE, not via the worker:
+        // a body parked in a synchronous loop never consumes `Teardown`
+        // and never exits, so DELETE-mode connections (and their file
+        // handles) would outlive the run exactly when it misbehaved
+        // most (§3.3).
+        ops::drop_run_dbs(run_id);
 
         let outcome = crate::schedule::fail_run_inner(&agent_dir, &state_dir, app, run_id)?;
         Ok(outcome)

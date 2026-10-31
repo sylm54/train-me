@@ -220,6 +220,20 @@ pub fn register_agent_wake(wake: AgentWakeFn) {
     let _ = AGENT_WAKE.set(wake);
 }
 
+/// The `tm:agent` wake (`tm.agent.wake(message)`) — the same queue the
+/// `agent {message}` action uses. Errors when no agent runtime is bound
+/// (headless engine passes, unit tests); the body's promise rejects with
+/// this message.
+pub fn wake_agent(message: &str) -> Result<(), String> {
+    match AGENT_WAKE.get() {
+        Some(wake) => {
+            wake(message);
+            Ok(())
+        }
+        None => Err("agent runtime not initialised — wake is unavailable here".into()),
+    }
+}
+
 /// Execute a list of actions idempotently. `source_prefix` must be unique
 /// per triggering event (occurrence / instance / purchase id) — each
 /// action's source is `<prefix>:<index>`, and the economy ledger's
@@ -314,6 +328,32 @@ fn execute_action(
             match economy::grant_exemption(econ, &scope_label(scope), &until) {
                 Ok(()) => format!("exemption granted: {} until {until}", scope_label(scope)),
                 Err(e) => format!("exemption failed: {e}"),
+            }
+        }
+        Action::Js { src } => {
+            // Start the program fire-and-forget (like `Action::Agent`'s
+            // detach): the run context owns itself on its worker thread;
+            // reconcile never waits on it. Exactly-once is inherited from
+            // the caller (mark-before-fire, same ledger rule).
+            match app {
+                Some(app) => {
+                    use tauri::Manager;
+                    let state = app.state::<AppState>();
+                    let js = state.js.clone();
+                    let mode = crate::js::ops::RunMode::Attached(app.clone());
+                    match start_program(&state.agent_dir, &state.state_dir, sched, econ, &js, mode, src)
+                    {
+                        Ok(view) => format!("program started: {src} ({})", view.run_id),
+                        Err(e) => format!("program failed to start: {e}"),
+                    }
+                }
+                // No app runtime (unit tests; the headless cold path gets
+                // its own runtime wiring in the headless phase).
+                None => {
+                    let e = "no app runtime — programs cannot start here";
+                    log::warn!("[schedule] js action skipped: {e}");
+                    format!("program skipped: {e}")
+                }
             }
         }
         Action::Roulette { outcomes } => {
@@ -1108,7 +1148,7 @@ pub struct RunStart {
 /// The slim `v2_start_run` result: the body/vars no longer cross to the
 /// webview (the run starts Rust-side); the session view attaches via
 /// events.
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct RunStartView {
     pub run_id: String,
     pub title: String,
@@ -1364,6 +1404,88 @@ fn body_first_line_of(content: &str) -> usize {
         format::JsFrontmatter::Block { fm, .. } => format::js_body_first_line(&fm),
         _ => 3,
     }
+}
+
+// ============================================================================
+// Programs (js/*.js) — on-demand JS runs, no scheduling of their own
+// ============================================================================
+
+/// Parse `js/<name>.js` and start it as a `RunKind::Program` run context.
+/// Shared by the `js {src}` action (fire-and-forget, attached) and the
+/// `run_program` command (user-started, attached). Programs have no
+/// occurrence and no success/failure actions — settle is log-only
+/// (`engine_settle`'s Program arm).
+pub fn start_program(
+    agent_dir: &Path,
+    state_dir: &Path,
+    sched: &Connection,
+    econ: &Connection,
+    js: &crate::js::Runtime,
+    mode: crate::js::ops::RunMode,
+    src: &str,
+) -> Result<RunStartView, String> {
+    if src.contains("..") || !src.starts_with("js/") || !src.to_ascii_lowercase().ends_with(".js") {
+        return Err(format!("`{src}`: programs live at `js/<name>.js`"));
+    }
+    let full = crate::bash::resolve_under(agent_dir, src)?;
+    let content = std::fs::read_to_string(&full).map_err(|e| format!("`{src}`: {e}"))?;
+    let (program, diags) = format::parse_program(&content);
+    if let Some(e) = parse_errors(&diags) {
+        return Err(format!("program invalid: {e}"));
+    }
+    let program = program.ok_or("program parse failed")?;
+    let now = utc_now();
+    let run_id = format!(
+        "program:{src}:{}{}",
+        now.timestamp_micros(),
+        rand::random::<u32>()
+    );
+    let vars = build_run_context(sched, econ, state_dir, None);
+    let view = RunStartView {
+        run_id: run_id.clone(),
+        title: program.title.clone(),
+        kind: "program".into(),
+    };
+    js.start(crate::js::StartSpec {
+        kind: crate::js::ops::RunKind::Program,
+        run_id,
+        title: program.title,
+        body: program.body,
+        entry_path: format!("/{src}"),
+        vars,
+        mode,
+        body_first_line: body_first_line_of(&content),
+    })?;
+    log_activity(agent_dir, "program", "start", src);
+    Ok(view)
+}
+
+/// Run a program on demand (the Today Programs surface). Always attached
+/// — the user is in the app.
+#[tauri::command]
+pub async fn run_program(
+    src: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RunStartView, String> {
+    let agent_dir = state.agent_dir.clone();
+    let state_dir = state.state_dir.clone();
+    let js = state.js.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sched = open(&state_dir.join("schedule.db"))?;
+        let econ = open(&state_dir.join("economy.db"))?;
+        start_program(
+            &agent_dir,
+            &state_dir,
+            &sched,
+            &econ,
+            &js,
+            crate::js::ops::RunMode::Attached(app),
+            &src,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Run-context variables for playback outside a session: `ref_id` absent
@@ -1963,12 +2085,19 @@ pub struct V2Summary {
 pub async fn v2_summary(state: State<'_, AppState>) -> Result<V2Summary, String> {
     let agent_dir = state.agent_dir.clone();
     let state_dir = state.state_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let sched = open(&state_dir.join("schedule.db"))?;
-        let econ = open(&state_dir.join("economy.db"))?;
-        let now = utc_now();
-        let now_s = ts(now);
-        let today = local_day(now);
+    tauri::async_runtime::spawn_blocking(move || v2_summary_core(&agent_dir, &state_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Core of `v2_summary`, split out so non-command callers share the exact
+/// summary shape (`tm:data.today` — `js/ops.rs::data_today`).
+pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Summary, String> {
+    let sched = open(&state_dir.join("schedule.db"))?;
+    let econ = open(&state_dir.join("economy.db"))?;
+    let now = utc_now();
+    let now_s = ts(now);
+    let today = local_day(now);
 
         // Routines.
         let mut routines = Vec::new();
@@ -2212,9 +2341,6 @@ pub async fn v2_summary(state: State<'_, AppState>) -> Result<V2Summary, String>
             store,
             timeline,
         })
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 // ============================================================================
@@ -3047,6 +3173,75 @@ mod tests {
             resolve_task_instance_inner(&agent, &state, "tasks/dishes.js", true).unwrap();
         let iid2 = restarted.iid.expect("re-assigned");
         assert_ne!(iid, iid2, "a completed embed must assign a fresh instance");
+        let _ = tmp;
+    }
+
+    /// The `js {src}` action: fire-and-forget program start. With no app
+    /// runtime (this test's world — unit tests never own a Tauri
+    /// `AppHandle`) the action must SKIP with a clear line, never panic
+    /// and never start anything.
+    #[test]
+    fn js_action_without_an_app_runtime_skips_cleanly() {
+        let program = "/*---\ntitle: Night check\n---*/\nconst x = 1;\n";
+        let (tmp, agent, state, _clock) = env(&[("js/night-check.js", program)]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let econ = open(&state.join("economy.db")).unwrap();
+        let line = execute_action(
+            &econ,
+            &sched,
+            None,
+            &agent,
+            &Action::Js { src: "js/night-check.js".into() },
+            "test:0",
+        );
+        assert!(line.contains("program skipped"), "{line}");
+        // Nothing started (no js runtime exists here), nothing logged as
+        // a program start.
+        let conn = rusqlite::Connection::open(agent.join("activity.db")).unwrap();
+        let starts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM activity WHERE feature = 'program' AND action = 'start'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(starts, 0, "no start line without a runtime");
+        let _ = tmp;
+    }
+
+    /// The full on-demand start path (`run_program`'s core, headless):
+    /// parses the file, mints a `program:…` run id, stamps the activity
+    /// log, and hands back the view the UI navigates with.
+    #[test]
+    fn start_program_runs_on_demand() {
+        let program = "/*---\ntitle: Night check\n---*/\nconst x = 1;\n";
+        let (tmp, agent, state, _clock) = env(&[("js/night-check.js", program)]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let econ = open(&state.join("economy.db")).unwrap();
+        let rt = crate::js::Runtime::new_headless(tmp.path().to_path_buf());
+        let view = start_program(
+            &agent,
+            &state,
+            &sched,
+            &econ,
+            &rt,
+            crate::js::ops::RunMode::Headless,
+            "js/night-check.js",
+        )
+        .unwrap();
+        assert_eq!(view.kind, "program");
+        assert_eq!(view.title, "Night check");
+        assert!(view.run_id.starts_with("program:js/night-check.js:"), "{}", view.run_id);
+        // The start landed in activity with the program feature.
+        let conn = rusqlite::Connection::open(agent.join("activity.db")).unwrap();
+        let starts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM activity WHERE feature = 'program' AND action = 'start'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(starts, 1);
         let _ = tmp;
     }
 }

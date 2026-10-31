@@ -434,6 +434,17 @@ fn widget_save(
 /// Create a pending promise, register its resolvers under a fresh op id,
 /// and send the op. This is the shape every async host function follows.
 pub(super) fn spawn_op(core: &SharedCore, ctx: &mut Context, kind: OpKind) -> JsValue {
+    spawn_op_with_bytes(core, ctx, kind, Vec::new())
+}
+
+/// `spawn_op` with the bytes side-channel filled (`tm:fs`'s `writeBytes`
+/// — arbitrary bytes never ride the JSON envelope, §2.1).
+pub(super) fn spawn_op_with_bytes(
+    core: &SharedCore,
+    ctx: &mut Context,
+    kind: OpKind,
+    bytes: Vec<u8>,
+) -> JsValue {
     let (promise, resolvers) = JsPromise::new_pending(ctx);
     let (run, op_tx) = {
         let run = core.borrow().run.clone();
@@ -446,7 +457,7 @@ pub(super) fn spawn_op(core: &SharedCore, ctx: &mut Context, kind: OpKind) -> Js
         op_id,
         kind,
         args: Value::Null,
-        _bytes: None,
+        _bytes: Some(bytes),
     });
     promise.into()
 }

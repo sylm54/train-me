@@ -1,9 +1,8 @@
 //! `TmModuleLoader` — the per-run module loader.
 //!
 //! - `tm:*` specifiers resolve to the run's synthetic modules
-//!   (`tm:ui`, `tm:audio`, `tm:data`; fs/db/data-full/agent land in later
-//!   phases — an unknown `tm:` specifier is a load error naming the
-//!   known set).
+//!   (`tm:ui`, `tm:audio`, `tm:fs`, `tm:db`, `tm:data`, `tm:agent`) — an
+//!   unknown `tm:` specifier is a load error naming the known set.
 //! - Every other specifier resolves to a file under the agent sandbox
 //!   root: `./`/`../`/`/`-relative specifiers against the referrer's
 //!   path, bare specifiers against the root. Every resolution goes
@@ -59,13 +58,16 @@ impl TmModuleLoader {
         let module = match specifier {
             "tm:ui" => super::modules::ui::build(&self.core, ctx),
             "tm:audio" => super::modules::audio::build(&self.core, ctx),
+            "tm:fs" => super::modules::fs::build(&self.core, ctx),
+            "tm:db" => super::modules::db::build(&self.core, ctx),
             "tm:data" => {
                 super::modules::data::build(&self.core, &self.vars, &self.run_id, ctx)
             }
+            "tm:agent" => super::modules::agent::build(&self.core, ctx),
             other => {
                 return Err(JsNativeError::syntax()
                     .with_message(format!(
-                        "unknown tm: module \"{other}\" (known: tm:ui, tm:audio, tm:data)"
+                        "unknown tm: module \"{other}\" (known: tm:ui, tm:audio, tm:fs, tm:db, tm:data, tm:agent)"
                     ))
                     .into());
             }

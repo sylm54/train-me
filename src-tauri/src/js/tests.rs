@@ -144,11 +144,16 @@ await wait(0);
 fn unknown_tm_module_is_a_load_error() {
     let (tmp, _agent, _state) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
-    let body = "import { x } from \"tm:fs\";\n";
+    let body = "import { x } from \"tm:nope\";\n";
     let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:badmod:1", body);
     match info.outcome {
         super::SettleOutcome::Failure(reason) => {
-            assert!(reason.contains("tm:fs"), "reason names the module: {reason}")
+            assert!(reason.contains("tm:nope"), "reason names the module: {reason}");
+            // The error names the whole known set.
+            assert!(
+                reason.contains("tm:fs") && reason.contains("tm:agent"),
+                "reason lists the known modules: {reason}"
+            );
         }
         other => panic!("expected failure, got {other:?}"),
     }
@@ -634,4 +639,637 @@ fn teardown_abandons_without_engine_settle() {
         )
         .unwrap();
     assert_eq!(status, "pending");
+}
+
+// ============================================================================
+// tm:fs — sandbox-jailed files (§3.1/§3.3)
+// ============================================================================
+
+/// Run a body that must FAIL, returning the failure reason.
+fn run_to_failure(rt: &Runtime, data_dir: &PathBuf, run_id: &str, body: &str) -> String {
+    let info = run_to_settle(rt, data_dir, run_id, body);
+    match info.outcome {
+        super::SettleOutcome::Failure(reason) => reason,
+        other => panic!("expected failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn fs_text_round_trip() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { writeText, readText, appendText, exists, remove } from "tm:fs";
+if (await exists("notes/a.txt")) throw new Error("file existed before write");
+await writeText("notes/a.txt", "one");
+await appendText("notes/a.txt", "\ntwo");
+const text = await readText("notes/a.txt");
+if (text !== "one\ntwo") throw new Error("round trip: " + JSON.stringify(text));
+if (!(await exists("notes/a.txt"))) throw new Error("exists after write");
+await remove("notes/a.txt");
+if (await exists("notes/a.txt")) throw new Error("exists after remove");
+await remove("notes/a.txt"); // idempotent? No — missing remove rejects; this line must not run
+throw new Error("remove of missing file did not reject");
+"#;
+    // The final `remove` rejects (missing file) — that IS the assertion;
+    // every earlier statement held or the run would have failed differently.
+    let reason = run_to_failure(&rt, &data_dir, "routine:fstext:1", body);
+    assert!(
+        reason.contains("no such file"),
+        "remove of a missing file rejects: {reason}"
+    );
+}
+
+#[test]
+fn fs_bytes_round_trip_is_binary_identical() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    // Every byte value, NUL and 0xFF included — the side-channel must not
+    // pass through JSON.
+    let body = r#"
+import { writeBytes, readBytes } from "tm:fs";
+const bytes = new Uint8Array(256);
+for (let i = 0; i < 256; i++) bytes[i] = i;
+await writeBytes("bin/all.bin", bytes);
+const back = await readBytes("bin/all.bin");
+if (!(back instanceof Uint8Array)) throw new Error("readBytes must be a Uint8Array");
+if (back.length !== 256) throw new Error("length " + back.length);
+for (let i = 0; i < 256; i++) {
+  if (back[i] !== i) throw new Error("byte " + i + " came back as " + back[i]);
+}
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:fsbytes:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    // And the on-disk image really is those bytes.
+    let written = std::fs::read(data_dir.join("agent_data/bin/all.bin")).unwrap();
+    assert_eq!(written.len(), 256);
+    assert_eq!(written[0], 0);
+    assert_eq!(written[255], 255);
+}
+
+#[test]
+fn fs_list_mkdir_move_copy() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    std::fs::create_dir_all(data_dir.join("agent_data/data")).unwrap();
+    std::fs::write(data_dir.join("agent_data/data/seed.txt"), "s").unwrap();
+    let body = r#"
+import { list, mkdir, move, copy, remove } from "tm:fs";
+const root = await list();
+const seed = root.find((e) => e.path === "data");
+if (!seed || seed.kind !== "dir") throw new Error("root listing missing data/: " + JSON.stringify(root));
+await mkdir("data/nested");
+await move("data/seed.txt", "data/nested/seed.txt");
+await copy("data/nested/seed.txt", "data/copy.txt");
+const nested = await list("data/nested");
+if (nested.length !== 1 || nested[0].path !== "data/nested/seed.txt") {
+  throw new Error("nested listing: " + JSON.stringify(nested));
+}
+if (typeof nested[0].bytes !== "number" || nested[0].bytes !== 1) {
+  throw new Error("entry bytes: " + JSON.stringify(nested[0]));
+}
+if (!nested[0].modified) throw new Error("entry modified missing");
+await copy("data/nested", "data/nested2");
+const nested2 = await list("data/nested2");
+if (nested2.length !== 1) throw new Error("recursive dir copy: " + JSON.stringify(nested2));
+await remove("data/nested2");
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:fslist:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    assert!(data_dir.join("agent_data/data/nested/seed.txt").exists());
+    assert!(data_dir.join("agent_data/data/copy.txt").exists());
+    assert!(!data_dir.join("agent_data/data/nested2").exists());
+}
+
+#[test]
+fn fs_escape_is_rejected() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let reason = run_to_failure(
+        &rt,
+        &data_dir,
+        "routine:fsesc:1",
+        "import { readText } from \"tm:fs\";\nawait readText(\"../../outside.txt\");\n",
+    );
+    assert!(
+        reason.contains("escape") || reason.contains("read"),
+        "traversal escape is an op error: {reason}"
+    );
+}
+
+#[test]
+fn fs_carve_outs_refuse_app_managed_mutations() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    // A live activity DB (the app creates it on first log).
+    crate::schedule::log_activity(&data_dir.join("agent_data"), "test", "seed", "x");
+    std::fs::create_dir_all(data_dir.join("agent_data/docs/internal")).unwrap();
+    std::fs::write(data_dir.join("agent_data/docs/internal/overview.md"), "app doc").unwrap();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { writeText, appendText, remove, move, copy, readText } from "tm:fs";
+const refusals = [];
+const attempt = async (name, fn) => {
+  try { await fn(); } catch (e) { refusals.push(name + ": " + e.message); return; }
+  throw new Error(name + " was allowed");
+};
+await attempt("writeText activity.db", () => writeText("activity.db", "x"));
+await attempt("appendText activity.db-journal", () => appendText("activity.db-journal", "x"));
+await attempt("remove docs/internal", () => remove("docs/internal"));
+await attempt("writeText docs/internal", () => writeText("docs/internal/evil.md", "x"));
+await attempt("move docs/internal away", () => move("docs/internal/overview.md", "stolen.md"));
+await attempt("copy onto activity.db", () => copy("docs/internal/overview.md", "activity.db"));
+// Reads stay open (§3.3).
+const doc = await readText("docs/internal/overview.md");
+if (doc !== "app doc") throw new Error("docs read broke: " + doc);
+const n = refusals.length;
+if (n < 6) throw new Error("expected 6 refusals, got " + n);
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:fscarve:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    // Nothing was actually touched.
+    assert_eq!(
+        std::fs::read(data_dir.join("agent_data/docs/internal/overview.md")).unwrap(),
+        b"app doc"
+    );
+}
+
+// ============================================================================
+// tm:db — rusqlite, one engine per file, DELETE pinned (§3.3)
+// ============================================================================
+
+#[test]
+fn db_open_exec_query_close_round_trip() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { open } from "tm:db";
+const db = await open("store/things.db");
+try {
+  const created = await db.exec("CREATE TABLE things (name TEXT, n INTEGER)");
+  if (created.changes !== 0) throw new Error("create changes: " + created.changes);
+  const ins = await db.exec("INSERT INTO things VALUES (?1, ?2)", ["pin", 3]);
+  if (ins.changes !== 1) throw new Error("insert changes: " + ins.changes);
+  await db.exec("INSERT INTO things VALUES (?1, ?2)", ["frame", 10.5]);
+  const rows = await db.query("SELECT name, n FROM things ORDER BY n DESC", []);
+  if (rows.length !== 2) throw new Error("rows: " + JSON.stringify(rows));
+  if (rows[0].name !== "frame" || rows[0].n !== 10.5) throw new Error("row0: " + JSON.stringify(rows[0]));
+  const filtered = await db.query("SELECT n FROM things WHERE name = ?1", ["pin"]);
+  if (filtered.length !== 1 || filtered[0].n !== 3) throw new Error("param query: " + JSON.stringify(filtered));
+  const missing = await db.query("SELECT name FROM things WHERE name = ?1", ["nope"]);
+  if (missing.length !== 0) throw new Error("empty query: " + JSON.stringify(missing));
+  let errored = false;
+  try { await db.query("SELECT nope FROM things"); } catch (e) { errored = true; }
+  if (!errored) throw new Error("bad SQL must reject");
+} finally {
+  await db.close();
+}
+let closed = false;
+try { await db.query("SELECT 1"); } catch (e) { closed = true; }
+if (!closed) throw new Error("query after close must reject");
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:dbtrip:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+
+    // The file exists and is in DELETE journal mode (the whole point of
+    // the pin — a Turso snapshot round-trip must not lose commits).
+    let conn = rusqlite::Connection::open(data_dir.join("agent_data/store/things.db")).unwrap();
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
+}
+
+#[test]
+fn db_activity_db_is_readonly_only_and_docs_refuse_everything() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    // A live activity DB (the app creates it on first log; log_activity
+    // swallows its own IO errors, so the dir must exist first).
+    std::fs::create_dir_all(data_dir.join("agent_data")).unwrap();
+    crate::schedule::log_activity(&data_dir.join("agent_data"), "test", "seed", "x");
+    std::fs::create_dir_all(data_dir.join("agent_data/docs/internal")).unwrap();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { open } from "tm:db";
+const ro = await open("activity.db", { readonly: true });
+const rows = await ro.query("SELECT feature, action FROM activity LIMIT 5", []);
+if (rows.length < 1) throw new Error("readonly activity query: " + JSON.stringify(rows));
+await ro.close();
+
+const refusals = [];
+const attempt = async (name, fn) => {
+  try { await fn(); } catch (e) { refusals.push(name); return; }
+  throw new Error(name + " was allowed");
+};
+await attempt("activity.db writable open", () => open("activity.db"));
+await attempt("docs/internal open", () => open("docs/internal/x.db"));
+await attempt("docs/internal readonly open", () => open("docs/internal/x.db", { readonly: true }));
+if (refusals.length !== 3) throw new Error("expected 3 refusals, got " + refusals.length);
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:dbcarve:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn db_pool_dies_with_the_run() {
+    use super::ops as ops_mod;
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { open } from "tm:db";
+import { wait as uiWait } from "tm:ui";
+const db = await open("solo/pool.db"); // never closed — the run must reap it
+await uiWait(0.05);
+"#;
+    let run_id = "routine:dbpool:1";
+    let info = run_to_settle(&rt, &data_dir, run_id, body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    // The worker's exit closure dropped the run's whole map.
+    assert!(
+        !ops_mod::db_pool_has_run(run_id),
+        "tm:db connections must not outlive the run"
+    );
+}
+
+// ============================================================================
+// tm:data — points / occurrences / chastity / today (+ run-id stamping)
+// ============================================================================
+
+#[test]
+fn data_points_series_groups_by_local_day() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    // Ledger rows across two local days (inserted directly so the day
+    // split is testable regardless of the wall clock).
+    let econ = rusqlite::Connection::open(data_dir.join("state/economy.db")).unwrap();
+    let now = crate::debug_time::now();
+    let today_ts = crate::economy::ts_at(now);
+    let yesterday_ts = crate::economy::ts_at(now - chrono::Duration::days(1));
+    econ.execute(
+        "INSERT INTO ledger (ts, delta, reason, source) VALUES (?1, 10, 'a', 's1')",
+        rusqlite::params![yesterday_ts],
+    )
+    .unwrap();
+    econ.execute(
+        "INSERT INTO ledger (ts, delta, reason, source) VALUES (?1, 5, 'b', 's2')",
+        rusqlite::params![yesterday_ts],
+    )
+    .unwrap();
+    econ.execute(
+        "INSERT INTO ledger (ts, delta, reason, source) VALUES (?1, -3, 'c', 's3')",
+        rusqlite::params![today_ts],
+    )
+    .unwrap();
+
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { points } from "tm:data";
+const { balance, series } = await points();
+if (balance !== 12) throw new Error("balance: " + balance);
+if (series.length !== 2) throw new Error("series: " + JSON.stringify(series));
+const [y, t] = series;
+if (y.delta !== 15 || y.balance !== 15) throw new Error("yesterday: " + JSON.stringify(y));
+if (t.delta !== -3 || t.balance !== 12) throw new Error("today: " + JSON.stringify(t));
+if (!/^\d{4}-\d{2}-\d{2}$/.test(y.day)) throw new Error("day shape: " + y.day);
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:pts:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn data_occurrences_returns_newest_first_history() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let sched = crate::schedule::test_open(&data_dir.join("state/schedule.db"));
+    let now = crate::debug_time::now();
+    let insert = |id: &str, status: &str, resolved_days_ago: i64| {
+        sched
+            .execute(
+                "INSERT INTO occurrences (id, kind, container, due, window_end, status, created, started, resolved) \
+                 VALUES (?1, 'routine', 'routines/hist.js', ?2, ?3, ?4, ?2, ?2, ?5)",
+                rusqlite::params![
+                    id,
+                    crate::economy::ts_at(now - chrono::Duration::days(resolved_days_ago + 1)),
+                    crate::economy::ts_at(now - chrono::Duration::days(resolved_days_ago + 1) + chrono::Duration::hours(1)),
+                    status,
+                    crate::economy::ts_at(now - chrono::Duration::days(resolved_days_ago)),
+                ],
+            )
+            .unwrap();
+    };
+    insert("o1", "completed", 2);
+    insert("o2", "failed", 1);
+    insert("o3", "completed", 0);
+
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { occurrences } from "tm:data";
+const all = await occurrences("routines/hist.js");
+if (all.length !== 3) throw new Error("all: " + JSON.stringify(all));
+if (all[0].status !== "completed") throw new Error("newest first: " + JSON.stringify(all));
+if (all[2].status !== "completed") throw new Error("oldest: " + JSON.stringify(all));
+const two = await occurrences("routines/hist.js", { limit: 2 });
+if (two.length !== 2 || two[0].status !== "completed") throw new Error("limit: " + JSON.stringify(two));
+const none = await occurrences("routines/never.js");
+if (none.length !== 0) throw new Error("empty: " + JSON.stringify(none));
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:hist:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn data_chastity_and_run_id_stamping() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    // A locked state with a timestamp — the hidden code must NOT cross.
+    crate::chastity::ChastityState {
+        locked: true,
+        hidden_string: Some("top-secret".into()),
+        revealed: false,
+        locked_at: Some("2026-01-02T03:04:05+00:00".into()),
+    }
+    .save(&data_dir.join("state/chastity.json"))
+    .unwrap();
+
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { chastity, runId } from "tm:data";
+import { writeText, readText } from "tm:fs";
+const st = await chastity();
+if (st.locked !== true) throw new Error("locked: " + JSON.stringify(st));
+if (st.lockedAt !== "2026-01-02T03:04:05+00:00") throw new Error("lockedAt: " + JSON.stringify(st));
+const raw = JSON.stringify(st);
+if (raw.includes("top-secret")) throw new Error("the hidden code crossed to a body");
+
+// Run-id stamping (§3.1): the body namespaces its own output by runId.
+// (Real routine run ids contain ':' — invalid in Windows file names — so
+// a body that stamps file paths sanitizes first; this uses a plain id.)
+await writeText(`out/${runId}.json`, raw);
+const echoed = await readText(`out/${runId}.json`);
+if (echoed !== raw) throw new Error("stamped file round trip");
+"#;
+    let info = run_to_settle(&rt, &data_dir, "stamp-run-1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    // The file landed namespaced under the sandbox.
+    let stamped = data_dir.join("agent_data/out/stamp-run-1.json");
+    assert!(stamped.exists(), "run-id-stamped output must exist");
+}
+
+#[test]
+fn data_today_is_the_curated_summary() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    // A routine with a pending occurrence today, plus one open task.
+    std::fs::create_dir_all(data_dir.join("agent_data/routines")).unwrap();
+    std::fs::write(
+        data_dir.join("agent_data/routines/daily.js"),
+        "/*---\ntitle: Daily stretch\n---*/\n",
+    )
+    .unwrap();
+    let sched = crate::schedule::test_open(&data_dir.join("state/schedule.db"));
+    let now = crate::debug_time::now();
+    sched
+        .execute(
+            "INSERT INTO occurrences (id, kind, container, due, window_end, status, created) \
+             VALUES ('o-today', 'routine', 'routines/daily.js', ?1, ?2, 'pending', ?1)",
+            rusqlite::params![
+                crate::economy::ts_at(now),
+                crate::economy::ts_at(now + chrono::Duration::hours(2)),
+            ],
+        )
+        .unwrap();
+    sched
+        .execute(
+            "INSERT INTO task_instances (iid, template, title, assigned) \
+             VALUES ('task:stretch:1', 'stretch', 'Stretch', ?1)",
+            rusqlite::params![crate::economy::ts_at(now)],
+        )
+        .unwrap();
+
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { today } from "tm:data";
+const t = await today();
+if (!/^\d{4}-\d{2}-\d{2}$/.test(t.day)) throw new Error("day: " + JSON.stringify(t.day));
+if (typeof t.balance !== "number") throw new Error("balance: " + JSON.stringify(t));
+// The harness registered this run's own occurrence too — find ours.
+const item = t.timeline.find((i) => i.container === "routines/daily.js");
+if (!item) throw new Error("timeline: " + JSON.stringify(t.timeline));
+if (item.title !== "Daily stretch" || item.status !== "pending") {
+  throw new Error("timeline item: " + JSON.stringify(item));
+}
+if (t.tasks.length !== 1 || t.tasks[0].title !== "Stretch") {
+  throw new Error("tasks: " + JSON.stringify(t.tasks));
+}
+if (!Array.isArray(t.habits)) throw new Error("habits must be an array");
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:today:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+// ============================================================================
+// tm:agent — wake + decide (§9.3)
+// ============================================================================
+
+#[test]
+fn agent_wake_rejects_without_a_bound_runtime() {
+    // Unit tests never register the AGENT_WAKE hook, so the promise must
+    // reject with the clear message (the app binds it in agent::init).
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { wake } from "tm:agent";
+let msg = "";
+try { await wake("hello"); } catch (e) { msg = String(e && e.message || e); }
+if (!msg.includes("not initialised")) throw new Error("wake without a runtime must reject clearly: " + msg);
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:wake:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn agent_decide_falls_back_locally_without_a_model() {
+    // No settings.json in the temp dir → no API key → every request kind
+    // answers from the deterministic fallback, marked source "local".
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { decide } from "tm:agent";
+const cls = await decide({ kind: "classify", labels: ["sleep", "tidy"], context: "it is late" });
+if (cls.label !== "sleep") throw new Error("classify fallback: " + JSON.stringify(cls));
+if (cls.source !== "local" || cls.confidence !== 0) throw new Error("classify marks: " + JSON.stringify(cls));
+
+const yn = await decide({ kind: "yesno", question: "Is it late?", context: "23:50" });
+if (yn.yes !== false || yn.source !== "local") throw new Error("yesno fallback: " + JSON.stringify(yn));
+
+const p = await decide({ kind: "probability", statement: "It rains.", context: "cloudy" });
+if (p.p !== 0.5 || p.source !== "local") throw new Error("probability fallback: " + JSON.stringify(p));
+
+let bad = "";
+try { await decide({ kind: "nonsense" }); } catch (e) { bad = String(e && e.message || e); }
+if (!bad.includes("unknown kind")) throw new Error("malformed request must reject: " + bad);
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:decide:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+// ============================================================================
+// Programs — js/*.js, RunKind::Program, log-only settle (§6)
+// ============================================================================
+
+#[test]
+fn program_settles_log_only_with_no_occurrence() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let agent_dir = data_dir.join("agent_data");
+    let state_dir = data_dir.join("state");
+    // The program file (front matter + body), reachable at js/night-check.js.
+    std::fs::create_dir_all(agent_dir.join("js")).unwrap();
+    std::fs::write(
+        agent_dir.join("js/night-check.js"),
+        "/*---\ntitle: Night check\n---*/\n",
+    )
+    .unwrap();
+    let rt = Runtime::new_headless(data_dir.clone());
+    let start = |rt: &Runtime, body: &str, src: &str| {
+        std::fs::write(agent_dir.join(src), format!("/*---\ntitle: Night check\n---*/\n{body}")).unwrap();
+        let sched = crate::schedule::test_open(&state_dir.join("schedule.db"));
+        let econ = crate::schedule::test_open(&state_dir.join("economy.db"));
+        crate::schedule::start_program(
+            &agent_dir,
+            &state_dir,
+            &sched,
+            &econ,
+            rt,
+            RunMode::Headless,
+            src,
+        )
+        .expect("start_program")
+    };
+
+    // Success: settles log-only (no engine record — no occurrence, no
+    // actions), with `program`/`start` and `program`/`done` in activity.
+    let view = start(&rt, "import { log } from \"tm:ui\";\nawait log(\"program\", \"custom\");\n", "js/night-check.js");
+    assert_eq!(view.kind, "program");
+    assert_eq!(view.title, "Night check");
+    let handle = rt
+        .start(crate::js::StartSpec {
+            kind: RunKind::Program,
+            run_id: view.run_id.clone(),
+            title: view.title.clone(),
+            body: "import { log } from \"tm:ui\";\nawait log(\"program\", \"custom\");\n".into(),
+            entry_path: format!("/{}", "js/night-check.js"),
+            vars: Default::default(),
+            mode: RunMode::Headless,
+            body_first_line: 4,
+        })
+        .expect("start");
+    let info = handle.join().expect("settled");
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+    assert!(info.lines.is_empty() && info.balance.is_none(), "no engine record: {info:?}");
+
+    let actions: Vec<(String, String)> = {
+        let conn = rusqlite::Connection::open(agent_dir.join("activity.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT action, details FROM activity WHERE feature = 'program' ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    };
+    assert!(
+        actions.iter().any(|(a, _)| a == "start"),
+        "program/start logged: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|(a, d)| a == "done" && d.contains("Night check")),
+        "program/done logged with the title: {actions:?}"
+    );
+
+    // Failure: logs `program`/`fail` with the reason; no occurrence rows
+    // were ever created (programs have no scheduling).
+    let view2 = start(&rt, "throw new Error(\"the check said no\");\n", "js/night-check.js");
+    let handle = rt
+        .start(crate::js::StartSpec {
+            kind: RunKind::Program,
+            run_id: view2.run_id.clone(),
+            title: view2.title.clone(),
+            body: "throw new Error(\"the check said no\");\n".into(),
+            entry_path: "/js/night-check.js".into(),
+            vars: Default::default(),
+            mode: RunMode::Headless,
+            body_first_line: 4,
+        })
+        .expect("start");
+    let info = handle.join().expect("settled");
+    assert!(matches!(info.outcome, super::SettleOutcome::Failure(_)), "{info:?}");
+    let conn = rusqlite::Connection::open(agent_dir.join("activity.db")).unwrap();
+    let fails: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT details FROM activity WHERE feature = 'program' AND action = 'fail'")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
+    };
+    assert!(
+        fails.iter().any(|d| d.contains("the check said no")),
+        "fail reason logged: {fails:?}"
+    );
+    let sched = crate::schedule::test_open(&state_dir.join("schedule.db"));
+    let occurrences: i64 = sched
+        .query_row("SELECT COUNT(*) FROM occurrences", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(occurrences, 0, "programs never touch the occurrence ledger");
+}
+
+#[test]
+fn start_program_rejects_bad_paths_and_grammar() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let agent_dir = data_dir.join("agent_data");
+    let state_dir = data_dir.join("state");
+    std::fs::create_dir_all(agent_dir.join("js")).unwrap();
+    // A program wearing the routine grammar (schedule key) is invalid.
+    std::fs::write(
+        agent_dir.join("js/bad.js"),
+        "/*---\ntitle: Bad\nschedule: daily\n---*/\n",
+    )
+    .unwrap();
+    let sched = crate::schedule::test_open(&state_dir.join("schedule.db"));
+    let econ = crate::schedule::test_open(&state_dir.join("economy.db"));
+    let rt = Runtime::new_headless(data_dir.clone());
+
+    let err = crate::schedule::start_program(
+        &agent_dir, &state_dir, &sched, &econ, &rt, RunMode::Headless, "js/bad.js",
+    )
+    .expect_err("scheduled program must refuse to start");
+    assert!(err.contains("no scheduling"), "{err}");
+
+    let err = crate::schedule::start_program(
+        &agent_dir, &state_dir, &sched, &econ, &rt, RunMode::Headless, "routines/daily.js",
+    )
+    .expect_err("non-js/ path must refuse");
+    assert!(err.contains("js/"), "{err}");
+}
+
+#[test]
+fn run_id_stamps_are_per_run_and_reachable_in_vars_and_module() {
+    let (tmp, _agent, _state) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+    // runId (the tm:data export) must equal the run id the runtime
+    // started (the stamp everything else keys on).
+    let body = r#"
+import { runId } from "tm:data";
+if (runId !== "routine:stamp:1") throw new Error("runId mismatch: " + runId);
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:stamp:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
 }

@@ -50,6 +50,9 @@
 pub mod chunks;
 pub mod compaction;
 pub mod convert;
+// `tm.agent.decide` — the constrained classifier over the provider layer
+// (design §9.3); the js runtime's dispatcher calls into it.
+pub mod decide;
 pub mod prompts;
 pub mod providers;
 pub mod questions;

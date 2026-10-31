@@ -735,13 +735,15 @@ fn boa_error_position(e: &boa_parser::Error) -> Option<(u32, u32)> {
 
 /// Filesystem checks shared by every v3 container: referenced XML scripts
 /// (from `script` actions) must exist and their include trees must lint
-/// clean; `task` actions must reference an existing template. Existence
-/// problems land on `report`; each linted script tree comes back as its
-/// own `FileReport` (matching the conditioning precedent, so the caller
-/// can mark them reachable).
+/// clean; `task` actions must reference an existing template; `js` actions
+/// must reference an existing program. Existence problems land on
+/// `report`; each linted script tree comes back as its own `FileReport`
+/// (matching the conditioning precedent, so the caller can mark them
+/// reachable).
 fn check_v2_refs(
     scripts: &[String],
     templates: &[String],
+    programs: &[String],
     agent_dir: &Path,
     report: &mut FileReport,
 ) -> Vec<FileReport> {
@@ -776,6 +778,19 @@ fn check_v2_refs(
             }),
         }
     }
+    let mut programs = programs.to_vec();
+    programs.sort();
+    programs.dedup();
+    for src in &programs {
+        match crate::bash::resolve_under(agent_dir, src) {
+            Ok(p) if p.exists() => {}
+            _ => report.push(Problem {
+                severity: "error".to_string(),
+                message: format!("`js` action references program `{src}`, but it does not exist"),
+                fix: Some(format!("create `{src}` or fix the reference")),
+            }),
+        }
+    }
     extra
 }
 
@@ -790,7 +805,7 @@ fn check_action_refs(
     let mut refs = crate::format::ActionRefs::default();
     crate::format::collect_action_refs(success, &mut refs);
     crate::format::collect_action_refs(failure, &mut refs);
-    check_v2_refs(&refs.scripts, &refs.templates, agent_dir, report)
+    check_v2_refs(&refs.scripts, &refs.templates, &refs.programs, agent_dir, report)
 }
 
 /// `routines/*.js` (comment front-matter + JS body). Checks the .js

@@ -1,11 +1,14 @@
 //! The `tm:` module surfaces — importable virtual modules built per run
 //! as synthetic modules whose initializers `set_export` native functions
 //! (`src-tauri/src/js/modules/*`). The loader recognizes exactly the
-//! bare specifiers `tm:ui`, `tm:audio`, `tm:data` (fs/db/data-full/agent
-//! land in later phases; unknown `tm:` specifiers are load errors).
+//! bare specifiers `tm:ui`, `tm:audio`, `tm:fs`, `tm:db`, `tm:data`,
+//! `tm:agent`; anything else is a load error naming the known set.
 
+pub mod agent;
 pub mod audio;
 pub mod data;
+pub mod db;
+pub mod fs;
 pub mod ui;
 
 use boa_engine::module::SyntheticModuleInitializer;

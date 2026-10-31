@@ -2131,6 +2131,9 @@ pub fn run() {
             schedule::v2_habit_history,
             schedule::v2_purchase,
             schedule::v2_upcoming,
+            // Programs (js/*.js): on-demand run contexts (the `js` action
+            // fires them from action lists via start_program).
+            schedule::run_program,
             prerender::v2_prerender,
             // Script runtime: webview → Rust side of the event protocol
             // (Rust → webview travels as tm-* events).

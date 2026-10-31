@@ -561,6 +561,10 @@ pub enum Action {
     /// for framework authors — nothing wakes the agent unless a feature file
     /// asks for it.
     Agent { message: String },
+    /// Start a program (`js/<name>.js`) fire-and-forget. Programs have no
+    /// scheduling and no actions of their own — the run just starts
+    /// (activity feature `program`, settle is log-only).
+    Js { src: String },
 }
 
 const MAX_ROULETTE_DEPTH: usize = 3;
@@ -608,7 +612,7 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
         _ => {
             diags.push(error_at(
                 None,
-                format!("{ctx} is missing a string `type` (points, task, script, notification, exemption, roulette, agent)"),
+                format!("{ctx} is missing a string `type` (points, task, script, notification, exemption, roulette, agent, js)"),
             ));
             return None;
         }
@@ -653,6 +657,20 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
             let message = req_str(map, "message", &sub_ctx, diags)?;
             warn_unknown_keys(map, &["type", "message"], &sub_ctx, diags);
             Some(Action::Agent { message })
+        }
+        "js" => {
+            let src = req_str(map, "src", &sub_ctx, diags)?;
+            // Programs live at `js/<name>.js` (subdirs fine) — anything
+            // else would blur the line against routines/tasks/scripts.
+            if src.contains("..") || !src.starts_with("js/") || !src.to_ascii_lowercase().ends_with(".js") {
+                diags.push(error_at(
+                    None,
+                    format!("{sub_ctx}: `src` must be a `js/<name>.js` program path"),
+                ));
+                return None;
+            }
+            warn_unknown_keys(map, &["type", "src"], &sub_ctx, diags);
+            Some(Action::Js { src })
         }
         "exemption" => {
             let duration_secs = req_duration(map, "duration", &sub_ctx, diags)?;
@@ -758,7 +776,7 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
                 None,
                 format!(
                     "{ctx}: unknown action type `{other}` — use points, task, script, \
-                     notification, exemption, roulette, or agent"
+                     notification, exemption, roulette, agent, or js"
                 ),
             ));
             None
@@ -772,6 +790,8 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
 pub struct ActionRefs {
     pub scripts: Vec<String>,
     pub templates: Vec<String>,
+    /// `js` action targets (`js/<name>.js` program paths).
+    pub programs: Vec<String>,
 }
 
 pub fn collect_action_refs(actions: &[Action], out: &mut ActionRefs) {
@@ -779,6 +799,7 @@ pub fn collect_action_refs(actions: &[Action], out: &mut ActionRefs) {
         match a {
             Action::Script { src } => out.scripts.push(src.clone()),
             Action::Task { template } => out.templates.push(template.clone()),
+            Action::Js { src } => out.programs.push(src.clone()),
             Action::Roulette { outcomes } => {
                 for o in outcomes {
                     collect_action_refs(std::slice::from_ref(&o.action), out);
@@ -1197,6 +1218,62 @@ pub fn parse_task(content: &str) -> (Option<TaskTemplate>, Vec<Diag>) {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct Program {
+    pub title: String,
+    /// The raw JS body — everything after the `---*/` line, verbatim
+    /// (same contract as [`Routine::body`]).
+    pub body: String,
+}
+
+/// Parse a `js/*.js` program: comment front-matter (same block grammar as
+/// routines/tasks) plus the verbatim JS body. The grammar is `title` and
+/// nothing else — programs have no scheduling and no actions. The
+/// scheduling/success keys a routine would carry are ERRORS (they mean
+/// the author expected this file to be scheduled); any other unknown key
+/// just warns.
+pub fn parse_program(content: &str) -> (Option<Program>, Vec<Diag>) {
+    let mut diags = Vec::new();
+    let (fm, body) = match split_js_frontmatter(content) {
+        JsFrontmatter::Missing => {
+            diags.push(error_at(
+                None,
+                "program has no front-matter — the first line must be exactly `/*---`",
+            ));
+            return (None, diags);
+        }
+        JsFrontmatter::Unterminated => {
+            diags.push(error_at(
+                None,
+                "program front-matter is never closed — add a line that is exactly `---*/`",
+            ));
+            return (None, diags);
+        }
+        JsFrontmatter::Block { fm, body } => (fm, body),
+    };
+    let (map, kv_diags) = parse_kv_block(&fm, 2);
+    diags.extend(kv_diags);
+
+    // These keys are the routine grammar speaking: error loudly, a
+    // program is on-demand only.
+    for key in ["schedule", "success", "failure", "timeframe", "cooldown", "limit"] {
+        if map.has(key) {
+            diags.push(error_at(
+                None,
+                format!(
+                    "`{key}` does not exist on programs — programs have no scheduling and no \
+                     actions; they run when an action starts them or the user runs them"
+                ),
+            ));
+        }
+    }
+
+    let title = req_str(&map, "title", "program", &mut diags).unwrap_or_default();
+    warn_unknown_keys(&map, &["title"], "program", &mut diags);
+
+    (Some(Program { title, body }), diags)
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StoreEntry {
     pub title: Option<String>,
     pub description: Option<String>,
@@ -1573,6 +1650,96 @@ mod tests {
         assert!(json.contains("\"type\":\"agent\""), "{json}");
         let back: TimeoutRule = serde_json::from_str(&json).unwrap();
         assert_eq!(back, rule);
+    }
+
+    #[test]
+    fn js_action_validation() {
+        // Valid: a `js/<name>.js` path (subdirs fine).
+        assert!(errs(&actions_from(
+            "success: { \"type\": \"js\", \"src\": \"js/night-check.js\" }"
+        ))
+        .is_empty());
+        assert!(errs(&actions_from(
+            "success: { \"type\": \"js\", \"src\": \"js/sub/dir/check.js\" }"
+        ))
+        .is_empty());
+        let parsed = parse_actions(
+            &parse_kv_block("success: { \"type\": \"js\", \"src\": \"js/night-check.js\" }", 1)
+                .0
+                .get("success")
+                .unwrap()
+                .clone(),
+            "`success`",
+            0,
+            &mut Vec::new(),
+        );
+        assert_eq!(parsed, vec![Action::Js { src: "js/night-check.js".into() }]);
+
+        // Wrong shape: not js/, not .js, traversal, or missing entirely.
+        for bad in [
+            "success: { \"type\": \"js\", \"src\": \"routines/daily.js\" }",
+            "success: { \"type\": \"js\", \"src\": \"js/check.xml\" }",
+            "success: { \"type\": \"js\", \"src\": \"js/../secrets.js\" }",
+        ] {
+            assert!(
+                errs(&actions_from(bad))
+                    .iter()
+                    .any(|m| m.contains("`src` must be a `js/<name>.js` program path")),
+                "{bad}"
+            );
+        }
+        assert!(
+            errs(&actions_from("success: { \"type\": \"js\" }"))
+                .iter()
+                .any(|m| m.contains("`src`")),
+            "missing src errors"
+        );
+        // Collected for the validator's existence check.
+        let mut refs = ActionRefs::default();
+        collect_action_refs(
+            &[Action::Js { src: "js/a.js".into() }, Action::Js { src: "js/b.js".into() }],
+            &mut refs,
+        );
+        assert_eq!(refs.programs, vec!["js/a.js".to_string(), "js/b.js".to_string()]);
+    }
+
+    #[test]
+    fn program_grammar_is_title_only() {
+        // Happy path: title + verbatim body.
+        let (p, diags) = parse_program("/*---\ntitle: Night check\n---*/\nconst x = 1;\n");
+        assert!(errs(&diags).is_empty(), "{diags:?}");
+        let p = p.unwrap();
+        assert_eq!(p.title, "Night check");
+        assert_eq!(p.body, "const x = 1;\n");
+
+        // No body is fine (an empty module).
+        let (p, diags) = parse_program("/*---\ntitle: Empty\n---*/\n");
+        assert!(errs(&diags).is_empty(), "{diags:?}");
+        assert_eq!(p.unwrap().body, "");
+
+        // The routine grammar on a program is an ERROR (programs have no
+        // scheduling and no actions).
+        for key in ["schedule", "success", "failure", "timeframe", "cooldown", "limit"] {
+            let (_, diags) =
+                parse_program(&format!("/*---\ntitle: X\n{key}: whatever\n---*/\n"));
+            assert!(
+                errs(&diags).iter().any(|m| m.contains(&format!("`{key}` does not exist on programs"))),
+                "{key}: {diags:?}"
+            );
+        }
+
+        // A missing title errors; other unknown keys only warn.
+        let (_, diags) = parse_program("/*---\ndescription: nope\n---*/\n");
+        assert!(errs(&diags).iter().any(|m| m.contains("`title`")), "{diags:?}");
+        assert!(warns(&diags).iter().any(|m| m.contains("unknown key `description`")));
+
+        // Front-matter rules carry over.
+        assert!(errs(&parse_program("title: X\n").1)
+            .iter()
+            .any(|m| m.contains("no front-matter")));
+        assert!(errs(&parse_program("/*---\ntitle: X\n").1)
+            .iter()
+            .any(|m| m.contains("never closed")));
     }
 
     // ── containers ─────────────────────────────────────────────────────

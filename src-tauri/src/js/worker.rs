@@ -39,6 +39,7 @@ pub struct WorkerCore {
     pub store: WidgetStore,
     pub audio: AudioCache,
     next_audio_id: u64,
+    next_db_id: u64,
     /// 1-based file line of the body's first line (error remap).
     pub body_first_line: usize,
     pub body_lines: usize,
@@ -52,6 +53,14 @@ impl WorkerCore {
     pub fn next_audio_id(&mut self) -> String {
         self.next_audio_id += 1;
         self.next_audio_id.to_string()
+    }
+
+    /// The worker mints `tm:db` handle ids (`db1`, `db2`, …) so the
+    /// dispatcher-side pool and the handle object agree without round-
+    /// tripping an id through the op result.
+    pub fn next_db_id(&mut self) -> String {
+        self.next_db_id += 1;
+        format!("db{}", self.next_db_id)
     }
 }
 
@@ -157,6 +166,7 @@ fn run_worker_inner(spec: WorkerSpec) -> Result<SettleInfo, String> {
         store: WidgetStore::default(),
         audio: AudioCache::default(),
         next_audio_id: 0,
+        next_db_id: 0,
         body_first_line: spec.body_first_line,
         body_lines,
     }));
@@ -331,50 +341,69 @@ fn settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
     info
 }
 
-/// The engine settle callback: sessions call the engine finish/fail
-/// path (window-guarded, actions fire, activity logged) and the outcome
-/// rides the settle event.
+/// The engine settle callback, per run kind: sessions call the engine
+/// finish/fail path (window-guarded, actions fire, activity logged);
+/// programs have no occurrence and no actions — the settle is log-only
+/// (`program` / `done` | `fail`).
 fn engine_settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
     use crate::schedule;
     let app = match &spec.shared.mode {
         super::ops::RunMode::Attached(app) => Some(app.clone()),
         super::ops::RunMode::Headless => None,
     };
-    match &outcome {
-        SettleOutcome::Success => match schedule::finish_run_inner(
-            &spec.shared.agent_dir,
-            &spec.shared.state_dir,
-            app.as_ref(),
-            &spec.run_id,
-        ) {
-            Ok(o) => SettleInfo { outcome, lines: o.lines, balance: Some(o.balance) },
-            Err(e) => SettleInfo {
-                outcome: SettleOutcome::Failure(format!("engine finish failed: {e}")),
-                lines: Vec::new(),
-                balance: None,
-            },
-        },
-        SettleOutcome::Failure(reason) => {
-            schedule::log_activity(&spec.shared.agent_dir, "session", "fail", reason);
-            match schedule::fail_run_inner(
+    match &spec.kind {
+        RunKind::Program => {
+            let no_record = SettleInfo { outcome: outcome.clone(), lines: Vec::new(), balance: None };
+            match &outcome {
+                SettleOutcome::Success => {
+                    schedule::log_activity(&spec.shared.agent_dir, "program", "done", &spec.title);
+                    no_record
+                }
+                SettleOutcome::Failure(reason) => {
+                    schedule::log_activity(&spec.shared.agent_dir, "program", "fail", reason);
+                    no_record
+                }
+                // Navigation/give-up records nothing (the teardown owner
+                // decides — same contract as sessions).
+                SettleOutcome::Abandoned => no_record,
+            }
+        }
+        RunKind::Routine | RunKind::Task => match &outcome {
+            SettleOutcome::Success => match schedule::finish_run_inner(
                 &spec.shared.agent_dir,
                 &spec.shared.state_dir,
                 app.as_ref(),
                 &spec.run_id,
             ) {
-                Ok(o) => SettleInfo {
-                    outcome,
-                    lines: o.lines,
-                    balance: Some(o.balance),
-                },
+                Ok(o) => SettleInfo { outcome, lines: o.lines, balance: Some(o.balance) },
                 Err(e) => SettleInfo {
-                    outcome: SettleOutcome::Failure(format!("engine fail path errored: {e}")),
+                    outcome: SettleOutcome::Failure(format!("engine finish failed: {e}")),
                     lines: Vec::new(),
                     balance: None,
                 },
+            },
+            SettleOutcome::Failure(reason) => {
+                schedule::log_activity(&spec.shared.agent_dir, "session", "fail", reason);
+                match schedule::fail_run_inner(
+                    &spec.shared.agent_dir,
+                    &spec.shared.state_dir,
+                    app.as_ref(),
+                    &spec.run_id,
+                ) {
+                    Ok(o) => SettleInfo {
+                        outcome,
+                        lines: o.lines,
+                        balance: Some(o.balance),
+                    },
+                    Err(e) => SettleInfo {
+                        outcome: SettleOutcome::Failure(format!("engine fail path errored: {e}")),
+                        lines: Vec::new(),
+                        balance: None,
+                    },
+                }
             }
-        }
-        SettleOutcome::Abandoned => SettleInfo { outcome, lines: Vec::new(), balance: None },
+            SettleOutcome::Abandoned => SettleInfo { outcome, lines: Vec::new(), balance: None },
+        },
     }
 }
 
@@ -470,6 +499,14 @@ fn handle_message(ctx: &mut Context, core: &SharedCore, msg: WorkerMsg) {
                 }
                 Err(e) => reject_with(ctx, &resolvers, &e),
             }
+        }
+        WorkerMsg::DbOpened { op_id, handle } => {
+            let resolvers = core.borrow_mut().pending.remove(&op_id);
+            let Some(resolvers) = resolvers else { return };
+            let obj = super::modules::db::build_database(ctx, core, &handle);
+            let _ = resolvers
+                .resolve
+                .call(&JsValue::undefined(), &[JsValue::from(obj)], ctx);
         }
         WorkerMsg::AudioCtl { handle, ctl, name, value, position, span, n } => {
             // Chrome-strip controls arrive without the worker-side math

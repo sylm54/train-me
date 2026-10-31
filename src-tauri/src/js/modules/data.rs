@@ -1,55 +1,69 @@
-//! `tm:data` — engine-curated reads (the `vars`/`runId` core lands with
-//! the runtime; the points/occurrences/chastity/today surfaces are later
-//! phases). The engine DB schema stays private — only this snapshot
-//! crosses.
+//! `tm:data` — engine-curated reads (§3.1). The engine DB schema stays
+//! private — only these snapshots cross.
 //!
 //! ```ts
-//! export const vars: Record<string, string | number | boolean>;
+//! export const vars: Record<string, string | number | boolean>; // frozen run-context snapshot
 //! export const runId: string;
+//! export function points(days?: number): Promise<{ balance: number; series: { day: string; delta: number; balance: number }[] }>;
+//! export function occurrences(container: string, opts?: { limit?: number }): Promise<{ day: string; status: string }[]>;
+//! export function chastity(): Promise<{ locked: boolean; lockedAt: string | null }>;
+//! export function today(): Promise<{ day: string; balance: number; timeline: …; habits: …; tasks: … }>;
 //! ```
 //!
-//! `vars` is a frozen plain object baked into the run's synthetic
-//! module at start (the same values `build_run_context` computed).
-//! `runId` identifies the run for files/DBs the body creates (bodies
-//! namespace their own outputs by it).
+//! `vars` is a frozen plain object baked into the run's synthetic module
+//! at start (the same values `build_run_context` computed). `runId`
+//! identifies the run for files/DBs the body creates — the only
+//! idempotency tooling (bodies namespace their own outputs by it, e.g.
+//! `out/<runId>.json`). The reads are ops (`js/ops.rs`); `goalProgress`
+//! lands with the goal-grammar phase (it needs the `goal_days` schema).
 
 use boa_engine::module::{Module, SyntheticModuleInitializer};
 use boa_engine::object::JsObject;
 use boa_engine::object::IntegrityLevel;
-use boa_engine::{Context, JsResult, JsString, JsValue};
+use boa_engine::{Context, JsNativeError, JsResult, JsString, JsValue};
 use serde_json::Value;
 
-use super::super::worker::SharedCore;
+use super::super::ops::OpKind;
+use super::super::worker::{js_str, SharedCore};
+use super::ui::{method, spawn_op};
+use super::CoreCapture;
 
-pub const EXPORTS: &[&str] = &["vars", "runId"];
+pub const EXPORTS: &[&str] = &["vars", "runId", "points", "occurrences", "chastity", "today"];
 
 pub fn build(
-    _core: &SharedCore,
+    core: &SharedCore,
     vars: &serde_json::Map<String, Value>,
     run_id: &str,
     ctx: &mut Context,
 ) -> Module {
-    // The frozen vars snapshot is plain data, so the exports are
-    // traceable captures (unlike the native functions the other modules
-    // set — those need the worker-core wrapper).
+    // Plain data exports (`vars`, `runId`) are traceable captures; the
+    // functions need the worker-core wrapper (`CoreCapture` — the same
+    // untraced-capture contract as the other modules).
     let vars_obj = JsObject::with_object_proto(ctx.intrinsics());
     for (key, value) in vars {
         let js = JsValue::from_json(value, ctx).unwrap_or(JsValue::null());
         let _ = vars_obj.set(JsString::from(key.as_str()), js, false, ctx);
     }
     let _ = vars_obj.set_integrity_level(IntegrityLevel::Frozen, ctx);
-    let run_id_js = super::super::worker::js_str(run_id);
+    let run_id_js = js_str(run_id);
 
     let names: Vec<JsString> = EXPORTS.iter().map(|s| JsString::from(*s)).collect();
     Module::synthetic(
         &names,
         SyntheticModuleInitializer::from_copy_closure_with_captures(
-            |m, (vars_obj, run_id_js): &(JsObject, JsValue), _| {
+            |m, (core, vars_obj, run_id_js): &(CoreCapture, JsObject, JsValue), ctx| {
                 m.set_export(&JsString::from("vars"), vars_obj.clone().into())?;
                 m.set_export(&JsString::from("runId"), run_id_js.clone())?;
+                m.set_export(&JsString::from("points"), method(&core.0, ctx, data_points))?;
+                m.set_export(
+                    &JsString::from("occurrences"),
+                    method(&core.0, ctx, data_occurrences),
+                )?;
+                m.set_export(&JsString::from("chastity"), method(&core.0, ctx, data_chastity))?;
+                m.set_export(&JsString::from("today"), method(&core.0, ctx, data_today))?;
                 Ok(())
             },
-            (vars_obj, run_id_js),
+            (CoreCapture(core.clone()), vars_obj, run_id_js),
         ),
         None,
         None,
@@ -57,7 +71,69 @@ pub fn build(
     )
 }
 
-#[allow(dead_code)]
-fn type_check(_: &SharedCore, _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
+fn data_points(_t: &JsValue, args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    let days = number_opt(args, 0, "points", ctx)?;
+    Ok(spawn_op(core, ctx, OpKind::DataPoints { days }))
+}
+
+fn data_occurrences(_t: &JsValue, args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    let container = super::string_arg(args, 0, "occurrences", ctx)?;
+    let limit = match args.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => match v.as_object() {
+            Some(obj) => {
+                let lim = obj.get(JsString::from("limit"), ctx)?;
+                if lim.is_undefined() || lim.is_null() {
+                    None
+                } else {
+                    let n = lim.to_number(ctx)?;
+                    if !n.is_finite() || n < 1.0 {
+                        return Err(JsNativeError::typ()
+                            .with_message("occurrences: limit must be a positive number")
+                            .into());
+                    }
+                    Some(n)
+                }
+            }
+            None => {
+                return Err(JsNativeError::typ()
+                    .with_message("occurrences: opts must be an object ({ limit?: number })")
+                    .into())
+            }
+        },
+        _ => None,
+    };
+    Ok(spawn_op(
+        core,
+        ctx,
+        OpKind::DataOccurrences { container, limit },
+    ))
+}
+
+fn data_chastity(_t: &JsValue, _args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(spawn_op(core, ctx, OpKind::DataChastity))
+}
+
+fn data_today(_t: &JsValue, _args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(spawn_op(core, ctx, OpKind::DataToday))
+}
+
+/// An optional finite number argument (`points(days?)`).
+fn number_opt(
+    args: &[JsValue],
+    index: usize,
+    what: &str,
+    ctx: &mut Context,
+) -> JsResult<Option<f64>> {
+    match args.get(index) {
+        Some(v) if !v.is_undefined() && !v.is_null() => {
+            let n = v.to_number(ctx)?;
+            if !n.is_finite() || n < 1.0 {
+                return Err(JsNativeError::typ()
+                    .with_message(format!("{what}: expected a positive number"))
+                    .into());
+            }
+            Ok(Some(n))
+        }
+        _ => Ok(None),
+    }
 }

@@ -649,6 +649,12 @@ fn seed_internal_docs(agent_dir: &Path) -> std::io::Result<()> {
             rel: "docs/internal/data.md",
             contents: include_str!("../internal-docs/data.md"),
         },
+        // The typed contract of the `tm:` modules (the agent-facing API
+        // reference — see .dev/design.md §10).
+        InternalDoc {
+            rel: "docs/internal/tm.d.ts",
+            contents: include_str!("../internal-docs/tm.d.ts"),
+        },
         InternalDoc {
             rel: "docs/internal/tts-tags.md",
             contents: include_str!("../internal-docs/tts-tags.md"),
