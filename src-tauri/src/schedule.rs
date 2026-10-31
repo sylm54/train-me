@@ -205,7 +205,7 @@ pub fn list_v2_files(agent_dir: &Path, dir: &str, exts: &[&str]) -> Vec<(String,
 /// template). Returns the sandbox-relative path that exists — the
 /// `goal_days` key convention is exactly this rel string — and errors
 /// naming the conventional path when neither exists.
-fn resolve_template(agent_dir: &Path, template: &str) -> Result<(String, PathBuf), String> {
+pub fn resolve_template(agent_dir: &Path, template: &str) -> Result<(String, PathBuf), String> {
     let primary = format::template_to_path(template);
     let mut candidates = vec![primary.clone()];
     if let Some(stem) = primary.strip_suffix(".js") {
@@ -2051,12 +2051,24 @@ pub fn fail_run_inner(
     let econ = open(&state_dir.join("economy.db"))?;
     let now = utc_now();
 
-    // Task instance give-up.
+    // Task instance give-up. Guard: only an unresolved instance may
+    // fail — a give-up racing the body's natural completion must never
+    // flip a completed instance or double-fire actions; whichever side
+    // marks first wins, mirroring finish_run_inner.
     if let Some((_, template)) = as_task_instance(&sched, run_id) {
-        sched.execute(
-            "UPDATE task_instances SET status = 'failed', resolved = ?2 WHERE iid = ?1",
+        let marked = sched.execute(
+            "UPDATE task_instances SET status = 'failed', resolved = ?2 WHERE iid = ?1 \
+             AND status IN ('assigned', 'in_progress')",
             rusqlite::params![run_id, ts(now)],
         ).map_err(|e| e.to_string())?;
+        if marked == 0 {
+            return Ok(RunOutcome {
+                lines: vec![format!(
+                    "{run_id}: failure ignored — instance already resolved"
+                )],
+                balance: economy::balance(&econ)?,
+            });
+        }
         let (_, full) = resolve_template(agent_dir, &template)?;
         let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
         let (task, _) = format::parse_task(&content);
@@ -2076,10 +2088,21 @@ pub fn fail_run_inner(
     let container: String = sched
         .query_row("SELECT container FROM occurrences WHERE id = ?1", [run_id], |r| r.get(0))
         .map_err(|_| format!("unknown run `{run_id}`"))?;
-    sched.execute(
-        "UPDATE occurrences SET status = 'failed', resolved = ?2 WHERE id = ?1",
+    // Same guard on the occurrence arm: a give-up that loses the race to
+    // the run's own completion is a no-op.
+    let marked = sched.execute(
+        "UPDATE occurrences SET status = 'failed', resolved = ?2 WHERE id = ?1 \
+         AND status IN ('pending', 'in_progress')",
         rusqlite::params![run_id, ts(now)],
     ).map_err(|e| e.to_string())?;
+    if marked == 0 {
+        return Ok(RunOutcome {
+            lines: vec![format!(
+                "{run_id}: failure ignored — occurrence already resolved"
+            )],
+            balance: economy::balance(&econ)?,
+        });
+    }
     let full = crate::bash::resolve_under(agent_dir, &container)?;
     let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
     let (routine, _) = format::parse_routine(&content);

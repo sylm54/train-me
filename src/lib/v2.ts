@@ -16,6 +16,7 @@ export type Action =
   | { type: "points"; delta: number }
   | { type: "task"; template: string }
   | { type: "script"; src: string }
+  | { type: "js"; src: string }
   | { type: "notification"; text: string }
   | { type: "exemption"; duration_secs: number; scope: Scope }
   | { type: "agent"; message: string }
@@ -387,6 +388,8 @@ export function describeAction(a: Action): string {
       return `assigns task “${a.template}”`;
     case "script":
       return `plays ${a.src}`;
+    case "js":
+      return `runs program ${a.src}`;
     case "notification":
       return `notifies: ${a.text}`;
     case "exemption":

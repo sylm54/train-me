@@ -797,7 +797,10 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
                         .lock()
                         .entry(run_id)
                         .or_default()
-                        .insert(handle.clone(), conn);
+                        .insert(
+                            handle.clone(),
+                            std::sync::Arc::new(parking_lot::Mutex::new(conn)),
+                        );
                     send_worker(
                         &req.run,
                         WorkerMsg::DbOpened { op_id: req.op_id, handle },
@@ -970,11 +973,15 @@ fn json_detail_string(v: Value) -> String {
 /// body that never calls `close` must not leak DELETE-mode connections
 /// past the run (§3.3).
 static DB_POOLS: std::sync::OnceLock<
-    parking_lot::Mutex<HashMap<String, HashMap<String, rusqlite::Connection>>>,
+    parking_lot::Mutex<
+        HashMap<String, HashMap<String, std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>>>,
+    >,
 > = std::sync::OnceLock::new();
 
 fn db_pools(
-) -> &'static parking_lot::Mutex<HashMap<String, HashMap<String, rusqlite::Connection>>> {
+) -> &'static parking_lot::Mutex<
+    HashMap<String, HashMap<String, std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>>>,
+> {
     DB_POOLS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
@@ -1058,10 +1065,17 @@ async fn db_query_op(
     exec: bool,
 ) {
     let run_id = run.run_id.clone();
+    // Clone the shared handle and leave it in the pool: concurrent ops
+    // on one handle serialize on the connection's mutex — the documented
+    // "share one Database handle" concurrency model — instead of
+    // reporting a spurious `is closed`. When the run ends, drop_run_dbs
+    // removes the run's map and the in-flight Arc becomes the last
+    // owner, so no connection outlives the run by more than one op
+    // (§3.3, same property the take-out protocol had).
     let Some(conn) = db_pools()
         .lock()
-        .get_mut(&run_id)
-        .and_then(|m| m.remove(&handle))
+        .get(&run_id)
+        .and_then(|m| m.get(&handle).cloned())
     else {
         return complete(
             run,
@@ -1072,29 +1086,21 @@ async fn db_query_op(
     let sql_params: Vec<rusqlite::types::Value> =
         match params.iter().map(json_to_sql).collect::<Result<Vec<_>, _>>() {
             Ok(v) => v,
-            Err(e) => {
-                if let Some(m) = db_pools().lock().get_mut(&run_id) {
-                    m.insert(handle, conn);
-                }
-                return complete(run, op_id, Err(e));
-            }
+            Err(e) => return complete(run, op_id, Err(e)),
         };
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        let out = if exec {
+        let conn = conn.lock();
+        if exec {
             db_exec(&conn, &sql, &sql_params)
         } else {
             db_query(&conn, &sql, &sql_params)
-        };
-        (conn, out)
+        }
     })
     .await;
-    let (conn, out) = match joined {
-        Ok(pair) => pair,
+    let out = match joined {
+        Ok(out) => out,
         Err(e) => return complete(run, op_id, Err(e.to_string())),
     };
-    if let Some(run_map) = db_pools().lock().get_mut(&run_id) {
-        run_map.insert(handle, conn);
-    }
     complete(run, op_id, out.map(OpValue::Json));
 }
 
@@ -1272,8 +1278,9 @@ fn data_goal_progress(
     days: Option<f64>,
 ) -> Result<Value, String> {
     let sched = engine_db(state_dir.join("schedule.db"))?;
-    let rel = crate::format::template_to_path(template);
-    let full = crate::bash::resolve_under(agent_dir, &rel)?;
+    // Same js→ts resolution as the engine's reconcile: the returned rel
+    // is exactly the goal_days template key.
+    let (rel, full) = crate::schedule::resolve_template(agent_dir, template)?;
     let content = std::fs::read_to_string(&full).map_err(|e| format!("`{rel}`: {e}"))?;
     let (task, _) = crate::format::parse_task(&content);
     let goal = task
