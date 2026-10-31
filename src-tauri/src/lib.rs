@@ -2134,6 +2134,11 @@ pub fn run() {
             // Programs (js/*.js): on-demand run contexts (the `js` action
             // fires them from action lists via start_program).
             schedule::run_program,
+            // Screens (screens/*.js): stay-mounted UI run contexts —
+            // fresh render on open, never resolve, torn down on
+            // navigation; nothing records engine-side.
+            schedule::open_screen,
+            schedule::list_screens,
             prerender::v2_prerender,
             // Script runtime: webview → Rust side of the event protocol
             // (Rust → webview travels as tm-* events).

@@ -124,28 +124,32 @@ pub(super) struct WorkerSpec {
     pub rx: std::sync::mpsc::Receiver<WorkerMsg>,
 }
 
-/// Thread body. Returns the settle info (also drives the engine settle
-/// callback + `tm-run-settled` emission before returning).
+/// Thread body. Returns the settle info; the thread owner (mod.rs's
+/// spawn closure) publishes it after run-end cleanup so a `join()`ing
+/// test never observes pre-cleanup global state.
 pub(super) fn run_worker(spec: WorkerSpec) -> Result<SettleInfo, String> {
-    let shared = spec.shared.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker_inner(spec)));
-    let info = match result {
-        Ok(r) => r?,
+    match result {
+        Ok(r) => r,
         Err(panic) => {
             let msg = panic_message(panic);
-            SettleInfo {
+            Ok(SettleInfo {
                 outcome: SettleOutcome::Failure(format!("script runtime panicked: {msg}")),
                 lines: Vec::new(),
                 balance: None,
-            }
+            })
         }
-    };
-    // Publish the settle report for RunHandle::join (tests), then hand
-    // it back to the thread owner.
+    }
+}
+
+/// Publish the settle report for `RunHandle::join` (tests) and wake the
+/// waiter. Called by the thread owner AFTER the run's cleanup (registry
+/// removal, `tm:db` pool reap) so the report's visibility implies the
+/// run is fully gone.
+pub(super) fn publish_settle(shared: &Arc<RunShared>, info: SettleInfo) {
     let mut guard = shared.settle.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(info.clone());
+    *guard = Some(info);
     std::sync::Condvar::notify_all(&shared.settle_cv);
-    Ok(info)
 }
 
 fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
@@ -344,7 +348,10 @@ fn settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
 /// The engine settle callback, per run kind: sessions call the engine
 /// finish/fail path (window-guarded, actions fire, activity logged);
 /// programs have no occurrence and no actions — the settle is log-only
-/// (`program` / `done` | `fail`).
+/// (`program` / `done` | `fail`); screens record nothing at all (§7) —
+/// no occurrence, no activity line, no actions. A failed screen body
+/// still reports its reason to the mounted view via `tm-run-settled`
+/// (`emit_settled`), which is the only surface that sees it.
 fn engine_settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
     use crate::schedule;
     let app = match &spec.shared.mode {
@@ -368,6 +375,11 @@ fn engine_settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
                 SettleOutcome::Abandoned => no_record,
             }
         }
+        // Screens record NOTHING for any outcome — not even an activity
+        // line. Screens mount/unmount on navigation, potentially many
+        // times a day; nothing they do engine-side is ever recorded
+        // unless the body itself logs (its own `log()` calls).
+        RunKind::Screen => SettleInfo { outcome, lines: Vec::new(), balance: None },
         RunKind::Routine | RunKind::Task => match &outcome {
             SettleOutcome::Success => match schedule::finish_run_inner(
                 &spec.shared.agent_dir,

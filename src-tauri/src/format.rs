@@ -1274,6 +1274,75 @@ pub fn parse_program(content: &str) -> (Option<Program>, Vec<Diag>) {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct Screen {
+    pub title: String,
+    /// The raw JS body — everything after the `---*/` line, verbatim
+    /// (same contract as [`Routine::body`]).
+    pub body: String,
+}
+
+/// Parse a `screens/<name>.js` screen: comment front-matter (same block
+/// grammar as routines/tasks/programs) plus the verbatim JS module body.
+/// A screen is a stay-mounted run context — it renders fresh on open,
+/// never resolves, and is torn down on navigation. Its grammar is
+/// `title` and NOTHING else: no occurrence, no timeframe, no
+/// success/failure actions, no scheduling — any other key is an ERROR
+/// (stricter than programs, which only warn on non-scheduling keys,
+/// because a screen has no second meaning for any of them).
+pub fn parse_screen(content: &str) -> (Option<Screen>, Vec<Diag>) {
+    let mut diags = Vec::new();
+    let (fm, body) = match split_js_frontmatter(content) {
+        JsFrontmatter::Missing => {
+            diags.push(error_at(
+                None,
+                "screen has no front-matter — the first line must be exactly `/*---`",
+            ));
+            return (None, diags);
+        }
+        JsFrontmatter::Unterminated => {
+            diags.push(error_at(
+                None,
+                "screen front-matter is never closed — add a line that is exactly `---*/`",
+            ));
+            return (None, diags);
+        }
+        JsFrontmatter::Block { fm, body } => (fm, body),
+    };
+    let (map, kv_diags) = parse_kv_block(&fm, 2);
+    diags.extend(kv_diags);
+
+    // The scheduling/action grammar speaks on any key: a screen has none
+    // of it. Name the usual suspects explicitly (the sharpest message),
+    // then reject every other key the same way.
+    for key in ["schedule", "success", "failure", "timeframe", "cooldown", "limit"] {
+        if map.has(key) {
+            diags.push(error_at(
+                None,
+                format!(
+                    "`{key}` does not exist on screens — a screen has no scheduling, no \
+                     occurrence, and no actions; it stays mounted until the user navigates away"
+                ),
+            ));
+        }
+    }
+    for key in map.keys() {
+        if key != "title" && !["schedule", "success", "failure", "timeframe", "cooldown", "limit"].contains(&key.as_str()) {
+            diags.push(error_at(
+                None,
+                format!(
+                    "`{key}` does not exist on screens — screen front-matter is `title` and \
+                     nothing else"
+                ),
+            ));
+        }
+    }
+
+    let title = req_str(&map, "title", "screen", &mut diags).unwrap_or_default();
+
+    (Some(Screen { title, body }), diags)
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StoreEntry {
     pub title: Option<String>,
     pub description: Option<String>,
@@ -1733,14 +1802,59 @@ mod tests {
         assert!(errs(&diags).iter().any(|m| m.contains("`title`")), "{diags:?}");
         assert!(warns(&diags).iter().any(|m| m.contains("unknown key `description`")));
 
-        // Front-matter rules carry over.
-        assert!(errs(&parse_program("title: X\n").1)
-            .iter()
-            .any(|m| m.contains("no front-matter")));
-        assert!(errs(&parse_program("/*---\ntitle: X\n").1)
-            .iter()
-            .any(|m| m.contains("never closed")));
+    // Front-matter rules carry over.
+    assert!(errs(&parse_program("title: X\n").1)
+        .iter()
+        .any(|m| m.contains("no front-matter")));
+    assert!(errs(&parse_program("/*---\ntitle: X\n").1)
+        .iter()
+        .any(|m| m.contains("never closed")));
+}
+
+#[test]
+fn screen_grammar_is_title_and_nothing_else() {
+    // Happy path: title + verbatim body.
+    let (s, diags) = parse_screen("/*---\ntitle: Dashboard\n---*/\nwhile (true) { await wait(60); }\n");
+    assert!(errs(&diags).is_empty(), "{diags:?}");
+    let s = s.unwrap();
+    assert_eq!(s.title, "Dashboard");
+    assert_eq!(s.body, "while (true) { await wait(60); }\n");
+
+    // No body is fine (a screen that only shows static blocks).
+    let (s, diags) = parse_screen("/*---\ntitle: Static\n---*/\n");
+    assert!(errs(&diags).is_empty(), "{diags:?}");
+    assert_eq!(s.unwrap().body, "");
+
+    // The routine grammar on a screen is an ERROR — no scheduling, no
+    // occurrence, no actions anywhere on a screen.
+    for key in ["schedule", "success", "failure", "timeframe", "cooldown", "limit"] {
+        let (_, diags) =
+            parse_screen(&format!("/*---\ntitle: X\n{key}: whatever\n---*/\n"));
+        assert!(
+            errs(&diags).iter().any(|m| m.contains(&format!("`{key}` does not exist on screens"))),
+            "{key}: {diags:?}"
+        );
     }
+
+    // Stricter than programs: EVERY other key is an error too.
+    let (_, diags) = parse_screen("/*---\ntitle: X\ndescription: nope\n---*/\n");
+    assert!(
+        errs(&diags).iter().any(|m| m.contains("`description` does not exist on screens")),
+        "{diags:?}"
+    );
+
+    // A missing title errors.
+    let (_, diags) = parse_screen("/*---\n---*/\n");
+    assert!(errs(&diags).iter().any(|m| m.contains("`title`")), "{diags:?}");
+
+    // Front-matter rules carry over.
+    assert!(errs(&parse_screen("title: X\n").1)
+        .iter()
+        .any(|m| m.contains("no front-matter")));
+    assert!(errs(&parse_screen("/*---\ntitle: X\n").1)
+        .iter()
+        .any(|m| m.contains("never closed")));
+}
 
     // ── containers ─────────────────────────────────────────────────────
 

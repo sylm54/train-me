@@ -6,6 +6,7 @@ export type View =
   | "chat"
   | "today"
   | "session"
+  | "screen"
   | "settings"
   | "tts"
   | "inventory"

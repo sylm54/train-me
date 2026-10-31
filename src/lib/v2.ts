@@ -292,6 +292,35 @@ export function prerender(paths?: string[]): Promise<PrerenderReport> {
   return invoke("v2_prerender", { paths: paths ?? null });
 }
 
+// ── Screens (screens/*.js — stay-mounted run contexts) ────────────────────
+
+/** One row of the Today Screens listing (`list_screens`). */
+export interface ScreenCard {
+  path: string;
+  title: string | null;
+  /** Parse error — Today shows it and refuses to open the screen. */
+  error: string | null;
+}
+
+/** `open_screen`'s result: the run context started attached; the view
+ * tears it down on navigation (`tm_teardown_run`). */
+export interface ScreenStart {
+  run_id: string;
+  title: string;
+  kind: "screen";
+}
+
+/** List `screens/*.js` (parse for titles/diags) for the Today section. */
+export function listScreens(): Promise<ScreenCard[]> {
+  return invoke("list_screens");
+}
+
+/** Open a screen: starts its stay-mounted run context (always attached
+ * — screens are a UI concept) and returns the run id to render. */
+export function openScreen(path: string): Promise<ScreenStart> {
+  return invoke("open_screen", { path });
+}
+
 // ── Debug tooling (debug builds only; release stubs refuse) ───────────────
 
 export interface DebugTimeState {

@@ -158,17 +158,24 @@ impl Runtime {
 
         let registry = self.inner.clone();
         let run_id_cleanup = spec.run_id.clone();
+        let shared_cleanup = shared.clone();
         std::thread::Builder::new()
             .name(format!("js-{run_id_cleanup}"))
             .spawn(move || {
                 let result = worker::run_worker(worker_spec);
-                // Self-deregister: the run context is gone either way.
+                // Run-end cleanup BEFORE the settle report is published:
+                // a `join()`ing test (which wakes on the report) must
+                // never observe the run still registered or its `tm:db`
+                // pool still alive.
                 registry.runs.lock().remove(&run_id_cleanup);
                 // The run's `tm:db` connections die with it (natural
                 // settle and consumed teardown; `give_up_blocking` calls
                 // `drop_run_dbs` itself — it cannot rely on this thread,
                 // which a stuck worker never reaches, §3.3).
                 ops::drop_run_dbs(&run_id_cleanup);
+                if let Ok(info) = &result {
+                    worker::publish_settle(&shared_cleanup, info.clone());
+                }
                 result
             })
             .map_err(|e| format!("failed to spawn run thread: {e}"))?;
@@ -233,6 +240,12 @@ impl Runtime {
     /// The runtime's environment (paths) — internal wiring.
     pub fn env(&self) -> &RuntimeEnv {
         &self.inner.env
+    }
+
+    /// Test-only liveness probe: how many run contexts are registered.
+    #[cfg(test)]
+    pub fn live_run_count(&self) -> usize {
+        self.inner.runs.lock().len()
     }
 }
 

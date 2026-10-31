@@ -928,6 +928,32 @@ fn validate_store_entry(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<
     reports
 }
 
+/// `screens/*.js` — stay-mounted UI contexts. Front-matter grammar
+/// (`title` and nothing else, `parse_screen`) plus the body's JS syntax
+/// (boa, parse-only). No action refs: screens have no actions.
+fn validate_screen(rel_path: &str, content: &str) -> Vec<FileReport> {
+    let mut report = FileReport::new(rel_path);
+    if !rel_path.to_ascii_lowercase().ends_with(".js") {
+        report.push(err("screen files must use the .js extension"));
+        return vec![report];
+    }
+
+    let (screen, diags) = crate::format::parse_screen(content);
+    for d in diags {
+        report.push(diag_problem(d));
+    }
+
+    if let crate::format::JsFrontmatter::Block { fm, body } = crate::format::split_js_frontmatter(content) {
+        check_js_syntax(&body, crate::format::js_body_first_line(&fm), &mut report);
+    }
+
+    if screen.is_none() {
+        report.push(err("screen could not be parsed — fix the errors above"));
+    }
+
+    vec![report]
+}
+
 // ============================================================================
 // Shared: cross-file link existence check
 // ============================================================================
@@ -1245,6 +1271,18 @@ fn validate_data_files_inner(path: Option<String>, state: &AppState) -> Validate
             if r.path.to_ascii_lowercase().ends_with(".xml") {
                 reachable_xml.insert(r.path.clone());
             }
+            collect(&mut files, &mut errors, &mut warnings, r);
+        }
+    }
+
+    // screens/*.js, recursive — stay-mounted UI contexts (front-matter
+    // grammar + JS syntax; no action refs to chase).
+    for (rel, full) in list_dir_files_recursive("screens", &agent_dir) {
+        if !rel.to_ascii_lowercase().ends_with(".js") || !in_scope_of(&rel) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&full).unwrap_or_default();
+        for r in validate_screen(&rel, &content) {
             collect(&mut files, &mut errors, &mut warnings, r);
         }
     }
@@ -1666,6 +1704,51 @@ mod tests {
         let reports = validate_routine_v2("routines/drill.js", &content, dir.path());
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+    }
+
+    #[test]
+    fn v3_screen_grammar_and_js_syntax() {
+        // Happy path: title-only front matter + a valid module body.
+        let content = "/*---\ntitle: Dashboard\n---*/\nwhile (true) { await wait(60); }\n";
+        let reports = validate_screen("screens/dashboard.js", content);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+
+        // The routine grammar on a screen is an error (parse_screen).
+        let content = "/*---\ntitle: X\nsuccess: 1\n---*/\n";
+        let reports = validate_screen("screens/bad.js", content);
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.message.contains("`success` does not exist on screens")),
+            "{:?}",
+            reports[0].problems
+        );
+
+        // A JS syntax error lands on the file-absolute line (body starts
+        // at file line 3 here — `body_first_line + L - 1`).
+        let content = "/*---\ntitle: X\n---*/\nconst a = ;\n";
+        let reports = validate_screen("screens/syntax.js", content);
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.message.contains("invalid JavaScript at line 4")),
+            "{:?}",
+            reports[0].problems
+        );
+
+        // Wrong extension refuses.
+        let reports = validate_screen("screens/x.md", "whatever");
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.message.contains(".js extension")),
+            "{:?}",
+            reports[0].problems
+        );
     }
 
     #[test]

@@ -1301,3 +1301,267 @@ if (runId !== "routine:stamp:1") throw new Error("runId mismatch: " + runId);
     let info = run_to_settle(&rt, &data_dir, "routine:stamp:1", body);
     assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
 }
+
+// ============================================================================
+// Screens — screens/*.js, RunKind::Screen, stay-mounted (§7)
+// ============================================================================
+
+use super::ops::{Snapshot, WorkerMsg};
+
+/// A headless screen spec (the runtime core is mode-agnostic — the
+/// engine layer's `start_screen` refuses headless opens; tests drive the
+/// core directly, like every other run kind's tests).
+fn screen_spec(run_id: &str, body: &str, _data_dir: &PathBuf) -> StartSpec {
+    StartSpec {
+        kind: RunKind::Screen,
+        run_id: run_id.to_string(),
+        title: "Dashboard".into(),
+        body: body.to_string(),
+        entry_path: "/screens/dashboard.js".into(),
+        vars: Default::default(),
+        mode: RunMode::Headless,
+        body_first_line: 4,
+    }
+}
+
+/// Attach by snapshot (what `tm_attach_run` does for a late-attaching
+/// renderer): ask the worker for its current widget records. Polls until
+/// `want` records exist (the ops behind a screen's first render run
+/// through the async dispatcher) or ~4s pass.
+fn snapshot_records(handle: &super::RunHandle, want: usize) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Snapshot>();
+        handle
+            .send(WorkerMsg::GetSnapshot { reply: tx })
+            .expect("screen worker alive");
+        let snap = rx.blocking_recv().expect("snapshot reply");
+        if snap.records.len() >= want || std::time::Instant::now() > deadline {
+            return snap.records;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Engine-side silence: screens record nothing — no occurrence rows
+/// beyond the fixture baseline, no activity lines (the `engine_settle`
+/// Screen arm), whatever the outcome.
+fn assert_screen_recorded_nothing(data_dir: &PathBuf, expected_occurrences: i64) {
+    let sched = crate::schedule::test_open(&data_dir.join("state/schedule.db"));
+    let occurrences: i64 = sched
+        .query_row("SELECT COUNT(*) FROM occurrences", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        occurrences, expected_occurrences,
+        "screens never touch the occurrence ledger"
+    );
+    // One seed row exists (feature "test"); the screen itself adds none.
+    let conn = rusqlite::Connection::open(data_dir.join("agent_data/activity.db")).unwrap();
+    let screens: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM activity WHERE feature = 'screen'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(screens, 0, "screens record no activity lines");
+}
+
+#[test]
+fn screen_stays_mounted_queries_tm_data_and_renders_blocks() {
+    // THE acceptance case: a screen that queries tm:data (points,
+    // occurrences, chastity) and renders blocks — fresh render on open,
+    // stays mounted (never resolves), torn down on navigation, nothing
+    // recorded engine-side.
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+
+    // Engine data to query: a 12-point balance and two resolved
+    // occurrences for `routines/tease.js`.
+    let econ = rusqlite::Connection::open(data_dir.join("state/economy.db")).unwrap();
+    let now = crate::debug_time::now();
+    econ.execute(
+        "INSERT INTO ledger (ts, delta, reason, source) VALUES (?1, 15, 'a', 's1')",
+        rusqlite::params![crate::economy::ts_at(now - chrono::Duration::days(1))],
+    )
+    .unwrap();
+    econ.execute(
+        "INSERT INTO ledger (ts, delta, reason, source) VALUES (?1, -3, 'b', 's2')",
+        rusqlite::params![crate::economy::ts_at(now)],
+    )
+    .unwrap();
+    let sched = crate::schedule::test_open(&data_dir.join("state/schedule.db"));
+    for (i, status) in ["completed", "failed"].iter().enumerate() {
+        let at = crate::economy::ts_at(now - chrono::Duration::days(1 + i as i64));
+        sched
+            .execute(
+                "INSERT INTO occurrences (id, kind, container, due, window_end, status, created, resolved) \
+                 VALUES (?1, 'routine', 'routines/tease.js', ?2, ?3, ?4, ?2, ?5)",
+                rusqlite::params![
+                    format!("occ{i}"),
+                    at,
+                    crate::economy::ts_at(now - chrono::Duration::days(i as i64)),
+                    status,
+                    crate::economy::ts_at(now - chrono::Duration::hours(12)),
+                ],
+            )
+            .unwrap();
+    }
+    // Activity DB exists with one non-screen seed row (so the
+    // record-nothing assertion reads a real table).
+    std::fs::create_dir_all(data_dir.join("agent_data")).unwrap();
+    crate::schedule::log_activity(&data_dir.join("agent_data"), "test", "seed", "x");
+
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { show, wait } from "tm:ui";
+import { points, occurrences, chastity } from "tm:data";
+const pts = await points(7);
+if (pts.balance !== 12) throw new Error("balance: " + pts.balance);
+await show("balance", {
+  type: "stat",
+  title: "Points",
+  rows: [{ label: "balance", value: pts.balance }],
+});
+const hist = await occurrences("routines/tease.js", { limit: 5 });
+if (hist.length !== 2) throw new Error("history: " + JSON.stringify(hist));
+if (hist[0].status !== "completed") throw new Error("newest first: " + JSON.stringify(hist));
+await show("history", { type: "text", text: hist.length + " days tracked, newest " + hist[0].status });
+const lock = await chastity();
+await show("lock", { type: "text", text: lock.locked ? "locked" : "unlocked" });
+// Stay mounted: screens never resolve — this loop is the shape.
+while (true) { await wait(3600); }
+"#;
+    let handle = rt
+        .start(screen_spec("screen:screens/dashboard.js:1", body, &data_dir))
+        .expect("start");
+
+    // The three blocks rendered, in creation order, with validated props.
+    let records = snapshot_records(&handle, 3);
+    assert_eq!(records.len(), 3, "blocks: {records:?}");
+    let ids: Vec<&str> = records.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids, vec!["balance", "history", "lock"], "creation order: {records:?}");
+    let types: Vec<&str> = records.iter().filter_map(|r| r["type"].as_str()).collect();
+    assert_eq!(types, vec!["stat", "text", "text"], "types: {records:?}");
+    assert_eq!(
+        records[0]["props"]["rows"][0]["value"], serde_json::json!(12),
+        "tm:data points reached the block: {records:?}"
+    );
+
+    // Navigation away: teardown drops the stay-mounted context.
+    rt.teardown("screen:screens/dashboard.js:1").expect("teardown");
+    let info = handle.join().expect("settled");
+    assert_eq!(info.outcome, super::SettleOutcome::Abandoned, "{info:?}");
+    assert!(info.lines.is_empty() && info.balance.is_none(), "no engine record: {info:?}");
+    assert_screen_recorded_nothing(&data_dir, 2); // only the tm:data fixture rows
+}
+
+#[test]
+fn screen_body_failure_records_nothing() {
+    // A buggy screen body: the failure surfaces to the mounted view
+    // (tm-run-settled reason) and nowhere else — no occurrence, no
+    // activity line.
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    std::fs::create_dir_all(data_dir.join("agent_data")).unwrap();
+    crate::schedule::log_activity(&data_dir.join("agent_data"), "test", "seed", "x");
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { show } from "tm:ui";
+await show("x", { type: "text", text: "partial render" });
+throw new Error("screen bug");
+"#;
+    let handle = rt
+        .start(screen_spec("screen:screens/broken.js:1", body, &data_dir))
+        .expect("start");
+    let info = handle.join().expect("settled");
+    match info.outcome {
+        super::SettleOutcome::Failure(reason) => {
+            assert!(reason.contains("screen bug"), "{reason}");
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+    assert_screen_recorded_nothing(&data_dir, 0);
+}
+
+#[test]
+fn screen_and_session_run_simultaneously() {
+    // The N-concurrent-contexts smoke: a stay-mounted screen and a
+    // routine session live on the SAME runtime; the session settles
+    // while the screen stays mounted; teardown then ends the screen.
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let rt = Runtime::new_headless(data_dir.clone());
+
+    // The screen: renders a block, then never resolves.
+    let screen_body = r#"
+import { show, wait } from "tm:ui";
+await show("live", { type: "text", text: "screen is up" });
+while (true) { await wait(3600); }
+"#;
+    let screen = rt
+        .start(screen_spec("screen:screens/live.js:1", screen_body, &data_dir))
+        .expect("screen start");
+    let records = snapshot_records(&screen, 1);
+    assert_eq!(records.len(), 1, "{records:?}");
+
+    // The session: settles success while the screen is mounted.
+    let info = run_to_settle(
+        &rt,
+        &data_dir,
+        "routine:session:1",
+        "import { wait } from \"tm:ui\";\nawait wait(0.01);\n",
+    );
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+
+    // The screen outlived the session's settle and is still answering.
+    let records = snapshot_records(&screen, 1);
+    assert_eq!(records.len(), 1, "screen still mounted: {records:?}");
+
+    // Then navigation tears it down.
+    rt.teardown("screen:screens/live.js:1").expect("teardown");
+    let info = screen.join().expect("settled");
+    assert_eq!(info.outcome, super::SettleOutcome::Abandoned, "{info:?}");
+}
+
+#[test]
+fn start_screen_rejects_bad_paths_grammar_and_headless() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    let agent_dir = data_dir.join("agent_data");
+    let state_dir = data_dir.join("state");
+    std::fs::create_dir_all(agent_dir.join("screens")).unwrap();
+    // A screen wearing the routine grammar is invalid.
+    std::fs::write(
+        agent_dir.join("screens/bad.js"),
+        "/*---\ntitle: Bad\nschedule: daily\n---*/\n",
+    )
+    .unwrap();
+    // A valid screen (used for the headless refusal).
+    std::fs::write(agent_dir.join("screens/ok.js"), "/*---\ntitle: Ok\n---*/\n").unwrap();
+    let sched = crate::schedule::test_open(&state_dir.join("schedule.db"));
+    let econ = crate::schedule::test_open(&state_dir.join("economy.db"));
+    let rt = Runtime::new_headless(data_dir.clone());
+
+    let err = crate::schedule::start_screen(
+        &agent_dir, &state_dir, &sched, &econ, &rt, RunMode::Headless, "screens/bad.js",
+    )
+    .expect_err("scheduled screen must refuse to parse");
+    assert!(err.contains("does not exist on screens"), "{err}");
+
+    let err = crate::schedule::start_screen(
+        &agent_dir, &state_dir, &sched, &econ, &rt, RunMode::Headless, "js/nope.js",
+    )
+    .expect_err("non-screens/ path must refuse");
+    assert!(err.contains("screens live at"), "{err}");
+
+    // The headless no-op degradation (§7: "always Attached — screens are
+    // a UI concept"): opening a screen with no webview is refused;
+    // nothing starts and nothing records.
+    let err = crate::schedule::start_screen(
+        &agent_dir, &state_dir, &sched, &econ, &rt, RunMode::Headless, "screens/ok.js",
+    )
+    .expect_err("headless open must refuse");
+    assert!(err.contains("no headless screen"), "{err}");
+    assert_eq!(rt.live_run_count(), 0, "refused open leaves no run context behind");
+}

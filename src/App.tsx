@@ -13,6 +13,7 @@ import { InventoryView } from "@/views/InventoryView";
 import { ActivityView } from "@/views/ActivityView";
 import { TodayView } from "@/views/TodayView";
 import { ScriptSessionView } from "@/views/ScriptSessionView";
+import { ScreenView } from "@/views/ScreenView";
 import { OnboardingView } from "@/views/OnboardingView";
 import { NoticeToasts } from "@/components/NoticeToasts";
 import { RenderProgressOverlay } from "@/components/RenderProgressOverlay";
@@ -79,6 +80,16 @@ export default function App() {
     setView("session");
   }, []);
 
+  // The open screen (screens/*.js stay-mounted run context) handed to
+  // ScreenView. Keyed by path in the render below so navigating screen →
+  // screen unmounts the old host first: one mounted screen at a time,
+  // and the unmount teardown fires before the next screen starts.
+  const [screenPath, setScreenPath] = useState<string | null>(null);
+  const openScreen = useCallback((path: string) => {
+    setScreenPath(path);
+    setView("screen");
+  }, []);
+
   // Background pre-render: warm every script in the agent sandbox shortly
   // after startup (hash-keyed — edited scripts re-render, renders of deleted
   // scripts are GC'd). The same pass also prefetches the `<visual>` slideshow
@@ -137,10 +148,15 @@ export default function App() {
   let body: React.ReactNode = null;
   switch (view) {
     case "today":
-      body = <TodayView onRequestSession={openSession} />;
+      body = <TodayView onRequestSession={openSession} onOpenScreen={openScreen} />;
       break;
     case "session":
       body = <ScriptSessionView request={sessionRequest} navigate={navigate} />;
+      break;
+    case "screen":
+      body = screenPath !== null && (
+        <ScreenView key={screenPath} path={screenPath} navigate={navigate} />
+      );
       break;
     case "settings":
       body = <SettingsView onOpenActivity={() => navigate("activity")} />;

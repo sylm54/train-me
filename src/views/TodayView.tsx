@@ -46,6 +46,7 @@ import {
   fetchHabitDetail,
   fetchSummary,
   habitLog,
+  listScreens,
   prerender,
   purchase,
   reconcile,
@@ -54,6 +55,7 @@ import {
   type DebugTimeState,
   type HabitCard,
   type HabitDetail,
+  type ScreenCard,
   type TimelineItem,
   type V2Summary,
 } from "@/lib/v2";
@@ -64,6 +66,8 @@ interface Props {
     ref: string;
     occurrence?: string;
   }) => void;
+  /** Open a screen (`screens/*.js` — the ScreenView host). */
+  onOpenScreen: (path: string) => void;
 }
 
 function formatDue(ts: string): string {
@@ -71,8 +75,9 @@ function formatDue(ts: string): string {
   return d.toLocaleString(undefined, { hour: "2-digit", minute: "2-digit", month: "short", day: "numeric" });
 }
 
-export function TodayView({ onRequestSession }: Props) {
+export function TodayView({ onRequestSession, onOpenScreen }: Props) {
   const [summary, setSummary] = useState<V2Summary | null>(null);
+  const [screens, setScreens] = useState<ScreenCard[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [flash, setFlash] = useState<string[]>([]);
   const [playing, setPlaying] = useState<string | null>(null);
@@ -92,6 +97,11 @@ export function TodayView({ onRequestSession }: Props) {
     fetchSummary()
       .then(setSummary)
       .catch((e) => setError(String(e)));
+    // Screens are static files; a cheap re-parse keeps titles/diags
+    // current with framework edits.
+    listScreens()
+      .then(setScreens)
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -527,6 +537,35 @@ export function TodayView({ onRequestSession }: Props) {
                 {t.audio.length > 0 && prerenderButton(t.iid, [templateToPath(t.template)])}
                 <Button size="sm" onClick={() => void startTask(t.iid)}>
                   Start
+                </Button>
+              </div>
+            ))}
+          </Section>
+        )}
+
+        {/* Screens — stay-mounted feature pages (screens/*.js). Each opens
+            its own run context; navigating between them tears the old one
+            down (one mounted screen at a time). A file that doesn't parse
+            shows its error and refuses to open. */}
+        {screens.length > 0 && (
+          <Section title="Screens">
+            {screens.map((s) => (
+              <div
+                key={s.path}
+                className="flex items-center gap-3 rounded-lg border border-[var(--color-border)] p-3"
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-medium truncate">{s.title ?? s.path}</div>
+                  <div className="text-xs text-muted-foreground truncate">
+                    {s.error ?? s.path}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  disabled={!!s.error}
+                  onClick={() => onOpenScreen(s.path)}
+                >
+                  Open
                 </Button>
               </div>
             ))}

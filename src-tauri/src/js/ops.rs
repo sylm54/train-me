@@ -49,6 +49,9 @@ pub enum RunKind {
     /// `js/*.js` programs: no occurrence, no success/failure actions —
     /// the settle path is log-only (`engine_settle`, `js/worker.rs`).
     Program,
+    /// `screens/*.js` screens: stay-mounted UI contexts (§7) — the
+    /// settle path records nothing at all (`engine_settle`).
+    Screen,
 }
 
 impl RunKind {
@@ -57,6 +60,7 @@ impl RunKind {
             RunKind::Routine => "routine",
             RunKind::Task => "task",
             RunKind::Program => "program",
+            RunKind::Screen => "screen",
         }
     }
 }

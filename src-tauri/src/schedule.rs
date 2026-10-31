@@ -1488,6 +1488,159 @@ pub async fn run_program(
     .map_err(|e| e.to_string())?
 }
 
+// ============================================================================
+// Screens (screens/*.js) — stay-mounted UI run contexts (§7)
+// ============================================================================
+
+/// One row of the Today Screens listing: the sandbox-relative path, the
+/// front-matter title, and the parse error (when the file doesn't parse
+/// — Today shows it and refuses to open).
+#[derive(Serialize)]
+pub struct ScreenCard {
+    pub path: String,
+    pub title: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Parse `screens/<name>.js` and start it as a `RunKind::Screen` run
+/// context. Screens are stay-mounted UI surfaces (§7): fresh render on
+/// open, never resolve, torn down on navigation, and the engine records
+/// nothing about them (no occurrence, no activity line, no actions —
+/// `engine_settle`'s Screen arm).
+///
+/// Headless degradation (the design's "always Attached — screens are a
+/// UI concept", §7): there is no headless screen. A screen opened
+/// without a webview is a NO-OP — refused with a clear error, nothing
+/// starts, nothing records. The runtime core itself stays mode-agnostic
+/// (tests drive `StartSpec` directly); this gate is the engine layer's
+/// policy.
+pub fn start_screen(
+    agent_dir: &Path,
+    state_dir: &Path,
+    sched: &Connection,
+    econ: &Connection,
+    js: &crate::js::Runtime,
+    mode: crate::js::ops::RunMode,
+    src: &str,
+) -> Result<RunStartView, String> {
+    if src.contains("..") || !src.starts_with("screens/") || !src.to_ascii_lowercase().ends_with(".js") {
+        return Err(format!("`{src}`: screens live at `screens/<name>.js`"));
+    }
+    let full = crate::bash::resolve_under(agent_dir, src)?;
+    let content = std::fs::read_to_string(&full).map_err(|e| format!("`{src}`: {e}"))?;
+    let (screen, diags) = format::parse_screen(&content);
+    if let Some(e) = parse_errors(&diags) {
+        return Err(format!("screen invalid: {e}"));
+    }
+    let screen = screen.ok_or("screen parse failed")?;
+    if matches!(mode, crate::js::ops::RunMode::Headless) {
+        return Err(
+            "screens are a UI concept (always attached) — there is no headless screen to open"
+                .into(),
+        );
+    }
+    let now = utc_now();
+    let run_id = format!(
+        "screen:{src}:{}{}",
+        now.timestamp_micros(),
+        rand::random::<u32>()
+    );
+    let vars = build_run_context(sched, econ, state_dir, None);
+    let view = RunStartView {
+        run_id: run_id.clone(),
+        title: screen.title.clone(),
+        kind: "screen".into(),
+    };
+    js.start(crate::js::StartSpec {
+        kind: crate::js::ops::RunKind::Screen,
+        run_id,
+        title: screen.title,
+        body: screen.body,
+        entry_path: format!("/{src}"),
+        vars,
+        mode,
+        body_first_line: body_first_line_of(&content),
+    })?;
+    // No `log_activity` open line: screens record nothing (§7) — and a
+    // surface that mounts on every navigation must not spam the log.
+    Ok(view)
+}
+
+/// Open a screen (the ScreenView host). Always attached — the user just
+/// navigated to it. The returned run id stays live until the view tears
+/// it down (`tm_teardown_run` on unmount); nothing records engine-side.
+#[tauri::command]
+pub async fn open_screen(
+    path: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RunStartView, String> {
+    let agent_dir = state.agent_dir.clone();
+    let state_dir = state.state_dir.clone();
+    let js = state.js.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sched = open(&state_dir.join("schedule.db"))?;
+        let econ = open(&state_dir.join("economy.db"))?;
+        start_screen(
+            &agent_dir,
+            &state_dir,
+            &sched,
+            &econ,
+            &js,
+            crate::js::ops::RunMode::Attached(app),
+            &path,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// List `screens/*.js` for the Today Screens section: parse for
+/// titles/diags (same spirit as the design's Programs listing). Missing
+/// directory → empty list. Recursive and sorted by path.
+#[tauri::command]
+pub async fn list_screens(state: State<'_, AppState>) -> Result<Vec<ScreenCard>, String> {
+    let agent_dir = state.agent_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = agent_dir.join("screens");
+        let mut cards = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let is_js = p.extension().and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("js"))
+                    .unwrap_or(false);
+                if !is_js {
+                    continue;
+                }
+                let rel = p
+                    .strip_prefix(&agent_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
+                let content = std::fs::read_to_string(&p).unwrap_or_default();
+                let (screen, diags) = format::parse_screen(&content);
+                cards.push(ScreenCard {
+                    title: screen.map(|s| s.title),
+                    error: parse_errors(&diags),
+                    path: rel,
+                });
+            }
+        }
+        cards.sort_by(|a, b| a.path.cmp(&b.path));
+        cards
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Run-context variables for playback outside a session: `ref_id` absent
 /// (or not a recognized container path) yields environment-only variables
 /// (`weekday`, `points`, `locked`, …) — the standalone-player default.
