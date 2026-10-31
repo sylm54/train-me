@@ -11,11 +11,14 @@
 //!   future completes without ever truly suspending: the loader reads
 //!   files synchronously), so block-on cannot park the run thread.
 //! - `TimeoutJob` / `IntervalJob` are dropped by explicit match arm: no
-//!   authoring surface here creates them (there is no engine-side
-//!   `setTimeout` — `tm:ui.wait` is a host op on Rust-owned timing). The
-//!   one engine-internal source is `Atomics.waitAsync` with a timeout,
-//!   which nothing in a feature body can produce; such a promise would
-//!   silently never settle.
+//!   host fn creates them (there is no engine-side `setTimeout` —
+//!   `tm:ui.wait` is a host op on Rust-owned timing). The one
+//!   engine-internal source is `Atomics.waitAsync` with a timeout — and
+//!   a body CAN reach it: `SharedArrayBuffer` and `Atomics` are
+//!   unconditionally registered builtins in a default boa context, so
+//!   that is plain callable JS. Accepted consequence: such a promise
+//!   silently never settles, and the run parks until teardown or
+//!   give-up — both of which work without the worker's cooperation.
 //! - `Job::FinalizationRegistryCleanupJob` is dropped **by explicit match
 //!   arm, not an accidental `_ =>` catch-all** (the enum is
 //!   `#[non_exhaustive]`). That job suspends awaiting an engine signal,
