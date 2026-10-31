@@ -133,6 +133,12 @@ declare module "tm:ui" {
   }
 
   // ── Widget props (validated Rust-side — typos reject the `show`) ─────────
+  //
+  // Each interface below is the exact prop surface the validator reads —
+  // props not listed are DROPPED silently (not errors), so a prop that is
+  // missing here does nothing. `w.done` results and events are noted per
+  // type. The stage is a vertical flow: `show` appends a full-width,
+  // content-height block; overlay composition is `stack`.
 
   /** Any registered widget's props. `type` selects the shape. */
   type WidgetProps =
@@ -152,32 +158,35 @@ declare module "tm:ui" {
     | StatProps
     | ChartProps;
 
-  interface CommonProps {
-    /** Optional heading rendered with the widget. */
-    title?: string;
-  }
-
-  interface TextProps extends CommonProps {
+  interface TextProps {
     type: "text";
     /** Markdown body. */
     text: string;
+    /** Optional heading rendered above the body. */
+    title?: string;
+    // done: `true` as soon as it is shown (it "completes" on mount);
+    // removal resolves `null`. No events.
   }
 
-  interface ChecklistProps extends CommonProps {
+  interface ChecklistProps {
     type: "checklist";
     /** Non-empty item labels; completion = all checked. */
     items: string[];
+    title?: string;
+    // done: the checked labels (`string[]`) once everything is checked;
+    // event `change` — checked labels so far.
   }
 
-  interface ButtonsProps extends CommonProps {
+  interface ButtonsProps {
     type: "buttons";
     /** The choices; `w.done` resolves with the picked label. */
     items: string[];
     /** Prompt line above the buttons. */
     prompt?: string;
+    // done: the picked label; event `pick` — the label.
   }
 
-  interface SliderProps extends CommonProps {
+  interface SliderProps {
     type: "slider";
     min: number;
     max: number;
@@ -186,9 +195,11 @@ declare module "tm:ui" {
     /** Snapped into the range; default: midpoint. State: `value`. */
     initial?: number;
     label?: string;
+    // done: never — reports via `change` until removed (`null`);
+    // event `change` — the current value.
   }
 
-  interface InputProps extends CommonProps {
+  interface InputProps {
     type: "input";
     /** Submit button text (required). */
     submit: string;
@@ -196,54 +207,80 @@ declare module "tm:ui" {
     placeholder?: string;
     /** Multi-line textarea instead of a one-line field. */
     multiline?: boolean;
+    // done: the submitted string; event `change` — the draft text.
   }
 
-  interface TierlistProps extends CommonProps {
+  interface TierlistProps {
     type: "tierlist";
-    /** ≥ 2 unique tier names. */
+    /** ≥ 2 unique tier names (top → bottom). */
     tiers: string[];
     /** ≥ 2 unique items the user drags into tiers. */
     items: string[];
     prompt?: string;
+    // done: the placement — `{ [tier]: string[] }` (non-empty tiers) once
+    // every item is in a tier; event `change` — the placement so far.
   }
 
-  interface TimerProps extends CommonProps {
+  interface TimerProps {
     type: "timer";
     /** Seconds; positive. */
     duration: number;
     /** `"down"` counts to zero, `"up"` counts from zero. */
     mode: "down" | "up";
     label?: string;
+    // done: `true` when a `"down"` timer hits 0; `"up"` never completes;
+    // event `tick` — seconds remaining ("down") / elapsed ("up").
   }
 
-  interface MediaProps extends CommonProps {
+  interface MediaProps {
     type: "media";
     /** Local sandbox-relative files (exclusive with `url`). */
-    file?: string[];
+    file?: string | string[];
     /** Remote URLs (exclusive with `file`). */
-    url?: string[];
+    url?: string | string[];
     /** Live source when neither `file` nor `url` (default `"redgifs"`). */
     source?: string;
-    /** Switch slides every N seconds or `"min..max"` seconds. */
+    /** Comma string or array; live-source niche filter. */
+    niche?: string | string[];
+    /** Comma string or array; free-form tag filter for live sources. */
+    tags?: string | string[];
+    /** Comma string or array; tags to EXCLUDE from live sources. */
+    block?: string | string[];
+    /** Free-text search query for live sources. */
+    query?: string;
+    /** Live-source ordering: top | top7 | top28 | latest | score | trending. */
+    order?: string;
+    /** Switch slides every N seconds or a `"min..max"` range (default `"5..9"`). */
     every?: number | string;
-    /** Tempo alternative to `every` (exclusive). */
+    /** Tempo alternative to `every` (exclusive): fixed 60/bpm seconds. */
     bpm?: number;
-    /** Comma-separated tag filter for live sources. */
-    niche?: string;
+    /** Slides per playlist, 1–40 (default 16). */
+    count?: number;
+    /** `"off"` (default) or `"meta"` — show each live slide's own caption. */
+    captions?: "off" | "meta";
+    /**
+     * Comma string or array of per-slide effects: cut | zoom | pulse | shake |
+     * flash | grayscale | sepia | contrast | blur | vignette | scanlines.
+     */
+    effect?: string | string[];
+    /** Authored caption lines — shuffled, one per slide (beat `captions`). */
+    lines?: string | string[];
     /**
      * Block height (px) for direct flow use; absent, the widget fills its
      * frame (in a stack `fill` slot that is the whole slot).
      */
     h?: number;
+    // done: never — plays until removed (`null`); event `tick` — the new
+    // slide index on every switch.
   }
 
-  interface BeatmeterProps extends CommonProps {
+  interface BeatmeterProps {
     type: "beatmeter";
     /** Positive. */
     bpm: number;
     /** `X` accent / `x` normal / `.` rest; default `"x"`. */
     pattern?: string;
-    /** Sandbox-relative sound file to beat with. */
+    /** Sandbox-relative sound file to beat with (absent = silent meter). */
     sound?: string;
     /** 0..1.5; default 0.5. */
     volume?: number;
@@ -251,9 +288,11 @@ declare module "tm:ui" {
     accentGain?: number;
     /** Sync beats to a playing audio handle (pass the handle itself). */
     sync?: import("tm:audio").AudioHandle;
+    // done: never — runs until removed (`null`); event `beat` —
+    // `{ index, accent }` on every clicked beat.
   }
 
-  interface VoiceProps extends CommonProps {
+  interface VoiceProps {
     type: "voice";
     /** Subset of: pitch, resonance, intonation, weight, loudness, genderspace. */
     analyzers?: string[] | string;
@@ -262,17 +301,23 @@ declare module "tm:ui" {
     targetHz?: number;
     targetCentroid?: number;
     targetDb?: number;
-    /** Seconds; default 60. */
+    /** Seconds (number) or `"90s"`/`"5m"`/`"1h"`/`"2d"`; default 60. */
     duration?: number | string;
     /** 0..1; default 0.75 — the score the take must hold to complete. */
     requiredScore?: number;
     /** 0..1; default 0 — fraction of the window the score must hold. */
     holdRatio?: number;
+    // done: `{ score, passed, metrics, lines }` when the take ends (or
+    // `null` on removal); event `tick` — per second:
+    // `{ elapsed, remaining, score, held }`. `w.state.recording` mirrors
+    // the REC dot; `w.save(name)` writes the captured take.
   }
 
   interface LockProps {
     type: "lock";
     state: "locked" | "unlocked";
+    // done: the reached state string (immediately when already in it);
+    // no events. See docs/internal/chastity.md.
   }
 
   /**
@@ -324,6 +369,8 @@ declare module "tm:ui" {
     tone?: "info" | "warn" | "danger" | "success";
     /** Animated stripes. Default false. */
     striped?: boolean;
+    // done: never — removal resolves `null`; no events. State `{ value }`:
+    // `w.set({ value: 0.5 })` moves the bar.
   }
 
   /** A label/value table card. Completes on mount like `text` (`true`). */
@@ -337,6 +384,7 @@ declare module "tm:ui" {
   interface ChartProps {
     type: "chart";
     kind: "sparkline" | "bars";
+    /** Non-empty array of finite numbers. */
     data: number[];
     /** Scale bounds; default: the data's own range. */
     min?: number;
@@ -344,6 +392,8 @@ declare module "tm:ui" {
     label?: string;
     /** Default `"info"`. */
     tone?: "info" | "warn" | "danger" | "success";
+    // done: never — removal resolves `null`; no events. State `{ data }`:
+    // `w.set({ data: [...] })` re-renders.
   }
 }
 

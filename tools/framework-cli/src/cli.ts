@@ -7,8 +7,8 @@
  *   bunx tm-framework package [framework-dir]  Build dist/<id>.zip + dist/index.json
  *
  * `lint` runs `package`-equivalent manifest checks plus the full feature
- * grammar (routines/habits/tasks/store), onboarding.json, script include
- * trees, and prompt embed/link checks.
+ * grammar (routines/tasks/screens/programs/store), onboarding.json,
+ * script include trees, and prompt embed/link checks.
  */
 
 import { lint } from "./lint";

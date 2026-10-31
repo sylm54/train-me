@@ -531,10 +531,10 @@ pub fn ensure_agent_dir(data_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(&agent)?;
     // Conventional subdirs the agent is expected to populate. We pre-create
     // them so the layout is discoverable on first run; the agent is free to
-    // create others. (Layout is the v3 feature format — see FORMAT.md:
+    // create others. (The feature-file layout — see FORMAT.md:
     // routines/*.js, tasks/*.js — optionally with a `goal:` block —,
-    // store/*.json.)
-    for sub in ["docs", "routines", "tasks", "store", "hypnos"] {
+    // js/*.js programs, screens/*.js, store/*.json.)
+    for sub in ["docs", "routines", "tasks", "js", "screens", "store", "hypnos"] {
         std::fs::create_dir_all(agent.join(sub))?;
     }
     // The old auto-generated RedGIFs discovery snapshot — replaced by the
@@ -556,7 +556,7 @@ pub fn ensure_agent_dir(data_dir: &Path) -> std::io::Result<()> {
 ///
 /// The system prompt's docs (`docs/internal/feature-files.md`) reference
 /// these paths as the formatting standard for routines, tasks (plain and
-/// goal templates), the store, and TTS scripts.
+/// goal templates), programs, screens, the store, and TTS scripts.
 fn seed_examples(agent_dir: &Path) -> std::io::Result<()> {
     /// One bundled example: its relative path under `examples/` and its
     /// contents (embedded at compile time from the repo's `examples/` dir).
@@ -587,6 +587,16 @@ fn seed_examples(agent_dir: &Path) -> std::io::Result<()> {
         BundledExample {
             rel: "examples/task-goal-time.js",
             contents: include_str!("../../examples/task-goal-time.js"),
+        },
+        // A program (js/*.js — no scheduling, no actions, log-only
+        // settle) and a screen (screens/*.js — stay-mounted UI surface).
+        BundledExample {
+            rel: "examples/program.js",
+            contents: include_str!("../../examples/program.js"),
+        },
+        BundledExample {
+            rel: "examples/screen.js",
+            contents: include_str!("../../examples/screen.js"),
         },
         BundledExample {
             rel: "examples/store.json",

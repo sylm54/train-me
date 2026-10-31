@@ -19,5 +19,5 @@ await show("intro", {
   type: "text",
   text: "Practice session — 25 minutes of scales and reads.",
 });
-await wait("25m");
+await wait(25 * 60); // wait() takes plain seconds (front-matter-style "25m" is not valid here)
 await log("practice", "session", { minutes: 25 });

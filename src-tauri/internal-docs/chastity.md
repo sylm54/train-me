@@ -31,4 +31,6 @@ of a session flow.
   includes the revealed code, so the user can always recover it from the
   activity log. The code never crosses back into the script.
 - The lock state itself lives outside the sandbox — in a script body,
-  read the boolean snapshot as `vars.locked`.
+  read it via `tm:data`: the `locked` boolean in the run-start `vars`
+  snapshot, or `await chastity()` for `{ locked, lockedAt }`. The
+  hidden code never crosses into a body.

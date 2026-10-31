@@ -819,7 +819,7 @@ fn example_bodies_parse_as_modules() {
     // The shipped examples are the authoring standard: their bodies must
     // parse as ES modules exactly as the runtime parses them.
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    for name in ["routine.js", "routine-tease.js", "task.js"] {
+    for name in ["routine.js", "routine-tease.js", "task.js", "program.js", "screen.js"] {
         let content =
             std::fs::read_to_string(manifest_dir.join("../examples").join(name))
                 .unwrap_or_else(|e| panic!("read examples/{name}: {e}"));

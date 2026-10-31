@@ -52,6 +52,6 @@ recorded. Nothing is stored unless the script saves a take.
 - Set `requiredScore` and `holdRatio` below 1.0 — perfect, unwavering
   compliance is frustrating; the gate should reward sustained effort,
   not perfection.
-- Pair long voice holds with an `audio.play` script so the user has
-  material to speak along with.
+- Pair long voice holds with a `tm:audio` script (`play` + `mark`) so
+  the user has material to speak along with.
 - Mic analysis is local; the widgets log only what the script logs.

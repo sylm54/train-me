@@ -5,9 +5,9 @@ timeframe: 45m
 success: { "type": "points", "delta": 15 }
 failure: [{ "type": "task", "template": "punishment-light" }, { "type": "agent", "message": "Morning drill failed or lapsed" }]
 ---*/
-// The body is a plain ES module run in a sandboxed runtime with the tm:
-// module API (tm:ui / tm:audio / tm:data — the typed contract ships as
-// docs/internal/tm.d.ts once the docs pass lands).
+// The body is a plain ES module run in a sandboxed runtime; everything
+// is an import from the tm: modules (tm:ui / tm:audio / tm:data / ...).
+// The typed contract ships as docs/internal/tm.d.ts.
 // Engine state (streak, done, points, ...) arrives as the read-only
 // `vars` snapshot from tm:data.
 

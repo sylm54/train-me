@@ -1,17 +1,20 @@
 /**
- * Framework linter: validates manifest/config/onboarding, every v3
- * container in base + parts (routines/tasks as .js scripts, habits, store),
- * XML script reference/include trees, `<clip>` sources, prompt embed/link
- * checks, and the docs surface (frontmatter contract, app-owned internal/
- * namespace). Exit code 1 when any error is reported.
+ * Framework linter: validates manifest/config/onboarding, every feature
+ * container in base + parts (routines/tasks/screens/programs as .js or
+ * .ts script files, store entries), XML script reference/include trees,
+ * `<clip>` sources, prompt embed/link checks, and the docs surface
+ * (frontmatter contract, app-owned internal/ namespace). Exit code 1
+ * when any error is reported.
  */
 
 import { readdirSync, readFileSync, statSync, existsSync } from "fs";
 import { join, relative, resolve } from "path";
 import type { Diag, ParsedContainer } from "./validate";
 import {
-  validateHabit,
+  taskHasGoal,
+  validateProgram,
   validateRoutine,
+  validateScreen,
   validateStore,
   validateTask,
 } from "./validate";
@@ -217,6 +220,7 @@ export function lint(rootArg: string): number {
   const parts = ["base", ...selectedPartFolders(root)];
   const allScripts = new Set<string>(); // agent-files-relative xml refs
   const allTemplates = new Set<string>();
+  const allPrograms = new Set<string>(); // `js` action targets
 
   // ── agent_files roots: references may resolve into any part that the
   // config could select — so existence checks test every part.
@@ -229,53 +233,57 @@ export function lint(rootArg: string): number {
     const agentDir = join(root, part, "agent_files");
     if (!statSync(agentDir, { throwIfNoEntry: false })?.isDirectory()) continue;
 
-    // Containers. Routines/tasks are v3 scripts (`.js` verbatim or `.ts` —
-    // TypeScript, checked + stripped by the app's embedded compiler); habits
-    // stay `.md`. The CLI parses front matter only — body checking (.js
-    // syntax, .ts typecheck) is the app validator's job.
-    const containers: [string, (c: string, d: Diag[]) => ParsedContainer | null, string[]][] = [
-      ["routines", validateRoutine, [".js", ".ts"]],
-      ["habits", validateHabit, [".md"]],
-      ["tasks", validateTask, [".js", ".ts"]],
+    // Containers: script files (`.js` verbatim, or `.ts` — TypeScript,
+    // typechecked + stripped by the app's embedded compiler) under
+    // routines/, tasks/, screens/ (stay-mounted UI surfaces), and js/
+    // (programs). Walked recursively — nested subdirs validate like
+    // top-level files. `store/` is JSON. The CLI parses front matter +
+    // grammar only — body checking (.js module syntax here, .ts
+    // typecheck in the app) mirrors the app validator's split.
+    const containers: [string, (c: string, d: Diag[], e: ".js" | ".ts") => (ParsedContainer & { hasGoal?: boolean }) | null][] = [
+      ["routines", validateRoutine],
+      ["tasks", validateTask],
+      ["screens", validateScreen],
+      ["js", validateProgram],
     ];
-    for (const [dir, validate, exts] of containers) {
+    for (const [dir, validate] of containers) {
       const full = join(agentDir, dir);
       if (!statSync(full, { throwIfNoEntry: false })?.isDirectory()) continue;
-      for (const f of readdirSync(full).sort()) {
-        const matchedExt = exts.find((ext) => f.toLowerCase().endsWith(ext));
+      for (const f of walk(full).sort()) {
+        const lower = f.toLowerCase();
+        const matchedExt = ([".js", ".ts"] as const).find((ext) => lower.endsWith(ext));
         if (!matchedExt) continue;
         const diags: Diag[] = [];
-        let parsed: ParsedContainer | null = null;
+        let parsed: (ParsedContainer & { hasGoal?: boolean }) | null = null;
         try {
-          parsed =
-            matchedExt === ".js" || matchedExt === ".ts"
-              ? validate(readFileSync(join(full, f), "utf-8"), diags, matchedExt as ".js" | ".ts")
-              : validate(readFileSync(join(full, f), "utf-8"), diags);
+          parsed = validate(readFileSync(f, "utf-8"), diags, matchedExt);
         } catch (e) {
           diags.push({ severity: "error", message: `unexpected error: ${e}` });
         }
-        reportFile(`${part}/agent_files/${dir}/${f}`, diags, out);
+        reportFile(relative(agentDir, f).replaceAll("\\", "/"), diags, out);
         if (parsed) {
           parsed.scripts.forEach((s) => allScripts.add(s));
           parsed.templates.forEach((t) => allTemplates.add(t));
+          parsed.programs.forEach((p) => allPrograms.add(p));
         }
       }
     }
     const storeDir = join(agentDir, "store");
     if (statSync(storeDir, { throwIfNoEntry: false })?.isDirectory()) {
-      for (const f of readdirSync(storeDir).sort()) {
+      for (const f of walk(storeDir).sort()) {
         if (!f.toLowerCase().endsWith(".json")) continue;
         const diags: Diag[] = [];
         let parsed: ParsedContainer | null = null;
         try {
-          parsed = validateStore(readFileSync(join(storeDir, f), "utf-8"), diags);
+          parsed = validateStore(readFileSync(f, "utf-8"), diags);
         } catch (e) {
           diags.push({ severity: "error", message: `unexpected error: ${e}` });
         }
-        reportFile(`${part}/agent_files/store/${f}`, diags, out);
+        reportFile(relative(agentDir, f).replaceAll("\\", "/"), diags, out);
         if (parsed) {
           parsed.scripts.forEach((s) => allScripts.add(s));
           parsed.templates.forEach((t) => allTemplates.add(t));
+          parsed.programs.forEach((p) => allPrograms.add(p));
         }
       }
     }
@@ -485,10 +493,34 @@ export function lint(rootArg: string): number {
       : existsInAnyPart(`tasks/${template}.ts`) && !existsInAnyPart(`tasks/${template}.js`)
         ? `tasks/${template}.ts`
         : `tasks/${template}.js`;
-    if (!existsInAnyPart(rel)) {
+    const agentRoot = agentRoots.find((r) => existsSync(join(r, rel)));
+    if (!agentRoot) {
       refDiags.push({
         severity: "error",
         message: `\`task\` action references \`${template}\`, but \`${rel}\` does not exist`,
+      });
+      continue;
+    }
+    // A `task` action on a GOAL template is an error: a file wears one
+    // hat — goal templates are logged or run, never assigned (mirrors
+    // the app's check_v2_refs).
+    const diags: Diag[] = [];
+    if (taskHasGoal(readFileSync(join(agentRoot, rel), "utf-8"), diags)) {
+      refDiags.push({
+        severity: "error",
+        message:
+          `\`task\` action references template \`${template}\`, but it is a goal template ` +
+          `(\`goal:\` in its front-matter) — a file wears one hat; goal templates are logged ` +
+          `or run, not assigned`,
+      });
+    }
+    reportFile(relative(agentRoot, join(agentRoot, rel)).replaceAll("\\", "/"), diags, out);
+  }
+  for (const program of allPrograms) {
+    if (!existsInAnyPart(program)) {
+      refDiags.push({
+        severity: "error",
+        message: `\`js\` action references program \`${program}\`, but it does not exist`,
       });
     }
   }

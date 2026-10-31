@@ -1,25 +1,26 @@
 ---
-description: Feature-file grammar, comment front matter + JS bodies for routines and tasks, markdown habits, JSON store entries, the action vocabulary, and engine semantics.
+description: Feature-file grammar — comment front matter + ES-module bodies for routines, tasks (with goal blocks), programs, and screens; JSON store entries; the action vocabulary; engine semantics.
 ---
 
 # Feature Files
 
-The single grammar: **routines and tasks are JavaScript orchestration
-scripts** (`routines/*`, `tasks/*` — `.js`, or `.ts` TypeScript), a
-comment front-matter block
-declares the engine contract, the body drives the session through the
-sandboxed `tm` API (see `docs/internal/runtime-api.md`). Habits and store
-entries are markdown/JSON.
+The single grammar: **feature files are script files with a comment
+front-matter block** — `routines/*`, `tasks/*` (optionally goal
+templates), `js/*` (programs), `screens/*` — `.js`, or `.ts`
+TypeScript. The body is an ES module driving the run through the `tm:`
+module imports (see `docs/internal/runtime-api.md`; the typed contract
+is `docs/internal/tm.d.ts`). Store entries are JSON.
 
-Worked examples of every file type live in `examples/`. After authoring, run `validate_files` and fix every `error`.
+Worked examples of every file type live in `examples/`. After authoring,
+run `validate_files` and fix every `error`.
 
-## Comment front matter (routines & tasks)
+## Comment front matter
 
 The file's **first line is exactly `/*---`**; the block ends with the
 first line that is exactly `---*/`. The interior is `key: value` lines
 (full-line `#` comments allowed; duplicates are errors; unknown keys are
-warnings). Everything after the closing line is the **raw JS body**,
-executed verbatim.
+warnings unless a container says otherwise). Everything after the
+closing line is the **raw body**, executed verbatim.
 
 Values are scalars (`text`, `15`, `true`), inline JSON (`{ ... }`,
 `[ ... ]`), or dotted keys addressing into nested maps
@@ -36,8 +37,15 @@ timeframe: 45m
 success: { "type": "points", "delta": 15 }
 failure: { "type": "task", "template": "punishment-light" }
 ---*/
-// body: plain orchestration JS — see docs/internal/runtime-api.md
+import { show, wait } from "tm:ui";
+import { vars } from "tm:data";
+// body: an ES module — see docs/internal/runtime-api.md
 ```
+
+`.ts` bodies are TypeScript: typechecked (strict, erasable syntax only)
+against `docs/internal/tm.d.ts` and sandbox siblings, then the types are
+stripped and the emit runs. Bodies may also import their own sandbox
+files — every import re-evaluates per run.
 
 ## Routines — `routines/*.js|.ts`
 
@@ -53,14 +61,16 @@ failure: { "type": "task", "template": "punishment-light" }
 
 - **Scheduled**: succeeds only if started inside its schedule window and
   the body resolved within `timeframe` (when set); otherwise the failure
-  actions fire.
+  actions fire. Today's timeline shows the window when it opens; you
+  start the run from there.
 - **On-demand**: a `limit`-less routine is treated as
-  `limit: { daily: 1 }` so if you want to allow more completions give a budget.
+  `limit: { daily: 1 }` — the validator warns when one awards positive
+  points without an explicit `limit`.
 
 ## Tasks — `tasks/*.js|.ts`
 
-One-off assignable scripts; an *instance* is created by the `task`
-action or by you. Instances carry their own deadline and idempotency key.
+Session templates. An *instance* is created by the `task` action or by
+you; instances carry their own deadline and idempotency key.
 
 | Key | Type | Notes |
 | --- | ---- | ----- |
@@ -69,30 +79,88 @@ action or by you. Instances carry their own deadline and idempotency key.
 | `timeframe` | duration | completion window |
 | `timeouts` | `[{ after: duration, action(s) }]` | escalation as the deadline lapses |
 | `max_timeout` | duration | hard cap — the instance fails outright past it |
+| `goal` | `{ every, type, count \| minutes }` | makes it a **goal template** (below) |
 | `success` / `failure` | action(s) | |
 
 `timeouts` entries must be in ascending `after` order (warning
 otherwise); when an instance lapses, the largest elapsed `after` fires.
 
-## Habits — `habits/*.md`
+### Goal templates (`goal:` block)
 
-Classic `---` front matter + markdown body (the body is the positive-case
-description, shown in the habit inspector).
+A `goal:` block turns a task template into a **daily goal**:
 
-| Key | Type | Notes |
-| --- | ---- | ----- |
-| `title` | string | required |
-| `type` | `max` \| `min` | required |
-| `count` | integer ≥ 0 | default 1 |
-| `minutes` | integer ≥ 0 | time habit — set INSTEAD of `count` (mutually exclusive) |
-| `success` / `failure` | action(s) | |
+```yaml
+goal:
+  every: day     # the only recurrence unit for now
+  type: min      # min = reach the target; max = stay under it
+  count: 3       # OR minutes: 40 — mutually exclusive; pick one unit
+```
 
-- `max`: the daily logged amount must stay ≤ `count`/`minutes`; any log
-  beyond the limit fails immediately (failure actions + streak break).
-  Under the limit at day-end → success. A prohibition is
-  `type: max, count: 0`.
-- `min`: success fires the moment the goal is reached (once per day);
-  not reached at day-end → failure.
+- **Goal + no body** — the zero-friction do-surface: Today renders a log
+  button (count goals) or a minutes prompt (minutes goals). No session
+  is ever started.
+- **Goal + body** — the session marks progress on completion: count
+  goals +1 per completed run, minutes goals + elapsed run minutes
+  (clamped to one day's worth). Either surface just marks progress; the
+  engine owns the per-day accounting (`goal_days`).
+- `type: min`: success fires the moment the target is reached (once per
+  day); an unreached day resolves failure at day-end (reconcile).
+  `type: max`: any log past the target fails immediately (a prohibition
+  is `type: max, count: 0`); staying under until day-end fires success.
+- An active exemption resolves the day `exempt` instead of `failed`
+  (streak-neutral).
+- A `task` action may NOT reference a goal template — a file wears one
+  hat; goal templates are logged or run, never assigned (validator
+  error).
+- Read a goal template's history from a body via
+  `tm:data.goalProgress(template)`.
+
+## Programs — `js/*.js|.ts`
+
+General-purpose scripts with **no scheduling and no actions**:
+front-matter is `title` and nothing else (a routine key like
+`schedule`/`success`/`failure` on a program is an error). A program runs
+when a `{ "type": "js", "src": "js/<name>.js|.ts" }` action fires —
+fire-and-forget: the run starts in the background (its widgets render
+only if a run view opens, and audio follows the no-surface rule), it is
+never waited on, and settling is log-only (activity feature `program`) —
+programs never fire success/failure actions. Use them for automation
+that isn't a session: checks, generators, file reports.
+
+```js
+/*---
+title: Nightly journal digest
+---*/
+import { readText, writeText, list } from "tm:fs";
+import { log, notify } from "tm:ui";
+import { runId } from "tm:data";
+```
+
+## Screens — `screens/*.js|.ts`
+
+Stay-mounted UI surfaces: front-matter is `title` and NOTHING else (any
+other key is an error — a screen has no scheduling, no occurrence, no
+actions). The user opens one from Today's Screens section; the body
+renders fresh, never resolves, and is torn down on navigation. Nothing
+is recorded engine-side. Shape: `show` blocks, then loop on widget
+events; poll engine data through `tm:data` + `wait` for live-ish
+updates.
+
+```js
+/*---
+title: Devotion dashboard
+---*/
+import { show } from "tm:ui";
+import { points } from "tm:data";
+
+while (true) {
+  const { balance, series } = await points(7);
+  await show("spark", { type: "chart", kind: "sparkline", data: series.map(p => p.delta) });
+  await wait(60);
+}
+```
+
+Opening a screen requires the app UI — there is no headless screen.
 
 ## Store — `store/*.json`
 
@@ -108,12 +176,13 @@ action object or an array of them:
 | Type | Fields | Effect |
 | ---- | ------ | ------ |
 | `points` | `delta: int` | give or take away points (balances may go negative) |
-| `task` | `template: name` | assign a `tasks/<name>.js|.ts` instance |
+| `task` | `template: name` | assign a `tasks/<name>.js|.ts` instance (not a goal template) |
 | `script` | `src: path.xml` | auto-play a short jingle when in-app; queued on Today otherwise |
 | `notification` | `text: string` | in-app overlay; OS notification when the app is closed |
-| `exemption` | `duration: dur.`, `scope: habits\|routines\|tasks\|all` | suspend failures and **protect streaks**; `all` is the blanket pause |
-| `roulette` | `outcomes: [{ weight: int ≥ 0, action }]` | one weighted-random outcome fires (needs ≥ 2 outcomes, positive total weight; `weight: 0` disables; the draw is keyed to the occurrence — no re-rolls) |
+| `exemption` | `duration: dur.`, `scope: routines\|tasks\|all` | suspend failures and **protect streaks**; `all` is the blanket pause |
+| `roulette` | `outcomes: [{ weight: int ≥ 0, action }]` | one weighted-random outcome fires (needs ≥ 2 outcomes, positive total weight; `weight: 0` disables; the draw is keyed to the occurrence — no re-rolls; nests ≤ 3 deep) |
 | `agent` | `message: string` | wake you with `message` as the instruction |
+| `js` | `src: js/<name>.js\|.ts` | start a program fire-and-forget |
 
 `agent` is the ONLY way an engine failure reaches you; nothing wakes you
 unless a feature file asks. Put it in `failure`/`timeouts` slots you
@@ -125,35 +194,41 @@ failure: { "type": "agent", "message": "Evening drill lapsed — check the strea
 
 ## Engine semantics
 
-- **Initial Scheduling**: when creating a new routine set to be done at the current time, the engine schedules it for the next cron match (not the current one).
+- **Initial Scheduling**: when creating a new routine set to be done at
+  the current time, the engine schedules it for the next cron match (not
+  the current one).
 - **Never store stats in files** (streaks, counts, last-done) — the
-  engine derives them.
-  Read them in JS from the run-start `vars` snapshot instead.
+  engine derives them. Read them from `tm:data` (`vars`, `occurrences`,
+  `goalProgress`, `points`) instead, or write your own data to your own
+  files via `tm:fs`/`tm:db` (namespaced by `runId` for one-shot runs).
 
 ## Validation summary
 
 `validate_files` per file: front-matter block present/closed, `key: value`
 parses, no duplicate keys, durations/cron well-formed, required fields
-present, **the body parses as JavaScript** (parse-only — never executed),
-action objects valid (known type, roulette rules, exemption scope),
-references resolve (`script.src` exists and lints clean, `task.template`
-maps to an existing file), habit markdown links point at existing files.
-Warnings: unknown keys, on-demand + positive points without explicit
-`limit`, non-ascending `timeouts`, missing store `title`, empty body.
+present, **the body parses as JavaScript** (module-goal, parse-only —
+never executed) or **typechecks as TypeScript** (strict, erasable syntax
+only, against `tm.d.ts` + sandbox siblings), action objects valid (known
+type, roulette rules, exemption scope), references resolve (`script.src`
+exists and lints clean, `task.template` maps to an existing non-goal
+template, `js.src` maps to an existing program). Warnings: unknown keys,
+on-demand + positive points without explicit `limit`, non-ascending
+`timeouts`, missing store `title`, empty body.
 
-The validator does not execute bodies or check which `tm` helpers they
-call — an unknown op fails at run time with a clear message instead.
+The validator does not execute bodies or check which `tm:` imports they
+use — an unknown import or op fails at run time with a clear message.
 Quoted `.xml` strings in bodies are a prerender *priority hint*, not a
 validated reference.
 
 ## Where the details live
 
-- The JS runtime: `tm`, widgets, `ScriptHandle`, zones/marks →
-  `docs/internal/runtime-api.md`
+- The JS runtime: the `tm:` modules, widgets, the audio handle,
+  zones/marks → `docs/internal/runtime-api.md`
+- The typed import contract → `docs/internal/tm.d.ts`
 - TTS markup for audio scripts (`<voice>`, `<pause>`, `<zone>`,
   `<mark>`, `<clip>`, the `@` expression language, …) →
   `docs/internal/tts-tags.md`
 - Voice widget → `docs/internal/voice-training.md`; lock widget →
-  `docs/internal/chastity.md`; points/inventory/chastity/activity.db →
-  `docs/internal/data.md`
+  `docs/internal/chastity.md`; file/DB rules, points/inventory/
+  chastity/activity.db → `docs/internal/data.md`
 - Canonical worked examples → `examples/` in your sandbox
