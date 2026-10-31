@@ -674,31 +674,28 @@ fn diag_problem(d: crate::format::Diag) -> Problem {
     }
 }
 
-/// Parse `body` as JavaScript and report the first syntax error with its
-/// file-absolute 1-based line/column (`body_first_line` is the body's
-/// first line in the enclosing file, so boa's source-relative positions
-/// are offset accordingly). Parse-only via boa — the validator never
-/// evaluates anything.
+/// Parse `body` as a JavaScript module and report the first syntax error
+/// with its file-absolute 1-based line/column (`body_first_line` is the
+/// body's first line in the enclosing file, so boa's source-relative
+/// positions are offset accordingly). Parse-only via boa — the validator
+/// never evaluates anything.
 ///
-/// Bodies are driven as an async function by the runtime (top-level
-/// `await` is the authoring model), so they are validated in that shape:
-/// wrapped in an async IIFE. Script-goal parsing then accepts top-level
-/// `await` while still rejecting module-only syntax (`import`/`export`).
-/// The wrapper adds exactly one line before the body, so a boa line `L`
-/// maps to file line `body_first_line + L - 2` (clamped into the body).
+/// Bodies ARE modules now (the runtime parses and evaluates them
+/// verbatim — no wrapper on either side): top-level `await`,
+/// `import`/`export` are legal and validated as such. The body starts at
+/// line 1 of the parsed source, so a boa line `L` maps to file line
+/// `body_first_line + L - 1` (clamped into the body) — the same formula
+/// the runtime's error remap uses.
 fn check_js_syntax(body: &str, body_first_line: usize, report: &mut FileReport) {
     use boa_ast::scope::Scope;
     use boa_interner::Interner;
     use boa_parser::{Parser, Source};
 
-    let source = format!("(async () => {{\n{body}\n}})");
-    let mut parser = Parser::new(Source::from_bytes(source.as_bytes()));
+    let mut parser = Parser::new(Source::from_bytes(body.as_bytes()));
     let mut interner = Interner::new();
     let scope = Scope::new_global();
-    if let Err(e) = parser.parse_script(&scope, &mut interner) {
+    if let Err(e) = parser.parse_module(&scope, &mut interner) {
         let pos = boa_error_position(&e);
-        // boa's Display appends the wrapper-relative position — swap it for
-        // the file-absolute one so the agent can jump straight to the line.
         let mut msg = e.to_string();
         if let Some((l, c)) = pos {
             let suffix = format!(" at line {l}, col {c}");
@@ -706,12 +703,11 @@ fn check_js_syntax(body: &str, body_first_line: usize, report: &mut FileReport) 
                 msg = stripped.to_string();
             }
         }
-        // Last body line (clamped: never below the first, so an error on
-        // the wrapper's own head/tail still lands on a body line).
+        // Last body line (clamped: never below the first).
         let last = body_first_line + body.lines().count().saturating_sub(1);
         match pos {
             Some((l, c)) => {
-                let file_line = (body_first_line + l as usize - 2).clamp(body_first_line, last);
+                let file_line = (body_first_line + l as usize - 1).clamp(body_first_line, last);
                 report.push(err(format!(
                     "invalid JavaScript at line {file_line}, column {c}: {msg}"
                 )));

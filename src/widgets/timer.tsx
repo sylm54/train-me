@@ -19,29 +19,6 @@ export interface TimerWidgetProps {
   label?: string;
 }
 
-export function validateTimerProps(
-  props: Record<string, unknown>,
-): TimerWidgetProps {
-  if (
-    typeof props.duration !== "number" ||
-    !Number.isFinite(props.duration) ||
-    props.duration <= 0
-  ) {
-    throw new Error("props.duration must be a positive number of seconds");
-  }
-  if (props.mode !== "down" && props.mode !== "up") {
-    throw new Error(`props.mode must be "down" or "up"`);
-  }
-  if (props.label !== undefined && typeof props.label !== "string") {
-    throw new Error("props.label must be a string when present");
-  }
-  return {
-    duration: props.duration,
-    mode: props.mode,
-    ...(props.label === undefined ? {} : { label: props.label }),
-  };
-}
-
 export function TimerWidget({
   props,
   control,

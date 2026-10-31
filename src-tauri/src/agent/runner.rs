@@ -405,6 +405,9 @@ impl AgentRuntime {
                     audio_base_url: String::new(),
                     renderer: Arc::new(Mutex::new(None)),
                     bash: Arc::new(sandbox),
+                    // The headless script runtime: no AppHandle, so UI
+                    // ops degrade deterministically (js module docs).
+                    js: Arc::new(crate::js::Runtime::new_headless(data_dir.clone())),
                 }),
             },
             gate: Gate::new(),

@@ -14,8 +14,12 @@ failure: { "type": "notification", "text": "Tease session failed — no points t
 //
 // To use: copy this file to routines/ and the two hypnos/*.xml scripts
 // to hypnos/ (audio paths in bodies are not validated — a missing script
-// fails at run time with a clear message).
-await media.prefetch({ niche: "just-boobs", tags: "joi", count: 12 });
+// fails at run time with a clear message). The media widget fetches its
+// playlist when it mounts; a background prefetch pass warms the cache
+// ahead of time.
+import { show, wait, hide, log } from "tm:ui";
+import { play } from "tm:audio";
+
 show("bg", {
   type: "media",
   niche: "just-boobs",
@@ -28,7 +32,7 @@ show("bg", {
 
 // The beat meter follows the script's nominal position via `sync`, and
 // `mark` waits for the <mark name="finale"/> seam in the markup.
-const s = await audio.play("hypnos/deepening.xml");
+const s = await play("hypnos/deepening.xml");
 show("pace", { type: "beatmeter", bpm: 100, pattern: "X.x.x.x.", sync: s });
 show("clock", { type: "timer", mode: "up", label: "Elapsed" });
 await show("intro", {

@@ -22,53 +22,6 @@ export interface SliderWidgetProps {
 }
 
 /** Clamp into [min, max] and snap to the step grid, shedding float dust. */
-function snap(value: number, min: number, max: number, step: number): number {
-  const snapped = min + Math.round((value - min) / step) * step;
-  return Number(Math.min(max, Math.max(min, snapped)).toFixed(10));
-}
-
-export function validateSliderProps(
-  props: Record<string, unknown>,
-): SliderWidgetProps {
-  if (typeof props.min !== "number" || !Number.isFinite(props.min)) {
-    throw new Error("props.min must be a number");
-  }
-  if (typeof props.max !== "number" || !Number.isFinite(props.max)) {
-    throw new Error("props.max must be a number");
-  }
-  if (props.max < props.min) {
-    throw new Error(
-      `props.max (${props.max}) must be >= props.min (${props.min})`,
-    );
-  }
-  const step = props.step === undefined ? 1 : props.step;
-  if (typeof step !== "number" || !Number.isFinite(step) || step <= 0) {
-    throw new Error("props.step must be a positive number when present");
-  }
-  if (
-    props.initial !== undefined &&
-    (typeof props.initial !== "number" || !Number.isFinite(props.initial))
-  ) {
-    throw new Error("props.initial must be a number when present");
-  }
-  if (props.label !== undefined && typeof props.label !== "string") {
-    throw new Error("props.label must be a string when present");
-  }
-  // Normalized here so `w.state.value` and the rendered thumb agree
-  // from the start.
-  const initial =
-    props.initial === undefined
-      ? snap(props.min + (props.max - props.min) / 2, props.min, props.max, step)
-      : snap(props.initial, props.min, props.max, step);
-  return {
-    min: props.min,
-    max: props.max,
-    step,
-    initial,
-    ...(props.label === undefined ? {} : { label: props.label }),
-  };
-}
-
 export function SliderWidget({
   props,
   control,

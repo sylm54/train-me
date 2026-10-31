@@ -22,29 +22,6 @@ export interface InputWidgetProps {
   multiline?: boolean;
 }
 
-export function validateInputProps(
-  props: Record<string, unknown>,
-): InputWidgetProps {
-  if (typeof props.submit !== "string" || props.submit.length === 0) {
-    throw new Error("props.submit must be a non-empty string (button text)");
-  }
-  if (props.label !== undefined && typeof props.label !== "string") {
-    throw new Error("props.label must be a string when present");
-  }
-  if (props.placeholder !== undefined && typeof props.placeholder !== "string") {
-    throw new Error("props.placeholder must be a string when present");
-  }
-  if (props.multiline !== undefined && typeof props.multiline !== "boolean") {
-    throw new Error("props.multiline must be a boolean when present");
-  }
-  return {
-    submit: props.submit,
-    multiline: props.multiline ?? false,
-    ...(props.label === undefined ? {} : { label: props.label }),
-    ...(props.placeholder === undefined ? {} : { placeholder: props.placeholder }),
-  };
-}
-
 export function InputWidget({
   props,
   control,

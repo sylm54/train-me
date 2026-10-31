@@ -32,6 +32,9 @@ mod format;
 mod framework_updater;
 mod helper;
 mod inventory;
+// The script runtime (boa) — feature bodies as ES modules on per-run
+// worker threads (see src-tauri/src/js/).
+pub mod js;
 mod manifest;
 mod model_downloader;
 mod onboarding;
@@ -88,6 +91,9 @@ pub struct AppState {
     pub audio_base_url: String,
     pub renderer: Arc<Mutex<Option<audio_renderer::AudioRenderer>>>,
     pub bash: Arc<bash::BashSandbox>,
+    /// The script runtime: routine/task (later program/screen) bodies run
+    /// here, one worker thread per run context (`src-tauri/src/js/`).
+    pub js: Arc<js::Runtime>,
 }
 
 // ============================================================================
@@ -1957,6 +1963,20 @@ pub fn run() {
                 }
             };
 
+            let renderer = Arc::new(Mutex::new(None));
+            // The script runtime: attached mode (a webview renders the
+            // runs), sharing the app's renderer lock for manifest
+            // pipelines and the Tauri async runtime for ops.
+            let js = Arc::new(js::Runtime::new(js::ops::RuntimeEnv {
+                app: Some(app.handle().clone()),
+                data_dir: data_dir.clone(),
+                agent_dir: agent_dir.clone(),
+                state_dir: state_dir.clone(),
+                tracks_dir: tracks_dir.clone(),
+                model_dir: model_dir.clone(),
+                renderer: renderer.clone(),
+            }));
+
             app.manage(AppState {
                 data_dir,
                 agent_dir,
@@ -1965,8 +1985,9 @@ pub fn run() {
                 tracks_dir,
                 staging_dir,
                 audio_base_url,
-                renderer: Arc::new(Mutex::new(None)),
+                renderer,
                 bash: Arc::new(bash_sandbox),
+                js,
             });
 
             // First reconciliation pass in the background: materialize
@@ -2111,6 +2132,17 @@ pub fn run() {
             schedule::v2_purchase,
             schedule::v2_upcoming,
             prerender::v2_prerender,
+            // Script runtime: webview → Rust side of the event protocol
+            // (Rust → webview travels as tm-* events).
+            js::tm_attach_run,
+            js::tm_widget_event,
+            js::tm_widget_state,
+            js::tm_widget_done,
+            js::tm_audio_event,
+            js::tm_audio_control,
+            js::tm_widget_result,
+            js::tm_give_up,
+            js::tm_teardown_run,
             // Debug tooling (time machine, point grants) — inert stubs in
             // release builds (see debug_time.rs).
             debug_time::debug_tools_enabled,

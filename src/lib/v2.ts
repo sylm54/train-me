@@ -52,16 +52,15 @@ export interface TaskTemplate {
 
 // ── Engine results (schedule.rs / economy.rs) ─────────────────────────────
 
+/**
+ * The slim `v2_start_run` result: the run starts Rust-side (one worker
+ * thread in the js runtime); the body/vars never cross to the webview —
+ * the session view attaches through the `tm-*` event stream.
+ */
 export interface RunStart {
   run_id: string;
   title: string;
   kind: "routine" | "task";
-  routine: Routine | null;
-  task: TaskTemplate | null;
-  /** The raw JS body, run by the sandboxed script runtime. */
-  body: string;
-  /** Engine-computed run-context variables — the script's `vars` snapshot. */
-  vars: Record<string, string | number | boolean>;
 }
 
 export interface RunOutcome {

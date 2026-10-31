@@ -33,15 +33,6 @@ export interface LockWidgetProps {
   state: LockState;
 }
 
-export function validateLockProps(
-  props: Record<string, unknown>,
-): LockWidgetProps {
-  if (props.state !== "locked" && props.state !== "unlocked") {
-    throw new Error(`props.state must be "locked" or "unlocked"`);
-  }
-  return { state: props.state };
-}
-
 /** Mirrors src-tauri/src/chastity.rs `ChastityState`. */
 interface ChastityState {
   locked: boolean;

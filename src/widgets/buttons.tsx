@@ -17,24 +17,6 @@ export interface ButtonsWidgetProps {
   prompt?: string;
 }
 
-export function validateButtonsProps(
-  props: Record<string, unknown>,
-): ButtonsWidgetProps {
-  if (
-    !Array.isArray(props.items) ||
-    props.items.length === 0 ||
-    !props.items.every((item) => typeof item === "string")
-  ) {
-    throw new Error("props.items must be a non-empty array of strings");
-  }
-  if (props.prompt !== undefined && typeof props.prompt !== "string") {
-    throw new Error("props.prompt must be a string when present");
-  }
-  return props.prompt === undefined
-    ? { items: props.items }
-    : { items: props.items, prompt: props.prompt };
-}
-
 export function ButtonsWidget({
   props,
   control,

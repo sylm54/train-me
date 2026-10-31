@@ -25,35 +25,6 @@ export interface TierlistWidgetProps {
   prompt?: string;
 }
 
-export function validateTierlistProps(
-  props: Record<string, unknown>,
-): TierlistWidgetProps {
-  const stringArray = (key: "tiers" | "items") => {
-    const value = props[key];
-    if (
-      !Array.isArray(value) ||
-      value.length < 2 ||
-      !value.every((v) => typeof v === "string" && v.trim().length > 0)
-    ) {
-      throw new Error(
-        `props.${key} must be an array of at least two non-empty strings`,
-      );
-    }
-    if (new Set(value).size !== value.length) {
-      throw new Error(`props.${key} entries must be unique`);
-    }
-    return value as string[];
-  };
-  const tiers = stringArray("tiers");
-  const items = stringArray("items");
-  if (props.prompt !== undefined && typeof props.prompt !== "string") {
-    throw new Error("props.prompt must be a string when present");
-  }
-  return props.prompt === undefined
-    ? { tiers, items }
-    : { tiers, items, prompt: props.prompt };
-}
-
 export function TierlistWidget({
   props,
   control,

@@ -1,17 +1,16 @@
 /**
- * The Stage — the session's widget surface (FORMAT.md §3.3).
+ * The Stage — the session's widget surface.
  *
- * A 6-column × 6-row CSS grid filling the session area below the
- * runner header. Every widget is one grid item placed by its `area`
- * prop: a preset rectangle, an explicit `{ col, row, cols, rows }`, or
- * `"full"` for the whole grid. Areas may overlap freely — stacking is
- * the point — and `z` (default 0) becomes the item's z-index, so a
- * media background at `{ area: "full", z: -1 }` covers the whole grid
- * behind everything.
+ * A dumb renderer now: it subscribes to the run's `RunRenderer` store
+ * (fed by `tm-widget-op` events / `tm_attach_run`) and renders the
+ * validated records in creation order. Widget components report back
+ * through the `tm_widget_*` invokes (their `WidgetControl`), and a
+ * crashing widget is still caught per-item so one bad card can never
+ * blank the session.
  *
- * The Stage subscribes to the run's WidgetStore; widgets the script
- * `show`s appear (and `set` patches re-render) live. A crashing widget
- * is caught per-item so one bad card can never blank the session.
+ * Placement keeps the 6×6 grid the existing widget types were authored
+ * against (`area` presets/rects + `z`); the flow-layout Stage lands with
+ * the layout work area.
  */
 
 import {
@@ -21,7 +20,10 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { cn } from "@/lib/utils";
+import { getRunAudio } from "@/lib/runtime/scriptHandle";
+import { getRunRenderer, type RunRenderer, type WidgetRecord } from "@/lib/runtime/runRenderer";
 import {
   getWidgetType,
   type Area,
@@ -29,7 +31,6 @@ import {
   type AreaRect,
   type WidgetControl,
 } from "@/widgets/registry";
-import type { WidgetRecord, WidgetStore } from "@/widgets/store";
 
 /** Preset rectangles on the 6×6 grid (col/row are 1-based lines). */
 const AREA_PRESET_RECTS: Record<AreaPreset, Required<AreaRect>> = {
@@ -67,23 +68,24 @@ function placementStyle(record: WidgetRecord): CSSProperties {
 }
 
 interface StageProps {
-  /** The running script's widget store, or null before it starts. */
-  store: WidgetStore | null;
+  /** The run to render (`null` before it starts). */
+  runId: string | null;
   className?: string;
 }
 
 const noopSubscribe = () => () => undefined;
 
-export function Stage({ store, className }: StageProps) {
+export function Stage({ runId, className }: StageProps) {
+  const renderer = useMemo(() => (runId ? getRunRenderer(runId) : null), [runId]);
   useSyncExternalStore(
-    store?.subscribe ?? noopSubscribe,
-    store?.getVersion ?? (() => 0),
+    renderer?.subscribe ?? noopSubscribe,
+    renderer?.getVersion ?? (() => 0),
   );
-  const records = store?.getAll() ?? [];
+  const records = renderer?.getAll() ?? [];
 
   return (
     <div className={cn("relative min-h-0 min-w-0", className)}>
-      {records.length === 0 ? (
+      {records.length === 0 || !renderer ? (
         <div className="absolute inset-0 grid place-items-center rounded-xl border border-dashed border-[var(--color-border)]">
           <span className="text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
             Stage
@@ -91,11 +93,9 @@ export function Stage({ store, className }: StageProps) {
         </div>
       ) : (
         <div className="grid h-full" style={GRID_TRACKS}>
-          {records.map((record) =>
-            record.visible ? (
-              <WidgetFrame key={record.id} record={record} store={store!} />
-            ) : null,
-          )}
+          {records.map((record) => (
+            <WidgetFrame key={record.id} record={record} renderer={renderer} />
+          ))}
         </div>
       )}
     </div>
@@ -104,23 +104,43 @@ export function Stage({ store, className }: StageProps) {
 
 function WidgetFrame({
   record,
-  store,
+  renderer,
 }: {
   record: WidgetRecord;
-  store: WidgetStore;
+  renderer: RunRenderer;
 }) {
+  const runId = renderer.runId;
   const widgetType = getWidgetType(record.type);
   // Stable for the widget's lifetime, so component effects keyed on
   // `control` (like text's complete-on-mount) fire exactly once.
   const control = useMemo<WidgetControl>(
     () => ({
       id: record.id,
-      setState: (patch) => store.updateState(record.id, patch),
-      complete: (value) => store.complete(record.id, value),
-      emit: (name, payload) => store.emitEvent(record.id, name, payload),
-      observeAudio: (id, cb) => store.observeAudio(id, cb),
+      setState: (patch) => {
+        void invoke("tm_widget_state", {
+          runId,
+          widgetId: record.id,
+          state: patch,
+        }).catch(() => undefined);
+      },
+      complete: (value) => {
+        void invoke("tm_widget_done", {
+          runId,
+          widgetId: record.id,
+          value: value ?? null,
+        }).catch(() => undefined);
+      },
+      emit: (name, payload) => {
+        void invoke("tm_widget_event", {
+          runId,
+          widgetId: record.id,
+          event: name,
+          payload: payload ?? null,
+        }).catch(() => undefined);
+      },
+      observeAudio: (id, cb) => getRunAudio(runId).observe(id, cb),
     }),
-    [store, record.id],
+    [runId, record.id],
   );
   const Widget = widgetType?.component;
 
@@ -128,7 +148,7 @@ function WidgetFrame({
     <div className="relative min-h-0 min-w-0" style={placementStyle(record)}>
       {Widget ? (
         <WidgetErrorBoundary id={record.id}>
-          <Widget props={record.props} control={control} />
+          <Widget props={record.props as never} control={control} />
         </WidgetErrorBoundary>
       ) : (
         <div className="grid h-full place-items-center rounded-xl border border-[var(--color-danger)] p-3 text-xs text-[var(--color-danger)]">

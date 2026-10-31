@@ -29,5 +29,23 @@ fn main() {
         std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("pocket_tts_configs.rs");
     std::fs::write(out_path, out).unwrap();
 
+    // The app's embedded manifest (tauri_build) declares the Common-
+    // Controls v6 side-by-side dependency; TEST binaries get no manifest
+    // of their own. Anything that retains tao/muda dialog code (the js
+    // runtime tests root the js module, which roots the Tauri command
+    // machinery) then imports `TaskDialogIndirect` — which only exists
+    // in comctl32 v6 — and the whole test exe dies at load with
+    // STATUS_ENTRYPOINT_NOT_FOUND (the same Windows import-table failure
+    // mode schedule.rs documents for the notification plugin). Declaring
+    // the dependency on the linker line gives every linked target (the
+    // app included — identical declaration to a stock Win32 app) a
+    // manifest entry that resolves comctl32 v6.
+    println!(
+        "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
+         name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+         publicKeyToken='6595b64144ccf1df' language='*' \
+         processorArchitecture='*'"
+    );
+
     tauri_build::build()
 }

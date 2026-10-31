@@ -16,20 +16,6 @@ export interface TextWidgetProps {
   title?: string;
 }
 
-export function validateTextProps(
-  props: Record<string, unknown>,
-): TextWidgetProps {
-  if (typeof props.text !== "string") {
-    throw new Error("props.text must be a string (markdown)");
-  }
-  if (props.title !== undefined && typeof props.title !== "string") {
-    throw new Error("props.title must be a string when present");
-  }
-  return props.title === undefined
-    ? { text: props.text }
-    : { text: props.text, title: props.title };
-}
-
 export function TextWidget({ props, control }: WidgetComponentProps<TextWidgetProps>) {
   useEffect(() => {
     control.complete(true);

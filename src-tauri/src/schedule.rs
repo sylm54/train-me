@@ -93,6 +93,13 @@ pub fn ensure_schema(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Test-only eager variant of [`open`] (js runtime tests drive the
+/// engine settle path directly).
+#[cfg(test)]
+pub(crate) fn test_open(db_path: &Path) -> Connection {
+    open(db_path).expect("open engine db")
+}
+
 fn open(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(3))
@@ -1093,6 +1100,19 @@ pub struct RunStart {
     /// Engine-computed run-context variables handed to the JS runtime as
     /// its `vars` object (weekday, hour, points, streak, done, …).
     pub vars: serde_json::Map<String, serde_json::Value>,
+    /// 1-based file line of the body's first line (runtime error-line
+    /// remap — see `format::js_body_first_line`).
+    pub body_first_line: usize,
+}
+
+/// The slim `v2_start_run` result: the body/vars no longer cross to the
+/// webview (the run starts Rust-side); the session view attaches via
+/// events.
+#[derive(Serialize)]
+pub struct RunStartView {
+    pub run_id: String,
+    pub title: String,
+    pub kind: String,
 }
 
 fn parse_errors(diags: &[format::Diag]) -> Option<String> {
@@ -1113,15 +1133,40 @@ pub async fn v2_start_run(
     kind: String,
     ref_id: String,
     occurrence: Option<String>,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<RunStart, String> {
+) -> Result<RunStartView, String> {
     let agent_dir = state.agent_dir.clone();
     let state_dir = state.state_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let entry_path = format!("/{}", ref_id.replace('\\', "/").trim_start_matches('/'));
+    let run = tauri::async_runtime::spawn_blocking(move || {
         start_run_inner(&agent_dir, &state_dir, &kind, &ref_id, occurrence.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    // The body/vars never cross to the webview: the run context starts
+    // Rust-side (one worker thread; a still-live run_id reattaches).
+    state.js.start(crate::js::StartSpec {
+        kind: if run.kind == "task" {
+            crate::js::ops::RunKind::Task
+        } else {
+            crate::js::ops::RunKind::Routine
+        },
+        run_id: run.run_id.clone(),
+        title: run.title.clone(),
+        body: run.body,
+        entry_path,
+        vars: run.vars,
+        mode: crate::js::ops::RunMode::Attached(app),
+        body_first_line: run.body_first_line,
+    })?;
+
+    Ok(RunStartView {
+        run_id: run.run_id,
+        title: run.title,
+        kind: run.kind,
+    })
 }
 
 /// Core of `v2_start_run`, split out so tests can drive it without a
@@ -1159,6 +1204,7 @@ fn start_run_inner(
         }
         let task = task.ok_or("task parse failed")?;
         let vars = build_run_context(&sched, &econ, state_dir, Some(("task", template.as_str())));
+        let body_first_line = body_first_line_of(&content);
         return Ok(RunStart {
             run_id: ref_id.to_string(),
             title,
@@ -1167,6 +1213,7 @@ fn start_run_inner(
             body: task.body.clone(),
             task: Some(task),
             vars,
+            body_first_line,
         });
     }
 
@@ -1195,6 +1242,7 @@ fn start_run_inner(
             routine: Some(routine),
             task: None,
             vars,
+            body_first_line: body_first_line_of(&content),
         });
     }
 
@@ -1304,7 +1352,18 @@ fn start_run_inner(
         routine: Some(routine),
         task: None,
         vars,
+        body_first_line: body_first_line_of(&content),
     })
+}
+
+/// 1-based file line of the body's first line, recomputed from the
+/// container's front matter (the runtime remaps boa's module-relative
+/// error lines with it).
+fn body_first_line_of(content: &str) -> usize {
+    match format::split_js_frontmatter(content) {
+        format::JsFrontmatter::Block { fm, .. } => format::js_body_first_line(&fm),
+        _ => 3,
+    }
 }
 
 /// Run-context variables for playback outside a session: `ref_id` absent
@@ -1375,7 +1434,7 @@ pub async fn v2_finish_run(
 /// finish arriving after reconcile lapsed the run (or after the window
 /// ended but before the next reconcile) can never fire the success
 /// actions on top of the failure side.
-fn finish_run_inner(
+pub fn finish_run_inner(
     agent_dir: &Path,
     state_dir: &Path,
     app: Option<&tauri::AppHandle>,
@@ -1468,56 +1527,67 @@ pub async fn v2_fail_run(
     let agent_dir = state.agent_dir.clone();
     let state_dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let sched = open(&state_dir.join("schedule.db"))?;
-        let econ = open(&state_dir.join("economy.db"))?;
-        let now = utc_now();
-
-        // Task instance give-up.
-        if let Some((_, template)) = as_task_instance(&sched, &run_id) {
-            sched.execute(
-                "UPDATE task_instances SET status = 'failed' WHERE iid = ?1",
-                [&run_id],
-            ).map_err(|e| e.to_string())?;
-            let full = crate::bash::resolve_under(&agent_dir, &format::template_to_path(&template))?;
-            let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
-            let (task, _) = format::parse_task(&content);
-            let actions = task.map(|t| t.failure).unwrap_or_default();
-            let lines = if economy::exemption_active(&econ, "tasks").unwrap_or(false) {
-                vec!["give-up recorded (exempt — no failure fired)".into()]
-            } else {
-                execute_actions(&econ, &sched, Some(&app), &agent_dir, &actions, &format!("{run_id}:failure"))
-            };
-            log_activity(&agent_dir, "task", "quit", &run_id);
-            return Ok(RunOutcome {
-                lines,
-                balance: economy::balance(&econ)?,
-            });
-        }
-
-        let container: String = sched
-            .query_row("SELECT container FROM occurrences WHERE id = ?1", [&run_id], |r| r.get(0))
-            .map_err(|_| format!("unknown run `{run_id}`"))?;
-        sched.execute(
-            "UPDATE occurrences SET status = 'failed', resolved = ?2 WHERE id = ?1",
-            rusqlite::params![run_id, ts(now)],
-        ).map_err(|e| e.to_string())?;
-        let full = crate::bash::resolve_under(&agent_dir, &container)?;
-        let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
-        let (routine, _) = format::parse_routine(&content);
-        let actions = routine.map(|r| r.failure).unwrap_or_default();
-        let lines = if economy::exemption_active(&econ, "routines").unwrap_or(false) {
-            vec!["give-up recorded (exempt — no failure fired)".into()]
-        } else {
-            execute_actions(&econ, &sched, Some(&app), &agent_dir, &actions, &format!("{run_id}:failure"))
-        };
-        log_activity(&agent_dir, "routine", "quit", &container);
-        Ok(RunOutcome {
-            lines,
-            balance: economy::balance(&econ)?,
-        })
+        fail_run_inner(&agent_dir, &state_dir, Some(&app), &run_id)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Core of `v2_fail_run`, split out so the js runtime's worker (and the
+/// give-up command) can drive the failure path without a Tauri command.
+pub fn fail_run_inner(
+    agent_dir: &Path,
+    state_dir: &Path,
+    app: Option<&tauri::AppHandle>,
+    run_id: &str,
+) -> Result<RunOutcome, String> {
+    let sched = open(&state_dir.join("schedule.db"))?;
+    let econ = open(&state_dir.join("economy.db"))?;
+    let now = utc_now();
+
+    // Task instance give-up.
+    if let Some((_, template)) = as_task_instance(&sched, run_id) {
+        sched.execute(
+            "UPDATE task_instances SET status = 'failed' WHERE iid = ?1",
+            [run_id],
+        ).map_err(|e| e.to_string())?;
+        let full = crate::bash::resolve_under(agent_dir, &format::template_to_path(&template))?;
+        let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
+        let (task, _) = format::parse_task(&content);
+        let actions = task.map(|t| t.failure).unwrap_or_default();
+        let lines = if economy::exemption_active(&econ, "tasks").unwrap_or(false) {
+            vec!["give-up recorded (exempt — no failure fired)".into()]
+        } else {
+            execute_actions(&econ, &sched, app, agent_dir, &actions, &format!("{run_id}:failure"))
+        };
+        log_activity(agent_dir, "task", "quit", run_id);
+        return Ok(RunOutcome {
+            lines,
+            balance: economy::balance(&econ)?,
+        });
+    }
+
+    let container: String = sched
+        .query_row("SELECT container FROM occurrences WHERE id = ?1", [run_id], |r| r.get(0))
+        .map_err(|_| format!("unknown run `{run_id}`"))?;
+    sched.execute(
+        "UPDATE occurrences SET status = 'failed', resolved = ?2 WHERE id = ?1",
+        rusqlite::params![run_id, ts(now)],
+    ).map_err(|e| e.to_string())?;
+    let full = crate::bash::resolve_under(agent_dir, &container)?;
+    let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
+    let (routine, _) = format::parse_routine(&content);
+    let actions = routine.map(|r| r.failure).unwrap_or_default();
+    let lines = if economy::exemption_active(&econ, "routines").unwrap_or(false) {
+        vec!["give-up recorded (exempt — no failure fired)".into()]
+    } else {
+        execute_actions(&econ, &sched, app, agent_dir, &actions, &format!("{run_id}:failure"))
+    };
+    log_activity(agent_dir, "routine", "quit", &container);
+    Ok(RunOutcome {
+        lines,
+        balance: economy::balance(&econ)?,
+    })
 }
 
 /// If `run_id` names a task instance, return `(iid, template)`.

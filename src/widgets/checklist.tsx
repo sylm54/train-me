@@ -19,24 +19,6 @@ export interface ChecklistWidgetProps {
   title?: string;
 }
 
-export function validateChecklistProps(
-  props: Record<string, unknown>,
-): ChecklistWidgetProps {
-  if (
-    !Array.isArray(props.items) ||
-    props.items.length === 0 ||
-    !props.items.every((item) => typeof item === "string")
-  ) {
-    throw new Error("props.items must be a non-empty array of strings");
-  }
-  if (props.title !== undefined && typeof props.title !== "string") {
-    throw new Error("props.title must be a string when present");
-  }
-  return props.title === undefined
-    ? { items: props.items }
-    : { items: props.items, title: props.title };
-}
-
 /** Checked labels so far, in `items` order. */
 function checkedLabels(items: string[], checked: boolean[]): string[] {
   return items.filter((_, i) => checked[i]);

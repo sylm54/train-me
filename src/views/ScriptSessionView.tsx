@@ -1,35 +1,32 @@
 /**
- * v3 scripted session runner (FORMAT.md).
+ * The scripted session runner.
  *
- * Runs a routine/task's JS body in the sandboxed runtime
- * (`lib/runtime`) and maps its outcome onto the engine: the script
- * resolving finishes the run (success actions fire); a thrown error or
- * `fail()` fails it (failure actions fire, the reason is logged under
- * the `session` feature and shown on the outcome screen); give up
- * tears the sandbox down — every pending RPC rejects — and honestly
- * fails the run. The engine still owns occurrence claiming, limits,
- * cooldowns, actions, and points; this view only drives the script and
- * renders the outcome.
+ * The run lives in Rust now: `v2_start_run` starts the run context
+ * (the body/vars never cross to the webview), the Stage renders the
+ * run's widgets off the event stream, and `tm-run-settled` carries the
+ * outcome (with the fired action lines + balance). Give up tears the
+ * context down AND honestly fails the run (`tm_give_up`); navigating
+ * away tears it down without touching the engine (the occurrence stays
+ * resumable). The engine still owns occurrence claiming, limits,
+ * cooldowns, actions, and points — this view only renders and reports.
  */
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Pause, Play, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { logActivity } from "@/lib/activity";
-import { startScript, type ScriptHandle } from "@/lib/runtime/routineRuntime";
-import type { SessionAudio } from "@/lib/runtime/scriptHandle";
-import { displayPct, useRenderStore } from "@/lib/renderRegistry";
 import {
-  failRun,
-  finishRun,
-  startRun,
-  type RunOutcome,
-  type SessionRequest,
-} from "@/lib/v2";
+  getRunRenderer,
+  onRunSettled,
+  releaseRunRenderer,
+  type RunSettledEvent,
+} from "@/lib/runtime/runRenderer";
+import { getRunAudio, releaseRunAudio } from "@/lib/runtime/scriptHandle";
+import { displayPct, useRenderStore } from "@/lib/renderRegistry";
+import { startRun, type SessionRequest } from "@/lib/v2";
 import type { View } from "@/lib/views";
 import { Stage } from "@/widgets/stage";
-import type { WidgetStore } from "@/widgets/store";
 
 interface Props {
   request: SessionRequest | null;
@@ -40,88 +37,43 @@ type Phase =
   | { stage: "loading" }
   | { stage: "error"; message: string }
   | { stage: "running"; runId: string; title: string }
-  | { stage: "outcome"; outcome: RunOutcome; failed: boolean; reason: string | null };
+  | { stage: "outcome"; outcome: RunSettledEvent; failed: boolean; reason: string | null };
 
 export function ScriptSessionView({ request, navigate }: Props) {
   const [phase, setPhase] = useState<Phase>({ stage: "loading" });
-  /** The live sandbox's widget store — what the Stage renders. Set as
-   * soon as the script starts, before the first `show` can arrive. */
-  const [stageStore, setStageStore] = useState<WidgetStore | null>(null);
-  /** The live sandbox's audio — what the mini-player strip renders. */
-  const [sessionAudio, setSessionAudio] = useState<SessionAudio | null>(null);
-  /** The live sandbox, if any — torn down on unmount, outcome, or give-up. */
-  const handleRef = useRef<ScriptHandle | null>(null);
+  /** Guards double-settles (give-up races the run's own settle event). */
+  const settledRef = useRef<string | null>(null);
 
-  // Forced REC indicator input: any live voice widget whose `recording`
-  // state flag is set (the flag is pushed by the widget itself; the
-  // store bumps its version on every state push). App chrome — the
-  // script cannot turn the dot on or off.
-  useSyncExternalStore(
-    stageStore?.subscribe ?? noopSubscribe,
-    stageStore?.getVersion ?? getZero,
-    stageStore?.getVersion ?? getZero,
-  );
-  const voiceRecording =
-    stageStore?.getAll().some(
-      (w) => w.type === "voice" && w.state.recording === true,
-    ) ?? false;
-
-  const completeRun = useCallback(async (runId: string) => {
-    handleRef.current?.teardown();
-    handleRef.current = null;
-    setStageStore(null);
-    setSessionAudio(null);
-    try {
-      const outcome = await finishRun(runId);
-      setPhase({ stage: "outcome", outcome, failed: false, reason: null });
-    } catch (e) {
-      setPhase({ stage: "error", message: String(e) });
-    }
-  }, []);
-
-  const failWithReason = useCallback(async (runId: string, reason: string) => {
-    handleRef.current?.teardown();
-    handleRef.current = null;
-    setStageStore(null);
-    setSessionAudio(null);
-    void logActivity("session", "fail", reason);
-    try {
-      const outcome = await failRun(runId);
-      setPhase({ stage: "outcome", outcome, failed: true, reason });
-    } catch (e) {
-      setPhase({ stage: "error", message: String(e) });
-    }
+  const showOutcome = useCallback((e: RunSettledEvent) => {
+    if (settledRef.current === e.run_id) return;
+    settledRef.current = e.run_id;
+    releaseRunRenderer(e.run_id);
+    releaseRunAudio(e.run_id);
+    setPhase({
+      stage: "outcome",
+      outcome: e,
+      failed: !e.ok,
+      reason: e.ok ? null : e.reason ?? "run failed",
+    });
   }, []);
 
   useEffect(() => {
     if (!request) return;
     let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    settledRef.current = null;
     setPhase({ stage: "loading" });
-    setStageStore(null);
-    setSessionAudio(null);
 
     startRun(request.kind, request.ref, request.occurrence)
       .then(async (run) => {
-        if (cancelled) return;
-        setPhase({ stage: "running", runId: run.run_id, title: run.title });
-        const handle = await startScript({
-          body: run.body,
-          vars: run.vars,
-          title: run.title,
-        });
         if (cancelled) {
-          handle.teardown();
+          // Nobody is watching anymore — tear the context down (the
+          // occurrence stays resumable; nothing recorded).
+          void invoke("tm_teardown_run", { runId: run.run_id }).catch(() => undefined);
           return;
         }
-        handleRef.current = handle;
-        setStageStore(handle.widgets);
-        setSessionAudio(handle.audio);
-        handle.result.then(
-          (res) => (res.ok ? completeRun(run.run_id) : failWithReason(run.run_id, res.reason)),
-          // `result` never rejects today (teardown leaves it pending);
-          // guard anyway so a rejection can never go unhandled.
-          () => undefined,
-        );
+        setPhase({ stage: "running", runId: run.run_id, title: run.title });
+        unlisten = await onRunSettled(run.run_id, showOutcome);
       })
       .catch((e) => {
         if (!cancelled) setPhase({ stage: "error", message: String(e) });
@@ -129,17 +81,15 @@ export function ScriptSessionView({ request, navigate }: Props) {
 
     return () => {
       cancelled = true;
-      handleRef.current?.teardown();
-      handleRef.current = null;
-      setStageStore(null);
-      setSessionAudio(null);
+      unlisten?.();
     };
-  }, [request, completeRun, failWithReason]);
+  }, [request, showOutcome]);
 
   // Best-effort screen wake lock while a session runs so `wait` and
   // timeframe enforcement don't fight a blanking screen.
+  const running = phase.stage === "running" ? phase.runId : null;
   useEffect(() => {
-    if (phase.stage !== "running") return;
+    if (!running) return;
     let sentinel: { release?: () => Promise<void> } | null = null;
     const nav = navigator as Navigator & {
       wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
@@ -152,8 +102,16 @@ export function ScriptSessionView({ request, navigate }: Props) {
       .catch(() => undefined);
     return () => {
       void sentinel?.release?.().catch(() => undefined);
+      // Navigating away mid-run: teardown without an engine fail (the
+      // run stays resumable — the same contract as closing the old
+      // sandbox).
+      if (settledRef.current === null) {
+        void invoke("tm_teardown_run", { runId: running }).catch(() => undefined);
+      }
+      releaseRunRenderer(running);
+      releaseRunAudio(running);
     };
-  }, [phase.stage]);
+  }, [running]);
 
   if (!request) {
     return (
@@ -175,6 +133,8 @@ export function ScriptSessionView({ request, navigate }: Props) {
   }
   if (phase.stage === "outcome") {
     const { outcome, failed, reason } = phase;
+    const lines = outcome.lines ?? [];
+    const balance = outcome.balance;
     return (
       <div className="flex-1 overflow-y-auto p-6 max-w-lg mx-auto space-y-4">
         <h1 className="text-xl font-bold">{failed ? "Run failed" : "Run complete"}</h1>
@@ -184,12 +144,14 @@ export function ScriptSessionView({ request, navigate }: Props) {
           </div>
         )}
         <div className="rounded-lg border border-[var(--color-border)] p-4 space-y-1 text-sm">
-          {outcome.lines.length === 0 && <div className="text-muted-foreground">No actions fired.</div>}
-          {outcome.lines.map((line, i) => (
+          {lines.length === 0 && <div className="text-muted-foreground">No actions fired.</div>}
+          {lines.map((line, i) => (
             <div key={i}>{line}</div>
           ))}
         </div>
-        <div className="text-sm text-muted-foreground">Points balance: {outcome.balance}</div>
+        {typeof balance === "number" && (
+          <div className="text-sm text-muted-foreground">Points balance: {balance}</div>
+        )}
         <Button onClick={() => navigate("today")}>
           <ArrowLeft className="size-4" /> Back to Today
         </Button>
@@ -199,47 +161,79 @@ export function ScriptSessionView({ request, navigate }: Props) {
 
   const giveUp = async () => {
     if (!window.confirm("Give up this run? The failure actions will fire.")) return;
-    // Tear the sandbox down first: every pending RPC (a stuck `wait`
-    // included) rejects, then the engine honestly fails the run.
-    handleRef.current?.teardown();
-    handleRef.current = null;
-    setStageStore(null);
-    setSessionAudio(null);
-    await failWithReason(phase.runId, "gave up");
+    // Teardown + honest engine fail, Rust-side. The settle event (or the
+    // command's own result) drives the outcome screen.
+    try {
+      const outcome = await invoke<{ lines: string[]; balance: number }>("tm_give_up", {
+        runId: phase.runId,
+      });
+      showOutcome({
+        run_id: phase.runId,
+        ok: false,
+        reason: "gave up",
+        lines: outcome.lines,
+        balance: outcome.balance,
+      });
+    } catch (e) {
+      setPhase({ stage: "error", message: String(e) });
+    }
   };
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
-      <div className="max-w-2xl w-full mx-auto px-4 pt-6 pb-2 flex items-center justify-between gap-4">
-        <div className="flex min-w-0 items-center gap-3">
-          <h1 className="truncate text-lg font-bold">{phase.title}</h1>
-          {voiceRecording && (
-            <span
-              className="flex shrink-0 items-center gap-1.5 text-xs font-semibold text-[var(--color-danger)]"
-              aria-live="polite"
-            >
-              <span className="relative flex size-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--color-danger)] opacity-75" />
-                <span className="relative inline-flex size-2 rounded-full bg-[var(--color-danger)]" />
-              </span>
-              REC
-            </span>
-          )}
-        </div>
-        <Button
-          variant="ghost"
-          className="shrink-0 text-[var(--color-danger)]"
-          onClick={() => void giveUp()}
-        >
-          Give up
-        </Button>
-      </div>
+      <RunHeader runId={phase.runId} title={phase.title} onGiveUp={() => void giveUp()} />
 
       {/* The stage: widgets the script shows render here, live. */}
-      <Stage store={stageStore} className="mx-auto w-full flex-1 min-h-48 px-4 pb-6" />
+      <Stage runId={phase.runId} className="mx-auto w-full flex-1 min-h-48 px-4 pb-6" />
 
       {/* Session audio chrome: one row per preparing/audible script. */}
-      <AudioStrip audio={sessionAudio} />
+      <AudioStrip runId={phase.runId} />
+    </div>
+  );
+}
+
+// ── Header ──────────────────────────────────────────────────────────────────
+
+function RunHeader({
+  runId,
+  title,
+  onGiveUp,
+}: {
+  runId: string;
+  title: string;
+  onGiveUp: () => void;
+}) {
+  const renderer = getRunRenderer(runId);
+  useSyncExternalStore(renderer.subscribe, renderer.getVersion, renderer.getVersion);
+  // Forced REC indicator: any live voice widget whose `recording` state
+  // flag is set (pushed by the widget; app chrome — the script cannot
+  // turn the dot on or off).
+  const voiceRecording = renderer.voiceRecording();
+
+  return (
+    <div className="max-w-2xl w-full mx-auto px-4 pt-6 pb-2 flex items-center justify-between gap-4">
+      <div className="flex min-w-0 items-center gap-3">
+        <h1 className="truncate text-lg font-bold">{title}</h1>
+        {voiceRecording && (
+          <span
+            className="flex shrink-0 items-center gap-1.5 text-xs font-semibold text-[var(--color-danger)]"
+            aria-live="polite"
+          >
+            <span className="relative flex size-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--color-danger)] opacity-75" />
+              <span className="relative inline-flex size-2 rounded-full bg-[var(--color-danger)]" />
+            </span>
+            REC
+          </span>
+        )}
+      </div>
+      <Button
+        variant="ghost"
+        className="shrink-0 text-[var(--color-danger)]"
+        onClick={onGiveUp}
+      >
+        Give up
+      </Button>
     </div>
   );
 }
@@ -247,8 +241,6 @@ export function ScriptSessionView({ request, navigate }: Props) {
 // ── Audio chrome ────────────────────────────────────────────────────────────
 
 const EMPTY_ROWS: readonly never[] = [];
-const noopSubscribe = () => () => undefined;
-const getZero = () => 0;
 
 const basename = (p: string): string => p.split("/").pop() ?? p;
 
@@ -264,16 +256,18 @@ function secsClock(secs: number): string {
 
 /**
  * The mini-player strip: a render-progress pill per script being
- * prepared (fed by the app-wide render registry) and, once audible, a
- * row with title, position/duration, and pause/resume/stop. Rows come
- * from the run's SessionAudio; the script's own handles drive them —
- * these buttons are the same ops.
+ * prepared (fed by the app-wide render registry — renders happen
+ * Rust-side but report through the same events) and, once audible, a
+ * row with title, position/duration, and pause/resume/stop. The buttons
+ * route through Rust (`tm_audio_control`) so the script's own
+ * `end`/waiter promises settle exactly like its methods.
  */
-function AudioStrip({ audio }: { audio: SessionAudio | null }) {
+function AudioStrip({ runId }: { runId: string }) {
+  const audio = getRunAudio(runId);
   const rows = useSyncExternalStore(
-    audio?.subscribe ?? noopSubscribe,
-    audio?.getRows ?? (() => EMPTY_ROWS),
-    audio?.getRows ?? (() => EMPTY_ROWS),
+    audio.subscribe,
+    audio.getRows,
+    () => EMPTY_ROWS,
   );
   const renders = useRenderStore();
   if (rows.length === 0) return null;
@@ -310,7 +304,7 @@ function AudioStrip({ audio }: { audio: SessionAudio | null }) {
                   variant="ghost"
                   size="icon-xs"
                   aria-label="Pause audio"
-                  onClick={() => audio?.control(row.id, "pause")}
+                  onClick={() => audio.control(row.id, "pause")}
                 >
                   <Pause className="size-3.5" />
                 </Button>
@@ -319,7 +313,7 @@ function AudioStrip({ audio }: { audio: SessionAudio | null }) {
                   variant="ghost"
                   size="icon-xs"
                   aria-label="Resume audio"
-                  onClick={() => audio?.control(row.id, "resume")}
+                  onClick={() => audio.control(row.id, "resume")}
                 >
                   <Play className="size-3.5" />
                 </Button>
@@ -328,7 +322,7 @@ function AudioStrip({ audio }: { audio: SessionAudio | null }) {
                 variant="ghost"
                 size="icon-xs"
                 aria-label="Stop audio"
-                onClick={() => audio?.control(row.id, "stop")}
+                onClick={() => audio.control(row.id, "stop")}
               >
                 <Square className="size-3" />
               </Button>

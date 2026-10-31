@@ -5,10 +5,14 @@ timeframe: 45m
 success: { "type": "points", "delta": 15 }
 failure: [{ "type": "task", "template": "punishment-light" }, { "type": "agent", "message": "Morning drill failed or lapsed" }]
 ---*/
-// The body is plain orchestration JS, run in a sandboxed runtime with the
-// tm API (wait / show / hide / audio / log / notify / fail — see
-// docs/internal/runtime-api.md). Engine state (streak, done, points, ...)
-// arrives as the read-only `vars` snapshot.
+// The body is a plain ES module run in a sandboxed runtime with the tm:
+// module API (tm:ui / tm:audio / tm:data — see docs/internal/tm.d.ts).
+// Engine state (streak, done, points, ...) arrives as the read-only
+// `vars` snapshot from tm:data.
+
+import { show, wait, log } from "tm:ui";
+import { play } from "tm:audio";
+import { vars } from "tm:data";
 
 await show("intro", {
   type: "text",
@@ -21,7 +25,7 @@ await wait(10);
 
 // Prerendered TTS script. The <mark>/<zone> seams in its markup become
 // sync points: here we pause the drill at the script's halfway line.
-const warmUp = await audio.play("hypnos/warm-up.xml");
+const warmUp = await play("hypnos/warm-up.xml");
 await warmUp.mark("halfway");
 await show("mid", {
   type: "text",

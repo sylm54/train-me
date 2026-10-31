@@ -52,15 +52,6 @@ import {
 
 // ── Props ───────────────────────────────────────────────────────────────────
 
-const ALL_ANALYZERS = [
-  "pitch",
-  "resonance",
-  "intonation",
-  "weight",
-  "loudness",
-  "genderspace",
-] as const;
-
 export interface VoiceWidgetProps {
   analyzers: string[];
   minHz?: number;
@@ -76,115 +67,7 @@ export interface VoiceWidgetProps {
 
 /** Resolve the analyzer list: absent → all six; unknown ids are author
  * errors (a silently dropped id would change what is being graded). */
-function analyzersOf(raw: unknown): string[] {
-  if (raw === undefined) return [...ALL_ANALYZERS];
-  let list: string[];
-  if (typeof raw === "string") {
-    list = raw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  } else if (Array.isArray(raw)) {
-    list = raw.filter((s): s is string => typeof s === "string");
-  } else {
-    throw new Error(
-      `props.analyzers must be an array or a comma string (${ALL_ANALYZERS.join(", ")})`,
-    );
-  }
-  const unknown = list.filter((id) => !TRACKERS[id]);
-  if (unknown.length > 0) {
-    throw new Error(
-      `props.analyzers has unknown tracker "${unknown[0]}" (known: ${ALL_ANALYZERS.join(", ")})`,
-    );
-  }
-  if (list.length === 0) {
-    throw new Error(
-      `props.analyzers must name at least one tracker (${ALL_ANALYZERS.join(", ")})`,
-    );
-  }
-  return list;
-}
-
 /** `"90s"` / `"5m"` / `"1h"` / `"2d"` → seconds (the old grammar). */
-function parseDurationSecs(raw: unknown, what: string): number {
-  if (typeof raw === "number") return raw;
-  if (typeof raw === "string") {
-    const m = raw.trim().match(/^(\d+(?:\.\d+)?)([smhd])$/);
-    if (m) {
-      const n = Number(m[1]);
-      return n * (m[2] === "s" ? 1 : m[2] === "m" ? 60 : m[2] === "h" ? 3600 : 86400);
-    }
-  }
-  throw new Error(`${what} must be seconds (number) or like "90s"/"5m"`);
-}
-
-function positiveNum(raw: unknown, what: string): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
-    throw new Error(`${what} must be a positive number`);
-  }
-  return raw;
-}
-
-function unitRange(raw: unknown, what: string, fallback: number): number {
-  if (raw === undefined) return fallback;
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
-    throw new Error(`${what} must be a number between 0 and 1`);
-  }
-  return raw;
-}
-
-export function validateVoiceProps(
-  props: Record<string, unknown>,
-): VoiceWidgetProps {
-  const analyzers = analyzersOf(props.analyzers);
-  const minHz =
-    props.minHz === undefined ? undefined : positiveNum(props.minHz, "props.minHz");
-  const maxHz =
-    props.maxHz === undefined ? undefined : positiveNum(props.maxHz, "props.maxHz");
-  if (minHz !== undefined && maxHz !== undefined && minHz >= maxHz) {
-    throw new Error("props.minHz must be below props.maxHz");
-  }
-  const targetHz =
-    props.targetHz === undefined
-      ? undefined
-      : positiveNum(props.targetHz, "props.targetHz");
-  const targetCentroid =
-    props.targetCentroid === undefined
-      ? undefined
-      : positiveNum(props.targetCentroid, "props.targetCentroid");
-  const targetDb =
-    props.targetDb === undefined
-      ? undefined
-      : typeof props.targetDb === "number" && Number.isFinite(props.targetDb)
-        ? props.targetDb
-        : throwError("props.targetDb must be a number");
-  const duration = (() => {
-    const d = parseDurationSecs(
-      props.duration === undefined ? 60 : props.duration,
-      "props.duration",
-    );
-    if (!Number.isFinite(d) || d <= 0) {
-      throw new Error("props.duration must be a positive number of seconds");
-    }
-    return d;
-  })();
-  return {
-    analyzers,
-    ...(minHz === undefined ? {} : { minHz }),
-    ...(maxHz === undefined ? {} : { maxHz }),
-    ...(targetHz === undefined ? {} : { targetHz }),
-    ...(targetCentroid === undefined ? {} : { targetCentroid }),
-    ...(targetDb === undefined ? {} : { targetDb }),
-    requiredScore: unitRange(props.requiredScore, "props.requiredScore", 0.75),
-    holdRatio: unitRange(props.holdRatio, "props.holdRatio", 0),
-    duration,
-  };
-}
-
-function throwError(message: string): never {
-  throw new Error(message);
-}
-
 // ── Scoring (the old scoreTracker, verbatim semantics) ─────────────────────
 
 /** 1 − relative distance to the target, floored at 0. */

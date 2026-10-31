@@ -7,11 +7,15 @@ max_timeout: 2h
 success: { "type": "points", "delta": 10 }
 failure: { "type": "notification", "text": "Failure recorded" }
 ---*/
-// Task templates use the same comment front-matter + JS body model as
-// routines; an instance is assigned via the `task` action or directly by
-// you, and instances carry their own deadline and `timeouts` escalation
-// as time passes. To use: copy to tasks/ and the hypnos/*.xml scripts to
-// hypnos/.
+// Task templates use the same comment front-matter + module body model
+// as routines; an instance is assigned via the `task` action or directly
+// by you, and instances carry their own deadline and `timeouts`
+// escalation as time passes. To use: copy to tasks/ and the hypnos/*.xml
+// scripts to hypnos/.
+import { show, log } from "tm:ui";
+import { play } from "tm:audio";
+import { vars } from "tm:data";
+
 if (vars.locked) {
   await show("status", {
     type: "text",
@@ -23,7 +27,7 @@ if (vars.locked) {
     text: "You've earned your release. Enjoy it — it's logged.",
   });
 }
-const sample = await audio.play("hypnos/deepening.xml");
+const sample = await play("hypnos/deepening.xml");
 await sample.end;
 
 // `input` resolves with the submitted text: `submit` is the button label,
