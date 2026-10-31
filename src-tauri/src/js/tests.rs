@@ -11,7 +11,24 @@ use serde_json::json;
 use super::ops::{RunKind, RunMode};
 use super::{Runtime, StartSpec};
 
-fn env(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn env(
+    files: &[(&str, &str)],
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    // Every js test reads the engine clock (waits, activity stamps, the
+    // nominal audio clock), and one test SHIFTS it
+    // (`debug_time_skip_fast_forwards_a_pending_wait`). The offset is
+    // process-global: hold the test clock lock for the whole test so a
+    // concurrent shift can never land inside another test's wait window —
+    // a wait whose deadline was computed at +300s stalls ~300 real
+    // seconds once the offset resets, which is exactly the full-suite
+    // failure this closes. Same serialization the schedule tests' env()
+    // has held since `361da27`.
+    let clock = crate::debug_time::lock_test_clock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let agent = tmp.path().join("agent_data");
     let state = tmp.path().join("state");
@@ -22,7 +39,7 @@ fn env(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
     }
     crate::schedule::ensure_schema(&state.join("schedule.db")).expect("schedule schema");
     crate::economy::ensure_schema(&state.join("economy.db")).expect("economy schema");
-    (tmp, agent, state)
+    (tmp, agent, state, clock)
 }
 
 fn spec(run_id: &str, body: &str, _data_dir: &PathBuf, body_first_line: usize) -> StartSpec {
@@ -110,7 +127,7 @@ fn run_to_settle(
 
 #[test]
 fn tla_module_evaluates_and_settles_success() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let info = run_to_settle(
         &rt,
@@ -123,7 +140,7 @@ fn tla_module_evaluates_and_settles_success() {
 
 #[test]
 fn module_imports_and_vars() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = r#"
 import { wait } from "tm:ui";
@@ -142,7 +159,7 @@ await wait(0);
 
 #[test]
 fn unknown_tm_module_is_a_load_error() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = "import { x } from \"tm:nope\";\n";
     let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:badmod:1", body);
@@ -163,23 +180,33 @@ fn unknown_tm_module_is_a_load_error() {
 
 #[test]
 fn wait_ordering_and_timing() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    // The concurrency proof is the ORDERING: the short wait resolves
+    // while the long one is still pending, so a dispatcher that ran ops
+    // one-at-a-time would land "long" first (or stall the short one
+    // behind the long). Absolute wall clock cannot distinguish
+    // concurrent (0.15s) from serialized (0.17s) at these scales — its
+    // only real content is "no gross stall", so it measures just the
+    // concurrent section INSIDE the body and stays generous: the full
+    // suite runs this test alongside ~500 others, and a 1.4s budget
+    // around the whole run (worker startup + engine settle + their
+    // sqlite work included) flaked under that parallel load.
     let body = r#"
 import { wait } from "tm:ui";
 const order = [];
+const t0 = Date.now();
 await Promise.all([
   (async () => { await wait(0.15); order.push("long"); })(),
   (async () => { await wait(0.02); order.push("short"); })(),
 ]);
 if (order.join(",") !== "short,long") throw new Error("out of order: " + order);
+const elapsed = Date.now() - t0;
+if (elapsed > 5000) throw new Error("wait pipeline stalled: " + elapsed + "ms for two concurrent waits");
 await wait(0.01);
 "#;
-    let started = std::time::Instant::now();
     let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:wait:1", body);
     assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
-    // The long wait dominates (~0.15s, not serialized with the short one).
-    assert!(started.elapsed() < std::time::Duration::from_millis(1400), "concurrent waits");
 }
 
 #[test]
@@ -188,12 +215,10 @@ fn debug_time_skip_fast_forwards_a_pending_wait() {
     if !cfg!(debug_assertions) {
         return;
     }
-    // The offset shift below is process-global: hold the test clock
-    // lock so parallel engine-clock readers (the schedule tests, via
-    // their `env()`) never observe the shifted clock (see
-    // `debug_time::TEST_CLOCK`).
-    let _clock = crate::debug_time::lock_test_clock();
-    let (tmp, _agent, _state) = env(&[]);
+    // env() holds the process-global test clock lock for the whole test —
+    // this test SHIFTS the offset, so no concurrent engine-clock reader
+    // may run inside that window (see `debug_time::TEST_CLOCK`).
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let data_dir = tmp.path().to_path_buf();
     register_occurrence(&data_dir, "routine:skip:1");
@@ -208,10 +233,13 @@ fn debug_time_skip_fast_forwards_a_pending_wait() {
     let info = handle.join().expect("settled");
     crate::debug_time::set_offset(0).expect("reset offset");
     assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
-    // A real 120s wait would still be pending; the skip settled it in ~1s
-    // (the sliced loop re-reads the clock every ≤1s).
+    // The skip — not the wall clock — settled the wait: a real 120s wait
+    // would blow any bound here, so the ceiling is a generous load guard
+    // (the sliced loop re-checks within ~1s; the rest is suite-load
+    // headroom for the engine settle path, same shape as
+    // `wait_ordering_and_timing`).
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(3),
+        started.elapsed() < std::time::Duration::from_secs(10),
         "skip fast-forwarded the wait"
     );
 }
@@ -220,7 +248,7 @@ fn debug_time_skip_fast_forwards_a_pending_wait() {
 
 #[test]
 fn fail_first_wins_even_when_caught() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = r#"
 import { fail, wait } from "tm:ui";
@@ -241,7 +269,7 @@ await wait(0.01);
 
 #[test]
 fn headless_show_returns_stub_handle() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = r#"
 import { show } from "tm:ui";
@@ -266,7 +294,7 @@ if (!saved) throw new Error("headless save rejects");
 
 #[test]
 fn attached_only_ops_degrade_headless() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     // notify/hide are no-ops; log writes through to the activity DB.
     let body = r#"
@@ -291,7 +319,7 @@ await log("routine", "custom", { a: 1 });
 
 #[test]
 fn sandbox_file_imports_resolve_and_are_per_run() {
-    let (tmp, _agent, _state) = env(&[
+    let (tmp, _agent, _state, _clock) = env(&[
         ("routines/dep.js", "let n = 0;\nfunction counter() { n += 1; return n; }\nexport const x = counter();\n"),
     ]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
@@ -307,7 +335,7 @@ fn sandbox_file_imports_resolve_and_are_per_run() {
 
 #[test]
 fn sandbox_import_escape_is_a_load_error() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = "import { x } from \"../../etc/passwd.js\";\n";
     let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:escape:1", body);
@@ -402,7 +430,7 @@ fn runtime_error_lines_remap_to_file_lines() {
 
 #[test]
 fn thrown_error_reports_remapped_line() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     // Line 1 of the body (file line 4) throws.
     let info = run_to_settle(
@@ -454,7 +482,7 @@ fn write_fake_manifest(data_dir: &PathBuf, src: &str) {
 
 #[test]
 fn headless_audio_plays_on_the_nominal_clock() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     write_fake_manifest(&data_dir, "hypnos/track.xml");
     let rt = Runtime::new_headless(data_dir.clone());
@@ -478,7 +506,7 @@ if (!late) throw new Error("seek after end must throw");
 
 #[test]
 fn headless_audio_stop_settles_end() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     write_fake_manifest(&data_dir, "hypnos/track.xml");
     let rt = Runtime::new_headless(data_dir.clone());
@@ -499,7 +527,7 @@ fn shared_array_buffer_and_atomics_are_removed_from_bodies() {
     // build, so `Atomics.waitAsync` (the one engine-internal TimeoutJob
     // source) fails loudly at the call site instead of enqueuing a job
     // the executor drops — a promise that would silently never settle.
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = r#"
 if (typeof SharedArrayBuffer !== "undefined") throw new Error("SharedArrayBuffer visible");
@@ -514,7 +542,7 @@ if (!threw) throw new Error("Atomics.waitAsync reachable without Atomics");
 
 #[test]
 fn audio_missing_script_fails_with_clear_message() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let body = "import { play } from \"tm:audio\";\nawait play(\"hypnos/missing.xml\");\n";
     let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:missing:1", body);
@@ -530,7 +558,7 @@ fn audio_missing_script_fails_with_clear_message() {
 
 #[test]
 fn concurrent_run_contexts_settle_independently() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Arc::new(Runtime::new_headless(data_dir.clone()));
 
@@ -612,7 +640,7 @@ fn example_bodies_parse_as_modules() {
 
 #[test]
 fn teardown_abandons_without_engine_settle() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     register_occurrence(&data_dir, "routine:tear:1");
@@ -656,7 +684,7 @@ fn run_to_failure(rt: &Runtime, data_dir: &PathBuf, run_id: &str, body: &str) ->
 
 #[test]
 fn fs_text_round_trip() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     let body = r#"
@@ -683,7 +711,7 @@ throw new Error("remove of missing file did not reject");
 
 #[test]
 fn fs_bytes_round_trip_is_binary_identical() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     // Every byte value, NUL and 0xFF included — the side-channel must not
@@ -711,7 +739,7 @@ for (let i = 0; i < 256; i++) {
 
 #[test]
 fn fs_list_mkdir_move_copy() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     std::fs::create_dir_all(data_dir.join("agent_data/data")).unwrap();
@@ -746,7 +774,7 @@ await remove("data/nested2");
 
 #[test]
 fn fs_escape_is_rejected() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     let reason = run_to_failure(
@@ -763,7 +791,7 @@ fn fs_escape_is_rejected() {
 
 #[test]
 fn fs_carve_outs_refuse_app_managed_mutations() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     // A live activity DB (the app creates it on first log).
     crate::schedule::log_activity(&data_dir.join("agent_data"), "test", "seed", "x");
@@ -804,7 +832,7 @@ if (n < 6) throw new Error("expected 6 refusals, got " + n);
 
 #[test]
 fn db_open_exec_query_close_round_trip() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     let body = r#"
@@ -845,7 +873,7 @@ if (!closed) throw new Error("query after close must reject");
 
 #[test]
 fn db_activity_db_is_readonly_only_and_docs_refuse_everything() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     // A live activity DB (the app creates it on first log; log_activity
     // swallows its own IO errors, so the dir must exist first).
@@ -877,7 +905,7 @@ if (refusals.length !== 3) throw new Error("expected 3 refusals, got " + refusal
 #[test]
 fn db_pool_dies_with_the_run() {
     use super::ops as ops_mod;
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     let body = r#"
@@ -902,7 +930,7 @@ await uiWait(0.05);
 
 #[test]
 fn data_points_series_groups_by_local_day() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     // Ledger rows across two local days (inserted directly so the day
     // split is testable regardless of the wall clock).
@@ -943,7 +971,7 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(y.day)) throw new Error("day shape: " + y.day);
 
 #[test]
 fn data_occurrences_returns_newest_first_history() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let sched = crate::schedule::test_open(&data_dir.join("state/schedule.db"));
     let now = crate::debug_time::now();
@@ -984,7 +1012,7 @@ if (none.length !== 0) throw new Error("empty: " + JSON.stringify(none));
 
 #[test]
 fn data_chastity_and_run_id_stamping() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     // A locked state with a timestamp — the hidden code must NOT cross.
     crate::chastity::ChastityState {
@@ -1022,7 +1050,7 @@ if (echoed !== raw) throw new Error("stamped file round trip");
 
 #[test]
 fn data_today_is_the_curated_summary() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     // A routine with a pending occurrence today, plus one open task.
     std::fs::create_dir_all(data_dir.join("agent_data/routines")).unwrap();
@@ -1080,7 +1108,7 @@ if (!Array.isArray(t.habits)) throw new Error("habits must be an array");
 fn agent_wake_rejects_without_a_bound_runtime() {
     // Unit tests never register the AGENT_WAKE hook, so the promise must
     // reject with the clear message (the app binds it in agent::init).
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     let body = r#"
@@ -1097,7 +1125,7 @@ if (!msg.includes("not initialised")) throw new Error("wake without a runtime mu
 fn agent_decide_falls_back_locally_without_a_model() {
     // No settings.json in the temp dir → no API key → every request kind
     // answers from the deterministic fallback, marked source "local".
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     let body = r#"
@@ -1126,7 +1154,7 @@ if (!bad.includes("unknown kind")) throw new Error("malformed request must rejec
 
 #[test]
 fn program_settles_log_only_with_no_occurrence() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let agent_dir = data_dir.join("agent_data");
     let state_dir = data_dir.join("state");
@@ -1231,7 +1259,7 @@ fn program_settles_log_only_with_no_occurrence() {
 
 #[test]
 fn start_program_rejects_bad_paths_and_grammar() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let agent_dir = data_dir.join("agent_data");
     let state_dir = data_dir.join("state");
@@ -1261,7 +1289,7 @@ fn start_program_rejects_bad_paths_and_grammar() {
 
 #[test]
 fn run_id_stamps_are_per_run_and_reachable_in_vars_and_module() {
-    let (tmp, _agent, _state) = env(&[]);
+    let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
     // runId (the tm:data export) must equal the run id the runtime
