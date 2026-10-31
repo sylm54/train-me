@@ -104,7 +104,7 @@ pub(crate) fn test_open(db_path: &Path) -> Connection {
     open(db_path).expect("open engine db")
 }
 
-fn open(db_path: &Path) -> Result<Connection, String> {
+pub(crate) fn open(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(3))
         .map_err(|e| e.to_string())?;
@@ -1588,9 +1588,9 @@ fn body_first_line_of(content: &str) -> usize {
 
 /// Parse `js/<name>.js` and start it as a `RunKind::Program` run context.
 /// Shared by the `js {src}` action (fire-and-forget, attached) and the
-/// `run_program` command (user-started, attached). Programs have no
-/// occurrence and no success/failure actions — settle is log-only
-/// (`engine_settle`'s Program arm).
+/// `js` bash builtin (agent-started, headless, waits for settle).
+/// Programs have no occurrence and no success/failure actions — settle is
+/// log-only (`engine_settle`'s Program arm).
 pub fn start_program(
     agent_dir: &Path,
     state_dir: &Path,
@@ -1637,34 +1637,6 @@ pub fn start_program(
     })?;
     log_activity(agent_dir, "program", "start", src);
     Ok(view)
-}
-
-/// Run a program on demand (the Today Programs surface). Always attached
-/// — the user is in the app.
-#[tauri::command]
-pub async fn run_program(
-    src: String,
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<RunStartView, String> {
-    let agent_dir = state.agent_dir.clone();
-    let state_dir = state.state_dir.clone();
-    let js = state.js.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let sched = open(&state_dir.join("schedule.db"))?;
-        let econ = open(&state_dir.join("economy.db"))?;
-        start_program(
-            &agent_dir,
-            &state_dir,
-            &sched,
-            &econ,
-            &js,
-            crate::js::ops::RunMode::Attached(app),
-            &src,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 // ============================================================================
@@ -3807,9 +3779,9 @@ mod tests {
         let _ = tmp;
     }
 
-    /// The full on-demand start path (`run_program`'s core, headless):
+    /// The full program start path (the `js` builtin's core, headless):
     /// parses the file, mints a `program:…` run id, stamps the activity
-    /// log, and hands back the view the UI navigates with.
+    /// log, and hands back the view the caller watches settle with.
     #[test]
     fn start_program_runs_on_demand() {
         let program = "/*---\ntitle: Night check\n---*/\nconst x = 1;\n";

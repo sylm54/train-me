@@ -19,6 +19,7 @@
 //! through Rust so `end` settles).
 
 pub mod audio;
+pub mod builtin;
 pub mod executor;
 pub mod loader;
 pub mod modules;
@@ -257,6 +258,12 @@ impl Runtime {
     #[cfg(test)]
     pub fn live_run_count(&self) -> usize {
         self.inner.runs.lock().len()
+    }
+
+    /// The run's shared state while it is live — settle polling (the
+    /// `js` builtin waits on `shared.settle`).
+    pub fn run_shared(&self, run_id: &str) -> Option<std::sync::Arc<ops::RunShared>> {
+        self.inner.runs.lock().get(run_id).map(|live| live.shared.clone())
     }
 }
 

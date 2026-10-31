@@ -103,12 +103,20 @@ impl BashSandbox {
 // the sandbox root so the agent can query it via the embedded `sqlite`
 // builtin. Inventory is accessed via the `inventory` builtin, also backed
 // by rusqlite.)
-pub fn create_bash_sandbox(agent_dir: &Path, state_dir: &Path) -> anyhow::Result<BashSandbox> {
+pub fn create_bash_sandbox(
+    agent_dir: &Path,
+    state_dir: &Path,
+    js: std::sync::Arc<crate::js::Runtime>,
+) -> anyhow::Result<BashSandbox> {
     let agent_dir_owned = agent_dir.to_path_buf();
     let state_dir_owned = state_dir.to_path_buf();
     let (tx, mut rx) = mpsc::unbounded_channel::<ExecRequest>();
 
     let mount_path = agent_dir_owned.clone();
+    // The `js` builtin's own clone — captured by the worker closure
+    // without moving `agent_dir_owned` (the returned BashSandbox's
+    // `data_dir` below still owns it).
+    let js_agent_dir = agent_dir_owned.clone();
     std::thread::Builder::new()
         .name("bash-sandbox".into())
         .spawn(move || {
@@ -177,6 +185,14 @@ pub fn create_bash_sandbox(agent_dir: &Path, state_dir: &Path) -> anyhow::Result
             let builder = crate::economy::PointsBuiltin::register(
                 builder,
                 state_dir_owned.join("economy.db"),
+            );
+            // The agent's program runner (`js <path>`): headless run
+            // contexts, waits for settle — programs are agent-only.
+            let builder = crate::js::builtin::JsBuiltin::register(
+                builder,
+                js_agent_dir,
+                state_dir_owned.clone(),
+                js,
             );
             let builder = crate::redgifs_cli::RedgifsBuiltin::register(builder);
             let mut bash = builder.build();
@@ -831,7 +847,12 @@ mod tests {
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::create_dir_all(&state_dir).unwrap();
-        let sandbox = create_bash_sandbox(&agent_dir, &state_dir).unwrap();
+        let sandbox = create_bash_sandbox(
+            &agent_dir,
+            &state_dir,
+            std::sync::Arc::new(crate::js::Runtime::new_headless(tmp.path().to_path_buf())),
+        )
+        .unwrap();
 
         let r = sandbox
             .exec("mkdir -p /sub && cd /sub && pwd")

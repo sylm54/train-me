@@ -47,6 +47,7 @@ text is the card label.
 
 - bash builtins: `points` (balance), `chastity` (lock status/unlock),
   `inventory` (items + wishlist), `redgifs` (visual source vocabulary),
+  `js` (run a `js/*` program and wait for it — agent-only),
   `sqlite` (query `activity.db` read-only).
 - From a script body, the `tm:` modules: `tm:data` (points series,
   occurrence/goal history, lock state, the Today view), `tm:fs`/`tm:db`

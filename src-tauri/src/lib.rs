@@ -1923,9 +1923,28 @@ pub fn run() {
             log::info!("Model dir: {:?}", model_dir);
             log::info!("Tracks dir: {:?}", tracks_dir);
 
+            // The script runtime is created BEFORE the bash sandbox: the
+            // sandbox's `js` builtin (the agent's program runner) runs
+            // programs on this exact runtime — one runtime per process,
+            // shared by the app, the engine's js actions, and the agent.
+            let renderer = Arc::new(Mutex::new(None));
+            // The script runtime: attached mode (a webview renders the
+            // runs), sharing the app's renderer lock for manifest
+            // pipelines and the Tauri async runtime for ops.
+            let js = Arc::new(js::Runtime::new(js::ops::RuntimeEnv {
+                app: Some(app.handle().clone()),
+                data_dir: data_dir.clone(),
+                agent_dir: agent_dir.clone(),
+                state_dir: state_dir.clone(),
+                tracks_dir: tracks_dir.clone(),
+                model_dir: model_dir.clone(),
+                renderer: renderer.clone(),
+            }));
+
             // Build the bash sandbox scoped to the agent's writable area.
-            let bash_sandbox = bash::create_bash_sandbox(&agent_dir, &state_dir)
-                .expect("Failed to initialize bashkit sandbox");
+            let bash_sandbox =
+                bash::create_bash_sandbox(&agent_dir, &state_dir, js.clone())
+                    .expect("Failed to initialize bashkit sandbox");
 
             // Start the in-process audio server. Bound synchronously
             // (`block_on`) so the base URL is available before the first
@@ -1962,20 +1981,6 @@ pub fn run() {
                     String::from("about:blank")
                 }
             };
-
-            let renderer = Arc::new(Mutex::new(None));
-            // The script runtime: attached mode (a webview renders the
-            // runs), sharing the app's renderer lock for manifest
-            // pipelines and the Tauri async runtime for ops.
-            let js = Arc::new(js::Runtime::new(js::ops::RuntimeEnv {
-                app: Some(app.handle().clone()),
-                data_dir: data_dir.clone(),
-                agent_dir: agent_dir.clone(),
-                state_dir: state_dir.clone(),
-                tracks_dir: tracks_dir.clone(),
-                model_dir: model_dir.clone(),
-                renderer: renderer.clone(),
-            }));
 
             app.manage(AppState {
                 data_dir,
@@ -2133,7 +2138,6 @@ pub fn run() {
             schedule::v2_upcoming,
             // Programs (js/*.js): on-demand run contexts (the `js` action
             // fires them from action lists via start_program).
-            schedule::run_program,
             // Screens (screens/*.js): stay-mounted UI run contexts —
             // fresh render on open, never resolve, torn down on
             // navigation; nothing records engine-side.

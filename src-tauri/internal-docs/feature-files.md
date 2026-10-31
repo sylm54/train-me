@@ -119,13 +119,22 @@ goal:
 
 General-purpose scripts with **no scheduling and no actions**:
 front-matter is `title` and nothing else (a routine key like
-`schedule`/`success`/`failure` on a program is an error). A program runs
-when a `{ "type": "js", "src": "js/<name>.js|.ts" }` action fires —
-fire-and-forget: the run starts in the background (its widgets render
-only if a run view opens, and audio follows the no-surface rule), it is
-never waited on, and settling is log-only (activity feature `program`) —
-programs never fire success/failure actions. Use them for automation
-that isn't a session: checks, generators, file reports.
+`schedule`/`success`/`failure` on a program is an error). Programs are
+**agent-only** — the user cannot see, start, or interact with them in
+any way: nothing ever renders, and audio follows the no-surface rule (a
+silent nominal clock). Two ways to run one:
+
+- the `js` bash builtin — `js js/<name>.js [timeout_secs]` starts the
+  program and waits for it to settle: exit 0 on success, the failure
+  reason on exit 1, exit 124 when the timeout (default 600s, max 3600s)
+  tears the run down. A running program blocks other bash commands —
+  keep programs short; long-running work belongs in a routine.
+- the `{ "type": "js", "src": "js/<name>.js|.ts" }` action —
+  fire-and-forget from an action list, never waited on.
+
+Settling is log-only (activity feature `program`) — programs never fire
+success/failure actions. Use them for automation that isn't a session:
+checks, generators, file reports.
 
 ```js
 /*---

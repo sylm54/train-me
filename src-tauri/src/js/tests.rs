@@ -841,6 +841,94 @@ fn audio_missing_script_fails_with_clear_message() {
     }
 }
 
+// ── Programs (the `js` builtin's watch path) ────────────────────────────────
+
+/// The data path the `js` bash builtin drives: start_program headless,
+/// then watch `run_shared().settle` — a resolving body reports Success.
+#[test]
+fn program_settle_is_observable_for_the_js_builtin() {
+    let (tmp, agent, state, _clock) = env(&[]);
+    std::fs::create_dir_all(agent.join("js")).unwrap();
+    std::fs::write(
+        agent.join("js/quick.js"),
+        "/*---\ntitle: Quick check\n---*/\nconst one = 1;\n",
+    )
+    .unwrap();
+    crate::activity_db::ensure_schema(&agent.join("activity.db")).unwrap();
+    let sched = crate::schedule::test_open(&state.join("schedule.db"));
+    let econ = crate::schedule::test_open(&state.join("economy.db"));
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let view = crate::schedule::start_program(
+        &agent,
+        &state,
+        &sched,
+        &econ,
+        &rt,
+        super::ops::RunMode::Headless,
+        "js/quick.js",
+    )
+    .unwrap();
+    let shared = rt.run_shared(&view.run_id).expect("run live");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let info = loop {
+        if let Some(info) = shared.settle.lock().unwrap().take() {
+            break info;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "program never settled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+/// The builtin's timeout path: a parked body never settles on its own —
+/// teardown (what the timeout does) publishes `Abandoned`.
+#[test]
+fn program_teardown_after_deadline_reports_abandoned() {
+    let (tmp, agent, state, _clock) = env(&[]);
+    std::fs::create_dir_all(agent.join("js")).unwrap();
+    std::fs::write(
+        agent.join("js/parked.js"),
+        "/*---\ntitle: Parked\n---*/\nawait new Promise(() => {});\n",
+    )
+    .unwrap();
+    crate::activity_db::ensure_schema(&agent.join("activity.db")).unwrap();
+    let sched = crate::schedule::test_open(&state.join("schedule.db"));
+    let econ = crate::schedule::test_open(&state.join("economy.db"));
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let view = crate::schedule::start_program(
+        &agent,
+        &state,
+        &sched,
+        &econ,
+        &rt,
+        super::ops::RunMode::Headless,
+        "js/parked.js",
+    )
+    .unwrap();
+    let shared = rt.run_shared(&view.run_id).expect("run live");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        shared.settle.lock().unwrap().is_none(),
+        "parked body must not settle on its own"
+    );
+    rt.teardown(&view.run_id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let info = loop {
+        if let Some(info) = shared.settle.lock().unwrap().take() {
+            break info;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "teardown never settled the run"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(info.outcome, super::SettleOutcome::Abandoned, "{info:?}");
+}
+
 // ── Concurrency ─────────────────────────────────────────────────────────────
 
 #[test]

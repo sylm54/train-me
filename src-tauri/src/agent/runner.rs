@@ -386,7 +386,11 @@ impl AgentRuntime {
                 .map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
         crate::bash::ensure_agent_dir(&data_dir).map_err(|e| e.to_string())?;
-        let sandbox = crate::bash::create_bash_sandbox(&agent_dir, &state_dir)
+        // One headless script runtime for the cold path — the sandbox's
+        // `js` builtin runs programs on the same runtime the AppState
+        // below holds.
+        let js = Arc::new(crate::js::Runtime::new_headless(data_dir.clone()));
+        let sandbox = crate::bash::create_bash_sandbox(&agent_dir, &state_dir, js.clone())
             .map_err(|e| format!("bash sandbox: {e}"))?;
         // Bind the process-wide chat store (a OnceLock — a no-op if the live
         // app already bound it in this process, which never happens on the
@@ -407,7 +411,7 @@ impl AgentRuntime {
                     bash: Arc::new(sandbox),
                     // The headless script runtime: no AppHandle, so UI
                     // ops degrade deterministically (js module docs).
-                    js: Arc::new(crate::js::Runtime::new_headless(data_dir.clone())),
+                    js,
                 }),
             },
             gate: Gate::new(),

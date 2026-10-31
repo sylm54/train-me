@@ -1,5 +1,5 @@
 ---
-description: Agent data access, the `points` and `inventory` bash builtins, chastity commands, the activity.db SQLite schema, and the file/SQLite rules every engine shares.
+description: Agent data access, the `points` and `inventory` bash builtins, chastity commands, the `js` program runner, the activity.db SQLite schema, and the file/SQLite rules every engine shares.
 ---
 
 # Data & Builtins
@@ -18,6 +18,16 @@ description: Agent data access, the `points` and `inventory` bash builtins, chas
 ## Chastity (`chastity` bash builtin)
 
 - `chastity info` — current lock status. `chastity unlock` — unlocks headless (the hidden code stays hidden). See `docs/internal/chastity.md` for the gate lifecycle.
+
+## Programs (`js` bash builtin)
+
+- `js js/<name>.js [timeout_secs]` — run a program in the app's script
+  runtime and wait for it to settle: exit 0 on success, the failure
+  reason on exit 1, exit 124 on timeout (default 600s, max 3600s — the
+  run is torn down).
+- Programs are agent-only (the user never sees them) and block other
+  bash commands while running — keep them short. No scheduling, no
+  success/failure actions; see `docs/internal/feature-files.md`.
 
 ## Activity log (`activity.db` SQLite)
 
