@@ -8,8 +8,9 @@
 //!     grant) with a UNIQUE constraint — that is what makes the lazy
 //!     schedule reconciliation in `schedule.rs` safe: applying the same
 //!     source twice is a no-op.
-//!   - **Exemptions**: scoped suspension windows (`habits` / `routines` /
-//!     `tasks` / `all`). `all` is the blanket pause; expiry is enforced
+//!   - **Exemptions**: scoped suspension windows (`routines` / `tasks` /
+//!     `all`; goal-template day failures ride the `tasks` scope). `all` is the
+//!     blanket pause; expiry is enforced
 //!     lazily by comparing timestamps, never by timers.
 //!   - **Purchases + stock**: purchases are ledger rows keyed by store
 //!     entry; stock is recomputed lazily from the entry's restock cron
@@ -488,10 +489,10 @@ mod tests {
         let (_t, conn) = db();
         let future = ts_at(chrono::Utc::now() + chrono::Duration::hours(24));
         let past = ts_at(chrono::Utc::now() - chrono::Duration::hours(1));
-        grant_exemption(&conn, "habits", &future).unwrap();
-        assert!(exemption_active(&conn, "habits").unwrap());
+        grant_exemption(&conn, "routines", &future).unwrap();
+        assert!(exemption_active(&conn, "routines").unwrap());
         assert!(!exemption_active(&conn, "all").unwrap()); // no blanket yet
-        assert!(!exemption_active(&conn, "routines").unwrap());
+        assert!(!exemption_active(&conn, "tasks").unwrap());
 
         // An already-expired exemption is purged and never active.
         grant_exemption(&conn, "tasks", &past).unwrap();

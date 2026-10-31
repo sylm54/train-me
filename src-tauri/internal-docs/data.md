@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 ```
 
-- `ts` is RFC 3339. The engine logs routine/habit/task/store events; session runs log failures under `session`; scripts append via `log(feature, action, details)` with whatever feature names the body chooses.
+- `ts` is RFC 3339. The engine logs routine/goal/task/store events; session runs log failures under `session`; scripts append via `log(feature, action, details)` with whatever feature names the body chooses.
 - **`activity.db` is app-owned.** It is the user-visible event stream, written by the app's own engine. `tm:fs` refuses to modify it (or its journal sidecars) and `tm:db` refuses non-readonly opens of it — query it readonly; agent-collected data lives in its own files.
 
 ## SQLite rule: one engine per file

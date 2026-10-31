@@ -155,25 +155,19 @@ pub fn collect_script_refs(
         }
     }
 
-    // Habits + store: script actions only, lowest priority.
+    // Store: script actions only, lowest priority. (Goal templates are
+    // tasks — the tasks pass above already collected their body/action
+    // refs.)
     let low = now.timestamp() + 86_400;
-    for (dir, ext) in [("habits", ".md"), ("store", ".json")] {
-        for (rel, content) in list(dir, ext) {
-            if !wanted(&rel) {
-                continue;
-            }
-            let actions = if dir == "habits" {
-                format::parse_habit(&content).0.map(|h| (h.success, h.failure))
-            } else {
-                format::parse_store_entry(&content).0.map(|s| (s.actions, Vec::new()))
-            };
-            if let Some((a, b)) = actions {
-                let mut arefs = format::ActionRefs::default();
-                format::collect_action_refs(&a, &mut arefs);
-                format::collect_action_refs(&b, &mut arefs);
-                for src in arefs.scripts {
-                    push(src, low);
-                }
+    for (rel, content) in list("store", ".json") {
+        if !wanted(&rel) {
+            continue;
+        }
+        if let Some(s) = format::parse_store_entry(&content).0 {
+            let mut arefs = format::ActionRefs::default();
+            format::collect_action_refs(&s.actions, &mut arefs);
+            for src in arefs.scripts {
+                push(src, low);
             }
         }
     }
@@ -577,10 +571,10 @@ mod tests {
     fn collect_refs_prioritizes_and_filters_missing() {
         let routine = "/*---\ntitle: R\nschedule: 0 8 * * *\n---*/\n\
                        await audio(\"hypnos/a.xml\");\nawait audio('hypnos/b.xml');\n";
-        let habit = "---\ntitle: H\ntype: min\ncount: 1\nfailure: { \"type\": \"script\", \"src\": \"hypnos/c.xml\" }\n---\n";
+        let store = "{ \"title\": \"S\", \"price\": 1, \"action\": { \"type\": \"script\", \"src\": \"hypnos/c.xml\" } }";
         let (tmp, agent, _tracks) = env(&[
             ("routines/r.js", routine),
-            ("habits/h.md", habit),
+            ("store/s.json", store),
             ("hypnos/a.xml", "<voice>a</voice>"),
             ("hypnos/b.xml", "<voice>b</voice>"),
             ("hypnos/c.xml", "<voice>c</voice>"),
@@ -591,10 +585,10 @@ mod tests {
         assert!(srcs.contains(&"hypnos/a.xml"));
         assert!(srcs.contains(&"hypnos/b.xml"));
         assert!(srcs.contains(&"hypnos/c.xml"));
-        // The habit (unscheduled, lowest priority) sorts after the routine.
-        let habit_ref = refs.iter().find(|r| r.src == "hypnos/c.xml").unwrap();
+        // The store entry (unscheduled, lowest priority) sorts after the routine.
+        let store_ref = refs.iter().find(|r| r.src == "hypnos/c.xml").unwrap();
         let routine_ref = refs.iter().find(|r| r.src == "hypnos/a.xml").unwrap();
-        assert!(habit_ref.priority > routine_ref.priority);
+        assert!(store_ref.priority > routine_ref.priority);
         let _ = tmp;
     }
 
@@ -616,7 +610,7 @@ mod tests {
         assert!(srcs.contains(&"hypnos/sub/only_included.xml"));
         assert!(srcs.contains(&"drafts/idea.xml"));
         assert!(!srcs.iter().any(|s| s.ends_with(".txt")));
-        // Unreferenced scripts land in the lowest (unscheduled-habit) bucket;
+        // Unreferenced scripts land in the lowest (unscheduled) bucket;
         // the container-referenced routine script sorts strictly earlier.
         let draft = refs.iter().find(|r| r.src == "drafts/idea.xml").unwrap();
         let audio = refs.iter().find(|r| r.src == "hypnos/a.xml").unwrap();
@@ -636,19 +630,19 @@ mod tests {
     #[test]
     fn collect_refs_honors_the_only_filter() {
         let routine = "/*---\ntitle: R\nschedule: 0 8 * * *\n---*/\nawait audio(\"hypnos/a.xml\");\n";
-        let habit = "---\ntitle: H\ntype: min\ncount: 1\nfailure: { \"type\": \"script\", \"src\": \"hypnos/c.xml\" }\n---\n";
+        let store = "{ \"title\": \"S\", \"price\": 1, \"action\": { \"type\": \"script\", \"src\": \"hypnos/c.xml\" } }";
         let (tmp, agent, _tracks) = env(&[
             ("routines/r.js", routine),
-            ("habits/h.md", habit),
+            ("store/s.json", store),
             ("hypnos/a.xml", "<voice>a</voice>"),
             ("hypnos/c.xml", "<voice>c</voice>"),
         ]);
-        // Per-item pass: only the habit's scripts, nothing else.
+        // Per-item pass: only the store entry's scripts, nothing else.
         let refs = collect_script_refs(
             &agent,
             None,
             chrono::Utc::now(),
-            Some(&["habits/h.md".to_string()]),
+            Some(&["store/s.json".to_string()]),
         );
         let srcs: Vec<&str> = refs.iter().map(|r| r.src.as_str()).collect();
         assert_eq!(srcs, vec!["hypnos/c.xml"]);

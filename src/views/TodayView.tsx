@@ -1,10 +1,10 @@
 /**
  * v2 "Today" dashboard: everything the engine says is currently relevant —
- * due/on-demand routines, today's habits, open task instances, the store,
+ * due/on-demand routines, goal templates, open task instances, the store,
  * pending script actions, and the points/economy overview.
  *
  * Reconciles on mount (and on every `v2-reconciled` engine event) so the
- * ledger state shown here is always post-reconciliation. Habits open an
+ * ledger state shown here is always post-reconciliation. Goals open an
  * inspector (actions + per-day history); anything referencing audio can
  * be pre-rendered right here without starting it.
  */
@@ -34,7 +34,6 @@ import { Input } from "@/components/ui/input";
 import { AudioPlayerOverlay } from "@/components/AudioPlayerOverlay";
 import { ChastityStatusChip } from "@/components/ChastityStatusChip";
 import { DayTimeline } from "@/components/DayTimeline";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import { parseSchedule } from "@/lib/cron";
 import { humanDuration } from "@/lib/v2";
 import {
@@ -43,18 +42,19 @@ import {
   debugToolsEnabled,
   describeAction,
   dismissPending,
-  fetchHabitDetail,
+  fetchGoalDetail,
   fetchSummary,
-  habitLog,
+  goalLog,
   listScreens,
   prerender,
   purchase,
   reconcile,
+  resolveTaskInstance,
   startRun,
   templateToPath,
   type DebugTimeState,
-  type HabitCard,
-  type HabitDetail,
+  type GoalCard,
+  type GoalDetail,
   type ScreenCard,
   type TimelineItem,
   type V2Summary,
@@ -81,12 +81,12 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [flash, setFlash] = useState<string[]>([]);
   const [playing, setPlaying] = useState<string | null>(null);
-  // Habit inspector (path null = closed).
-  const [habitDetail, setHabitDetail] = useState<HabitDetail | null>(null);
-  const [habitPath, setHabitPath] = useState<string | null>(null);
-  const [habitBusy, setHabitBusy] = useState(false);
-  // Minutes-habit log prompt (null = closed; count habits log one per tap).
-  const [logTarget, setLogTarget] = useState<HabitCard | null>(null);
+  // Goal inspector (path null = closed).
+  const [goalDetail, setGoalDetail] = useState<GoalDetail | null>(null);
+  const [goalPath, setGoalPath] = useState<string | null>(null);
+  const [goalBusy, setGoalBusy] = useState(false);
+  // Minutes-goal log prompt (null = closed; count goals log one per tap).
+  const [logTarget, setLogTarget] = useState<GoalCard | null>(null);
   const [logMinutes, setLogMinutes] = useState("10");
   // Prerender target in flight ("all" or a container path).
   const [prerendering, setPrerendering] = useState<string | null>(null);
@@ -174,7 +174,7 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
     try {
       setDebugTime(await debugSetTimeOffset(secs));
       // Same reconcile the app runs on every view open — this is what turns
-      // a skip into due occurrences, lapses, and rolled-over habit days.
+      // a skip into due occurrences, lapses, and rolled-over goal days.
       await reconcile();
       refresh();
     } catch (e) {
@@ -182,35 +182,51 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
     }
   };
 
-  // ── Habit inspector ──────────────────────────────────────────────────
+  // ── Goal inspector ──────────────────────────────────────────────────
 
-  const openHabit = async (path: string) => {
-    setHabitBusy(true);
-    setHabitDetail(null);
-    setHabitPath(path);
+  const openGoal = async (path: string) => {
+    setGoalBusy(true);
+    setGoalDetail(null);
+    setGoalPath(path);
     try {
-      setHabitDetail(await fetchHabitDetail(path));
+      setGoalDetail(await fetchGoalDetail(path));
     } catch (e) {
       showLines([String(e)]);
-      setHabitPath(null);
+      setGoalPath(null);
     } finally {
-      setHabitBusy(false);
+      setGoalBusy(false);
     }
   };
 
-  const closeHabit = () => {
-    setHabitDetail(null);
-    setHabitPath(null);
+  const closeGoal = () => {
+    setGoalDetail(null);
+    setGoalPath(null);
   };
 
-  // ── Minutes-habit log prompt ─────────────────────────────────────────
+  /** Start a session for a goal template that carries a body — its
+   * completion marks progress on the same daily goal (the do-surface is
+   * orthogonal to the accounting). Assigns a fresh instance first; the
+   * `task` action cannot (goal templates wear one hat). */
+  const startGoalSession = async (card: GoalCard) => {
+    try {
+      const ref = await resolveTaskInstance(card.path, true);
+      const iid = ref.iid;
+      if (!iid) throw new Error("no instance assigned");
+      await startRun("task", iid);
+      onRequestSession({ kind: "task", ref: iid });
+    } catch (e) {
+      showLines([String(e)]);
+    }
+  };
+
+  // ── Minutes-goal log prompt ─────────────────────────────────────────
 
   const submitMinutesLog = async () => {
     if (!logTarget) return;
     const m = Math.round(Number(logMinutes));
     if (!Number.isFinite(m) || m < 1 || m > 1440) return;
     try {
-      const res = await habitLog(logTarget.path, m);
+      const res = await goalLog(logTarget.path, m);
       setLogTarget(null);
       showLines(res.lines);
     } catch (e) {
@@ -291,7 +307,7 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
 
   const hasContent =
     summary.routines.length +
-      summary.habits.length +
+      summary.goals.length +
       summary.tasks.length +
       summary.store.length +
       summary.pending.length >
@@ -312,7 +328,7 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
 
   const anyAudio =
     summary.routines.some((r) => r.audio.length > 0) ||
-    summary.habits.some((h) => h.audio.length > 0) ||
+    summary.goals.some((g) => g.audio.length > 0) ||
     summary.tasks.some((t) => t.audio.length > 0) ||
     summary.store.some((s) => s.audio.length > 0);
 
@@ -392,8 +408,8 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
 
         {!hasContent && (
           <div className="rounded-lg border border-dashed border-[var(--color-border)] p-8 text-center text-sm text-muted-foreground">
-            Nothing here yet. The agent creates routines, habits, tasks, and store
-            entries (see FORMAT.md) — ask it to set up your program.
+            Nothing here yet. The agent creates routines, tasks and goals, and
+            store entries (see FORMAT.md) — ask it to set up your program.
           </div>
         )}
 
@@ -477,42 +493,57 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
           </Section>
         )}
 
-        {/* Habits */}
-        {summary.habits.length > 0 && (
-          <Section title="Habits">
-            {summary.habits.map((h) => (
+        {/* Goals — task templates with a `goal:` block. Body-less ones are
+            the zero-friction surface: a single log button (count goals) or
+            a minutes prompt; nothing starts. A body adds a Start button
+            whose completed session marks progress on the same day. */}
+        {summary.goals.length > 0 && (
+          <Section title="Goals">
+            {summary.goals.map((g) => (
               <div
-                key={h.path}
-                onClick={() => void openHabit(h.path)}
+                key={g.path}
+                onClick={() => void openGoal(g.path)}
                 className="flex items-center gap-3 rounded-lg border border-[var(--color-border)] p-3 cursor-pointer hover:bg-[var(--color-surface-muted)]"
               >
                 <div className="flex-1 min-w-0">
-                  <div className="text-sm font-medium truncate">{h.title}</div>
+                  <div className="text-sm font-medium truncate">{g.title}</div>
                   <div className="text-xs text-muted-foreground">
-                    {h.htype === "max" ? "stay under" : "reach"} {h.limit}
-                    {h.unit === "minutes" && " min"} · today {h.today_count}
-                    {h.unit === "minutes" && " min"}
-                    {h.status === "failed" && " · broke"}
-                    {h.status === "success" && " · reached"}
+                    {g.gtype === "max" ? "stay under" : "reach"} {g.target}
+                    {g.unit === "minutes" && " min"} · today {g.today_count}
+                    {g.unit === "minutes" && " min"}
+                    {g.status === "failed" && " · broke"}
+                    {g.status === "exempt" && " · exempt"}
+                    {g.status === "success" && " · reached"}
                   </div>
                 </div>
-                {h.audio.length > 0 && prerenderButton(h.path, [h.path])}
+                {g.audio.length > 0 && prerenderButton(g.path, [g.path])}
                 <ChevronRight className="size-4 text-muted-foreground shrink-0" />
+                {g.has_body && (
+                  <Button
+                    size="sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void startGoalSession(g);
+                    }}
+                  >
+                    Start
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={h.status !== "open"}
+                  disabled={g.status !== "open"}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (h.unit === "minutes") {
+                    if (g.unit === "minutes") {
                       setLogMinutes("10");
-                      setLogTarget(h);
+                      setLogTarget(g);
                     } else {
-                      void habitLog(h.path).then((res) => showLines(res.lines));
+                      void goalLog(g.path).then((res) => showLines(res.lines));
                     }
                   }}
                 >
-                  {h.unit === "minutes" ? "Log time" : "Log"}
+                  {g.unit === "minutes" ? "Log time" : "Log"}
                 </Button>
               </div>
             ))}
@@ -653,36 +684,36 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
         )}
       </div>
 
-      {/* Habit inspector */}
-      {(habitDetail || habitBusy) && (
+      {/* Goal inspector */}
+      {(goalDetail || goalBusy) && (
         <div className="fixed inset-0 z-50 bg-[var(--color-background)] overflow-y-auto">
           <div className="max-w-2xl mx-auto px-4 py-6 space-y-6">
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-lg font-bold truncate">
-                {habitDetail?.habit.title ?? "Habit"}
+                {goalDetail?.title ?? "Goal"}
               </h2>
-              <Button variant="ghost" size="sm" onClick={closeHabit}>
+              <Button variant="ghost" size="sm" onClick={closeGoal}>
                 Close
               </Button>
             </div>
 
-            {habitBusy && !habitDetail && (
+            {goalBusy && !goalDetail && (
               <div className="grid place-items-center py-10">
                 <Loader2 className="size-6 animate-spin" />
               </div>
             )}
 
-            {habitDetail && (
+            {goalDetail && (
               <>
                 <div className="rounded-lg border border-[var(--color-border)] p-4 space-y-3 text-sm">
                   <div className="flex flex-wrap gap-2 text-xs">
                     <span className="rounded-full border border-[var(--color-border)] px-3 py-1">
-                      {habitDetail.habit.htype === "max" ? "stay under" : "reach"}{" "}
-                      {habitDetail.habit.minutes ?? habitDetail.habit.count}
-                      {habitDetail.habit.minutes != null && " min"}
+                      {goalDetail.goal.gtype === "max" ? "stay under" : "reach"}{" "}
+                      {goalDetail.goal.minutes ?? goalDetail.goal.count}
+                      {goalDetail.goal.minutes != null && " min"} / day
                     </span>
                     {(() => {
-                      const card = summary.habits.find((h) => h.path === habitPath);
+                      const card = summary.goals.find((g) => g.path === goalPath);
                       return card ? (
                         <span className="rounded-full border border-[var(--color-border)] px-3 py-1">
                           today {card.today_count} ·{" "}
@@ -690,25 +721,22 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
                             ? "in progress"
                             : card.status === "success"
                               ? "reached"
-                              : "broke"}
+                              : card.status === "exempt"
+                                ? "exempt"
+                                : "broke"}
                         </span>
                       ) : null;
                     })()}
                   </div>
 
-                  {/* Markdown body from the habit file */}
-                  {habitDetail.habit.body && (
-                    <MarkdownBody>{habitDetail.habit.body}</MarkdownBody>
-                  )}
-
                   <div className="space-y-1">
                     <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                       On success
                     </div>
-                    {habitDetail.habit.success.length === 0 ? (
+                    {goalDetail.success.length === 0 ? (
                       <div className="text-xs text-muted-foreground">nothing</div>
                     ) : (
-                      habitDetail.habit.success.map((a, i) => (
+                      goalDetail.success.map((a, i) => (
                         <div key={i} className="text-sm">{describeAction(a)}</div>
                       ))
                     )}
@@ -718,17 +746,17 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
                     <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                       On failure
                     </div>
-                    {habitDetail.habit.failure.length === 0 ? (
+                    {goalDetail.failure.length === 0 ? (
                       <div className="text-xs text-muted-foreground">nothing</div>
                     ) : (
-                      habitDetail.habit.failure.map((a, i) => (
+                      goalDetail.failure.map((a, i) => (
                         <div key={i} className="text-sm">{describeAction(a)}</div>
                       ))
                     )}
                   </div>
 
                   {(() => {
-                    const card = summary.habits.find((h) => h.path === habitPath);
+                    const card = summary.goals.find((g) => g.path === goalPath);
                     return card && card.audio.length > 0 ? (
                       <div>{prerenderButton(card.path, [card.path], "Pre-render audio")}</div>
                     ) : null;
@@ -736,18 +764,18 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
                 </div>
 
                 <Section title="History">
-                  {habitDetail.history.length === 0 ? (
+                  {goalDetail.history.length === 0 ? (
                     <div className="text-xs text-muted-foreground">
                       No recorded days yet.
                     </div>
                   ) : (
                     <div className="rounded-lg border border-[var(--color-border)] divide-y divide-[var(--color-border)] text-sm">
-                      {habitDetail.history.map((d) => (
+                      {goalDetail.history.map((d) => (
                         <div key={d.day} className="flex items-center gap-3 px-3 py-2">
                           <span className="flex-1 tabular-nums">{d.day}</span>
                           <span className="text-muted-foreground tabular-nums">
                             {d.count}
-                            {habitDetail.habit.minutes != null ? "m" : "×"}
+                            {goalDetail.goal.minutes != null ? "m" : "×"}
                           </span>
                           <span
                             className={`text-xs w-16 text-right ${
@@ -762,7 +790,9 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
                               ? "broke"
                               : d.status === "success"
                                 ? "reached"
-                                : "open"}
+                                : d.status === "exempt"
+                                  ? "exempt"
+                                  : "open"}
                           </span>
                         </div>
                       ))}
@@ -775,8 +805,8 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
         </div>
       )}
 
-      {/* Minutes-habit log prompt: the amount is the whole point of a
-          time habit, so ask instead of ticking one per tap. */}
+      {/* Minutes-goal log prompt: the amount is the whole point of a
+          time goal, so ask instead of ticking one per tap. */}
       <Dialog
         open={logTarget !== null}
         onOpenChange={(o) => {
@@ -786,7 +816,7 @@ export function TodayView({ onRequestSession, onOpenScreen }: Props) {
         <DialogContent className="sm:max-w-sm">
           <DialogTitle>Log minutes</DialogTitle>
           <DialogDescription>
-            {logTarget?.title} — today {logTarget?.today_count ?? 0} / {logTarget?.limit ?? 0} min
+            {logTarget?.title} — today {logTarget?.today_count ?? 0} / {logTarget?.target ?? 0} min
           </DialogDescription>
           <Input
             type="number"

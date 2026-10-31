@@ -727,7 +727,7 @@ async fn reset_app_data(state: State<'_, AppState>) -> Result<ResetReport, Strin
         )?;
         wipe(
             "schedule.db",
-            "DELETE FROM occurrences; DELETE FROM habit_days; DELETE FROM task_instances;",
+            "DELETE FROM occurrences; DELETE FROM goal_days; DELETE FROM task_instances;",
         )?;
     }
 
@@ -2127,8 +2127,8 @@ pub fn run() {
             schedule::v2_context,
             schedule::v2_finish_run,
             schedule::v2_fail_run,
-            schedule::v2_habit_log,
-            schedule::v2_habit_history,
+            schedule::v2_goal_log,
+            schedule::v2_goal_history,
             schedule::v2_purchase,
             schedule::v2_upcoming,
             // Programs (js/*.js): on-demand run contexts (the `js` action

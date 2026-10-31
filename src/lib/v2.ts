@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 // ── Parsed containers (format.rs) ──────────────────────────────────────────
 
-export type Scope = "habits" | "routines" | "tasks" | "all";
+export type Scope = "routines" | "tasks" | "all";
 
 export type Action =
   | { type: "points"; delta: number }
@@ -38,15 +38,29 @@ export interface Routine {
   body: string;
 }
 
+/** A daily goal carried by a task template (`goal:` front-matter). */
+export interface Goal {
+  every: "day";
+  /** `min` = reach the target; `max` = stay under it. */
+  gtype: "min" | "max";
+  /** Count goals tick one per log / completed run. */
+  count: number | null;
+  /** Set (instead of `count`) when the goal logs minutes. */
+  minutes: number | null;
+}
+
 export interface TaskTemplate {
   title: string;
   description: string | null;
   timeframe_secs: number | null;
   timeouts: { after_secs: number; actions: Action[] }[];
   max_timeout_secs: number | null;
+  /** Present when the template is a goal template. */
+  goal: Goal | null;
   success: Action[];
   failure: Action[];
-  /** The raw JS body (everything after the front-matter closer, verbatim). */
+  /** The raw JS body (everything after the front-matter closer, verbatim).
+   * Empty for body-less goal templates — the zero-friction log surface. */
   body: string;
 }
 
@@ -68,11 +82,12 @@ export interface RunOutcome {
   balance: number;
 }
 
-export interface HabitLogResult {
+export interface GoalLogResult {
+  /** The day's total, in the goal's unit. */
   count: number;
-  limit: number;
-  htype: "max" | "min";
-  /** `count` habits tick one per log; `minutes` habits log an amount. */
+  target: number;
+  gtype: "min" | "max";
+  /** `count` goals tick one per log; `minutes` goals log an amount. */
   unit: "count" | "minutes";
   status: string;
   title: string;
@@ -99,16 +114,20 @@ export interface RoutineCard {
   audio: string[];
 }
 
-export interface HabitCard {
+/** A goal template's Today card (goal-aware TaskCard variant). */
+export interface GoalCard {
+  /** Resolved template path (`tasks/<name>.js`) — the goal-day key. */
   path: string;
   title: string;
-  htype: "max" | "min";
-  /** `count` habits tick one per log; `minutes` habits log an amount. */
+  gtype: "min" | "max";
+  /** `count` goals tick one per log; `minutes` goals log an amount. */
   unit: "count" | "minutes";
-  limit: number;
+  target: number;
   today_count: number;
   status: string;
-  /** Audio scripts referenced by the habit's actions. */
+  /** Whether the template carries a session body (Start button). */
+  has_body: boolean;
+  /** Audio scripts referenced by the template (body + actions). */
   audio: string[];
 }
 
@@ -150,7 +169,7 @@ export interface V2Summary {
   pending: { id: number; ts: string; kind: string; payload: string }[];
   ledger: { ts: string; delta: number; reason: string; source: string }[];
   routines: RoutineCard[];
-  habits: HabitCard[];
+  goals: GoalCard[];
   tasks: TaskCard[];
   store: StoreCard[];
   /** Routine occurrences overlapping today (local day). */
@@ -160,36 +179,27 @@ export interface V2Summary {
 export interface ReconcileReport {
   materialized: number;
   lapsed: number;
-  habit_days_evaluated: number;
+  goal_days_evaluated: number;
   tasks_failed: number;
   actions_fired: number;
   lines: string[];
 }
 
-// ── Habit detail (v2_habit_history) ────────────────────────────────────────
+// ── Goal detail (v2_goal_history) ──────────────────────────────────────────
 
-export interface Habit {
-  title: string;
-  htype: "max" | "min";
-  count: number;
-  /** Set (instead of `count`) when the habit logs minutes. */
-  minutes: number | null;
-  success: Action[];
-  failure: Action[];
-  /** Markdown body below the front-matter (rendered in the inspector). */
-  body: string;
-}
-
-export interface HabitDay {
+export interface GoalDay {
   day: string;
   count: number;
   status: string;
 }
 
-export interface HabitDetail {
-  habit: Habit;
+export interface GoalDetail {
+  title: string;
+  goal: Goal;
+  success: Action[];
+  failure: Action[];
   /** Recorded days, newest first. */
-  history: HabitDay[];
+  history: GoalDay[];
 }
 
 // ── Prerender (v2_prerender) ───────────────────────────────────────────────
@@ -254,10 +264,11 @@ export function failRun(runId: string): Promise<RunOutcome> {
   return invoke("v2_fail_run", { runId });
 }
 
-/** Log a habit: one tick for count habits, `minutes` of time for
- * minutes habits (required there, rejected for count habits). */
-export function habitLog(habitRef: string, minutes?: number): Promise<HabitLogResult> {
-  return invoke("v2_habit_log", { habitRef, minutes: minutes ?? null });
+/** Log a goal template's progress: one tick for count goals, `minutes`
+ * of time for minutes goals (required there, rejected for count goals).
+ * This is the zero-friction surface — no instance, no session. */
+export function goalLog(template: string, minutes?: number): Promise<GoalLogResult> {
+  return invoke("v2_goal_log", { template, minutes: minutes ?? null });
 }
 
 export function purchase(entry: string): Promise<RunOutcome> {
@@ -276,9 +287,10 @@ export function dismissPending(id: number): Promise<void> {
   return invoke("economy_dismiss_pending", { id });
 }
 
-/** Habit detail: parsed habit + per-day history (drives the inspector). */
-export function fetchHabitDetail(habitRef: string): Promise<HabitDetail> {
-  return invoke("v2_habit_history", { habitRef });
+/** Goal detail: the parsed goal block, action lists, and per-day history
+ * (drives the goal inspector). */
+export function fetchGoalDetail(template: string): Promise<GoalDetail> {
+  return invoke("v2_goal_history", { template });
 }
 
 /**

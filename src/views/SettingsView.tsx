@@ -1838,7 +1838,7 @@ function FileTreeNode({
 
 /**
  * Shift the engine clock forward/backward to force routine due-windows,
- * lapses, habit-day rollovers, and store restocks without waiting. Each
+ * lapses, goal-day rollovers, and store restocks without waiting. Each
  * skip runs the same `reconcile_schedule` the app performs on view open,
  * so effects always apply through the normal engine path.
  */
@@ -1905,7 +1905,7 @@ function DebugTimeCard() {
       </div>
 
       <p className="text-xs text-[var(--color-muted-foreground)]">
-        Shifts the engine clock (schedules, lapses, habit days) without
+        Shifts the engine clock (schedules, lapses, goal days) without
         touching real wall time. Reconciles after every skip.
       </p>
 

@@ -233,6 +233,7 @@ pub enum OpKind {
     // ── tm:data (§3.1) — engine-curated reads, schema stays private ────
     DataPoints { days: Option<f64> },
     DataOccurrences { container: String, limit: Option<f64> },
+    DataGoalProgress { template: String, days: Option<f64> },
     DataChastity,
     DataToday,
     // ── tm:agent (§9.3) ────────────────────────────────────────────────
@@ -823,6 +824,17 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
             .and_then(|r| r.map(OpValue::Json));
             complete(&req.run, req.op_id, result);
         }
+        OpKind::DataGoalProgress { template, days } => {
+            let agent_dir = req.run.agent_dir.clone();
+            let state_dir = req.run.state_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                data_goal_progress(&agent_dir, &state_dir, &template, days)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
         OpKind::DataChastity => {
             let state_dir = req.run.state_dir.clone();
             let result = tauri::async_runtime::spawn_blocking(move || {
@@ -1225,6 +1237,48 @@ fn data_occurrences(state_dir: &Path, container: &str, limit: Option<f64>) -> Re
     Ok(Value::Array(out))
 }
 
+/// `goalProgress(template, { days })` — newest-first per-day progress for
+/// one goal template: `{ day, count, target, unit, status }` rows, where
+/// `count` is the day's total in the goal's unit (`count` occurrences or
+/// minutes) and `status` is `open | success | failed | exempt`. Default
+/// 30 days, capped at 365.
+fn data_goal_progress(
+    agent_dir: &Path,
+    state_dir: &Path,
+    template: &str,
+    days: Option<f64>,
+) -> Result<Value, String> {
+    let sched = engine_db(state_dir.join("schedule.db"))?;
+    let rel = crate::format::template_to_path(template);
+    let full = crate::bash::resolve_under(agent_dir, &rel)?;
+    let content = std::fs::read_to_string(&full).map_err(|e| format!("`{rel}`: {e}"))?;
+    let (task, _) = crate::format::parse_task(&content);
+    let goal = task
+        .and_then(|t| t.goal)
+        .ok_or_else(|| format!("`{rel}` sets no `goal`"))?;
+    let days = days.unwrap_or(30.0).clamp(1.0, 365.0) as i64;
+    let target = goal.target();
+    let unit = if goal.is_time() { "minutes" } else { "count" };
+    let mut stmt = sched
+        .prepare(
+            "SELECT day, count, status FROM goal_days \
+             WHERE template = ?1 ORDER BY day DESC LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![rel, days], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let out: Vec<Value> = rows
+        .filter_map(Result::ok)
+        .map(|(day, count, status)| {
+            serde_json::json!({ "day": day, "count": count, "target": target, "unit": unit, "status": status })
+        })
+        .collect();
+    Ok(Value::Array(out))
+}
+
 /// `chastity()` — lock state only; the hidden code never crosses to
 /// bodies (§9.2).
 fn data_chastity(state_dir: &Path) -> Value {
@@ -1233,7 +1287,7 @@ fn data_chastity(state_dir: &Path) -> Value {
 }
 
 /// `today()` — the engine's v2 summary shape, curated: the local day,
-/// the balance, today's routine timeline, the habit day-cards, and the
+/// the balance, today's routine timeline, the goal day-cards, and the
 /// open task instances. Everything else the Today view shows (store,
 /// ledger rows, pending queue) is engine-internal noise for a body.
 fn data_today(agent_dir: &Path, state_dir: &Path) -> Result<Value, String> {
@@ -1243,7 +1297,7 @@ fn data_today(agent_dir: &Path, state_dir: &Path) -> Result<Value, String> {
         "day": day,
         "balance": summary.balance,
         "timeline": to_json_value(&summary.timeline)?,
-        "habits": to_json_value(&summary.habits)?,
+        "goals": to_json_value(&summary.goals)?,
         "tasks": to_json_value(&summary.tasks)?,
     }))
 }

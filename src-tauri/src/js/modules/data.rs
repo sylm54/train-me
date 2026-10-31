@@ -6,8 +6,9 @@
 //! export const runId: string;
 //! export function points(days?: number): Promise<{ balance: number; series: { day: string; delta: number; balance: number }[] }>;
 //! export function occurrences(container: string, opts?: { limit?: number }): Promise<{ day: string; status: string }[]>;
+//! export function goalProgress(template: string, opts?: { days?: number }): Promise<{ day: string; count: number; target: number; unit: "count" | "minutes"; status: string }[]>;
 //! export function chastity(): Promise<{ locked: boolean; lockedAt: string | null }>;
-//! export function today(): Promise<{ day: string; balance: number; timeline: …; habits: …; tasks: … }>;
+//! export function today(): Promise<{ day: string; balance: number; timeline: …; goals: …; tasks: … }>;
 //! ```
 //!
 //! `vars` is a frozen plain object baked into the run's synthetic module
@@ -15,7 +16,8 @@
 //! identifies the run for files/DBs the body creates — the only
 //! idempotency tooling (bodies namespace their own outputs by it, e.g.
 //! `out/<runId>.json`). The reads are ops (`js/ops.rs`); `goalProgress`
-//! lands with the goal-grammar phase (it needs the `goal_days` schema).
+//! reads the `goal_days` ledger of a goal template (`tasks/*.js` with a
+//! `goal:` block).
 
 use boa_engine::module::{Module, SyntheticModuleInitializer};
 use boa_engine::object::JsObject;
@@ -28,7 +30,15 @@ use super::super::worker::{js_str, SharedCore};
 use super::ui::{method, spawn_op};
 use super::CoreCapture;
 
-pub const EXPORTS: &[&str] = &["vars", "runId", "points", "occurrences", "chastity", "today"];
+pub const EXPORTS: &[&str] = &[
+    "vars",
+    "runId",
+    "points",
+    "occurrences",
+    "goalProgress",
+    "chastity",
+    "today",
+];
 
 pub fn build(
     core: &SharedCore,
@@ -58,6 +68,10 @@ pub fn build(
                 m.set_export(
                     &JsString::from("occurrences"),
                     method(&core.0, ctx, data_occurrences),
+                )?;
+                m.set_export(
+                    &JsString::from("goalProgress"),
+                    method(&core.0, ctx, data_goal_progress),
                 )?;
                 m.set_export(&JsString::from("chastity"), method(&core.0, ctx, data_chastity))?;
                 m.set_export(&JsString::from("today"), method(&core.0, ctx, data_today))?;
@@ -106,6 +120,39 @@ fn data_occurrences(_t: &JsValue, args: &[JsValue], core: &SharedCore, ctx: &mut
         core,
         ctx,
         OpKind::DataOccurrences { container, limit },
+    ))
+}
+
+fn data_goal_progress(_t: &JsValue, args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    let template = super::string_arg(args, 0, "goalProgress", ctx)?;
+    let days = match args.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => match v.as_object() {
+            Some(obj) => {
+                let d = obj.get(JsString::from("days"), ctx)?;
+                if d.is_undefined() || d.is_null() {
+                    None
+                } else {
+                    let n = d.to_number(ctx)?;
+                    if !n.is_finite() || n < 1.0 {
+                        return Err(JsNativeError::typ()
+                            .with_message("goalProgress: days must be a positive number")
+                            .into());
+                    }
+                    Some(n)
+                }
+            }
+            None => {
+                return Err(JsNativeError::typ()
+                    .with_message("goalProgress: opts must be an object ({ days?: number })")
+                    .into())
+            }
+        },
+        _ => None,
+    };
+    Ok(spawn_op(
+        core,
+        ctx,
+        OpKind::DataGoalProgress { template, days },
     ))
 }
 

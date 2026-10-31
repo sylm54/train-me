@@ -1052,11 +1052,18 @@ if (echoed !== raw) throw new Error("stamped file round trip");
 fn data_today_is_the_curated_summary() {
     let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
-    // A routine with a pending occurrence today, plus one open task.
+    // A routine with a pending occurrence today, one open task, and one
+    // goal template (its day-card shows up in the goals array).
     std::fs::create_dir_all(data_dir.join("agent_data/routines")).unwrap();
     std::fs::write(
         data_dir.join("agent_data/routines/daily.js"),
         "/*---\ntitle: Daily stretch\n---*/\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(data_dir.join("agent_data/tasks")).unwrap();
+    std::fs::write(
+        data_dir.join("agent_data/tasks/stretch-goal.js"),
+        "/*---\ntitle: Stretch goal\ngoal:\n  every: day\n  type: min\n  count: 3\n---*/\n",
     )
     .unwrap();
     let sched = crate::schedule::test_open(&data_dir.join("state/schedule.db"));
@@ -1094,9 +1101,55 @@ if (item.title !== "Daily stretch" || item.status !== "pending") {
 if (t.tasks.length !== 1 || t.tasks[0].title !== "Stretch") {
   throw new Error("tasks: " + JSON.stringify(t.tasks));
 }
-if (!Array.isArray(t.habits)) throw new Error("habits must be an array");
+if (!Array.isArray(t.goals)) throw new Error("goals must be an array");
+const goal = t.goals.find((g) => g.path === "tasks/stretch-goal.js");
+if (!goal) throw new Error("goal card missing: " + JSON.stringify(t.goals));
+if (goal.title !== "Stretch goal" || goal.target !== 3 || goal.unit !== "count") {
+  throw new Error("goal card: " + JSON.stringify(goal));
+}
+if (goal.today_count !== 0 || goal.status !== "open" || goal.has_body !== false) {
+  throw new Error("goal day state: " + JSON.stringify(goal));
+}
 "#;
     let info = run_to_settle(&rt, &data_dir, "routine:today:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn data_goal_progress_reads_the_goal_day_ledger() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let data_dir = tmp.path().to_path_buf();
+    std::fs::create_dir_all(data_dir.join("agent_data/tasks")).unwrap();
+    std::fs::write(
+        data_dir.join("agent_data/tasks/practice.js"),
+        "/*---\ntitle: Practice\ngoal:\n  every: day\n  type: min\n  minutes: 40\n---*/\n",
+    )
+    .unwrap();
+    // `today()` builds the summary, which ensures today's goal row — the
+    // read must see it.
+    let rt = Runtime::new_headless(data_dir.clone());
+    let body = r#"
+import { today, goalProgress } from "tm:data";
+await today();
+const rows = await goalProgress("practice");
+if (!Array.isArray(rows) || rows.length !== 1) {
+  throw new Error("rows: " + JSON.stringify(rows));
+}
+const r = rows[0];
+if (r.target !== 40 || r.unit !== "minutes" || r.status !== "open") {
+  throw new Error("row: " + JSON.stringify(r));
+}
+if (typeof r.day !== "string" || typeof r.count !== "number") {
+  throw new Error("row shape: " + JSON.stringify(r));
+}
+try {
+  await goalProgress("not-a-template-here");
+  throw new Error("missing template must reject");
+} catch (e) {
+  if (!String(e).includes("not-a-template-here")) throw new Error("wrong error: " + e);
+}
+"#;
+    let info = run_to_settle(&rt, &data_dir, "routine:goal-read:1", body);
     assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
 }
 

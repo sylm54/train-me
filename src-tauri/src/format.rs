@@ -1,19 +1,22 @@
-//! Feature-format v3 parser.
+//! Feature-format parser.
 //!
 //! The single canonical parser for the feature grammar: routines
-//! (`routines/*.js`), habits (`habits/*.md`), task templates
-//! (`tasks/*.js`), and store entries (`store/*.json`).
+//! (`routines/*.js`), task templates (`tasks/*.js` — optionally carrying
+//! a `goal` block that makes them daily goals), and store entries
+//! (`store/*.json`).
 //!
 //! Routines and tasks are JS scripts with a **comment front-matter**
 //! block: the file's first line is exactly `/*---`, the block ends with
 //! the first line that is exactly `---*/`, and the interior between them
-//! is `key: value` front-matter (the same grammar habits use — see
-//! [`parse_kv_block`]). Everything after the closing line is the raw JS
-//! body, stored verbatim (byte-exact) and handed to the sandboxed script
-//! runtime by the session runner; the Rust side never interprets it
-//! beyond a regex scan for `.xml` script references ([`script_srcs_in_body`]).
-//! The validator syntax-checks bodies with boa (parse-only, never
-//! evaluated).
+//! is `key: value` front-matter (see [`parse_kv_block`]). Everything
+//! after the closing line is the raw JS body, stored verbatim
+//! (byte-exact) and handed to the sandboxed script runtime by the session
+//! runner; the Rust side never interprets it beyond a regex scan for
+//! `.xml` script references ([`script_srcs_in_body`]). A task body is
+//! optional — a `goal` template with no body is the zero-friction log
+//! surface (a log button / minutes prompt); with a body, completing a
+//! session marks goal progress. The validator syntax-checks bodies with
+//! boa (parse-only, never evaluated).
 //!
 //! Design constraints:
 //!
@@ -32,12 +35,13 @@
 //!     can jump straight to the offending line.
 //!   - **LLM-friendly grammar.** The primary author is the agent, so the
 //!     front-matter accepts what models reliably produce — plain
-//!     scalars, dotted keys (`success.delta: 15`), and inline JSON — and
-//!     rejects what they malform with actionable messages.
+//!     scalars, dotted keys (`success.delta: 15`), indented nested
+//!     blocks (`goal:` + deeper `type: min` lines), and inline JSON —
+//!     and rejects what they malform with actionable messages.
 //!
-//! Front-matter is NOT full YAML: no block nesting, no anchors, no
-//! multi-line strings. That is deliberate; `FORMAT.md` §2.1 is the
-//! contract.
+//! Front-matter is NOT full YAML: no anchors, no multi-line strings.
+//! Nesting is exactly the `key:` + indented children form above. That is
+//! deliberate; `FORMAT.md` §2.1 is the contract.
 
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize};
@@ -157,28 +161,6 @@ impl Serialize for FValue {
     }
 }
 
-/// Extract the front-matter block, if the file starts with one.
-/// Returns `(frontmatter text, body)`. A front-matter that never closes
-/// is treated as absent (mirrors the v1 parser's behavior).
-pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
-    let first_line = content.lines().next().unwrap_or("");
-    if first_line.trim() != "---" {
-        return (None, content.to_string());
-    }
-    let after_open = &content[content.find('\n').map(|i| i + 1).unwrap_or(content.len())..];
-    let mut cursor = 0usize;
-    for line in after_open.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            let fm = after_open[..cursor].to_string();
-            let rest = &after_open[cursor..];
-            let body = rest[rest.find('\n').map(|i| i + 1).unwrap_or(rest.len())..].to_string();
-            return (Some(fm), body);
-        }
-        cursor += line.len();
-    }
-    (None, content.to_string())
-}
-
 /// Is `key` a valid bare or dotted key? `a`, `minHz`, `success.type`.
 fn valid_key(key: &str) -> bool {
     let seg_ok = |s: &str| {
@@ -190,6 +172,9 @@ fn valid_key(key: &str) -> bool {
 }
 
 /// Parse one `key: value` line into `(dotted key, raw value string)`.
+/// The value may be empty — a `key:` line with indented children below it
+/// opens a nested block ([`parse_kv_block`]); with no children it is the
+/// caller's error.
 fn parse_kv_line(line: &str) -> Result<(String, String), String> {
     let Some((key, value)) = line.split_once(':') else {
         return Err("expected `key: value`".to_string());
@@ -200,11 +185,7 @@ fn parse_kv_line(line: &str) -> Result<(String, String), String> {
             "invalid key `{key}` — use lowercase words, optionally dotted (e.g. `limit.daily`)"
         ));
     }
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(format!("`{key}` has an empty value"));
-    }
-    Ok((key.to_string(), value.to_string()))
+    Ok((key.to_string(), value.trim().to_string()))
 }
 
 /// Parse a scalar (non-JSON) value: bool → int → float → (quoted) string.
@@ -262,44 +243,123 @@ pub fn json_to_fvalue(v: serde_json::Value) -> FValue {
 /// config) into a map. `first_line` is the 1-based file line of the
 /// first line in `text`, so diagnostics point at real lines.
 ///
+/// Besides flat `key: value` lines, dotted keys (`success.delta: 15`) and
+/// inline JSON (`success: { … }`), a `key:` line with nothing after the
+/// colon opens a **nested block**: the more-indented lines below it become
+/// that key's map. The three forms are interchangeable per key —
+/// `goal:\n  type: min` ≡ `goal.type: min` ≡ `goal: { "type": "min" }` —
+/// which is what the `goal` grammar builds on.
+///
 /// Lines that fail to parse produce an error diag; the rest of the block
 /// still parses (best-effort).
 pub fn parse_kv_block(text: &str, first_line: usize) -> (FMap, Vec<Diag>) {
-    let mut map = FMap::default();
+    // Materialize the meaningful lines with their indentation: (file
+    // line, indent width in spaces, trimmed content). Blank and
+    // comment-only lines never open or continue blocks.
+    let mut lines: Vec<(usize, usize, String)> = Vec::new();
     let mut diags = Vec::new();
-
     for (i, raw) in text.lines().enumerate() {
         let line_no = first_line + i;
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let content = raw.trim();
+        if content.is_empty() || content.starts_with('#') {
             continue;
         }
-        let (key, value_raw) = match parse_kv_line(line) {
+        let indent = raw.len() - raw.trim_start().len();
+        if raw[..indent].contains('\t') {
+            diags.push(error_at(
+                Some(line_no),
+                "indent with spaces, not tabs (tabs would make block nesting ambiguous)",
+            ));
+            continue;
+        }
+        lines.push((line_no, indent, content.to_string()));
+    }
+    let map = parse_kv_lines(&lines, &mut diags);
+    (map, diags)
+}
+
+/// Recursive core of [`parse_kv_block`]: parse the lines of one block,
+/// whose first line fixes the block's indent. Deeper lines only attach as
+/// the children of a `key:` line; a deeper line after a key that already
+/// had a value is an error (there is nothing for it to belong to).
+fn parse_kv_lines(lines: &[(usize, usize, String)], diags: &mut Vec<Diag>) -> FMap {
+    let mut map = FMap::default();
+    let base = lines.first().map(|(_, i, _)| *i).unwrap_or(0);
+    let mut i = 0;
+    while i < lines.len() {
+        let (line_no, indent, content) = &lines[i];
+        if *indent > base {
+            diags.push(error_at(
+                Some(*line_no),
+                "unexpected indentation — a nested block needs `key:` with no value on its parent line",
+            ));
+            // Skip the stray line and anything at its (deeper) level.
+            i += 1;
+            while i < lines.len() && lines[i].1 >= *indent {
+                i += 1;
+            }
+            continue;
+        }
+        let (key, value_raw) = match parse_kv_line(content) {
             Ok(kv) => kv,
             Err(msg) => {
-                diags.push(error_at(Some(line_no), msg));
+                diags.push(error_at(Some(*line_no), msg));
+                i += 1;
                 continue;
             }
         };
-        let value = if value_raw.starts_with('{') || value_raw.starts_with('[') {
-            match serde_json::from_str::<serde_json::Value>(&value_raw) {
-                Ok(json) => json_to_fvalue(json),
-                Err(e) => {
-                    diags.push(error_at(
-                        Some(line_no),
-                        format!("`{key}`: invalid JSON value: {e}"),
-                    ));
-                    continue;
-                }
+        if value_raw.is_empty() {
+            // `key:` — a nested block when deeper lines follow, an error
+            // when nothing does.
+            let child_start = i + 1;
+            let mut child_end = child_start;
+            while child_end < lines.len() && lines[child_end].1 > *indent {
+                child_end += 1;
             }
-        } else {
-            parse_scalar(&value_raw)
-        };
-        if let Err(msg) = insert_dotted(&mut map, &key, value) {
-            diags.push(error_at(Some(line_no), msg));
+            if child_end > child_start {
+                let child = parse_kv_lines(&lines[child_start..child_end], diags);
+                if map.has(&key) {
+                    diags.push(error_at(
+                        Some(*line_no),
+                        format!("`{key}` is set more than once"),
+                    ));
+                } else {
+                    map.insert(&key, FValue::Map(child));
+                }
+                i = child_end;
+                continue;
+            }
+            diags.push(error_at(Some(*line_no), format!("`{key}` has an empty value")));
+            i += 1;
+            continue;
         }
+        if let Some(value) = parse_kv_value(&key, &value_raw, *line_no, diags) {
+            if let Err(msg) = insert_dotted(&mut map, &key, value) {
+                diags.push(error_at(Some(*line_no), msg));
+            }
+        }
+        i += 1;
     }
-    (map, diags)
+    map
+}
+
+/// A single front-matter value: inline JSON (`{ … }` / `[ … ]`) or a
+/// scalar. `None` (after pushing the diag) when the JSON is malformed.
+fn parse_kv_value(key: &str, value_raw: &str, line_no: usize, diags: &mut Vec<Diag>) -> Option<FValue> {
+    if value_raw.starts_with('{') || value_raw.starts_with('[') {
+        match serde_json::from_str::<serde_json::Value>(value_raw) {
+            Ok(json) => Some(json_to_fvalue(json)),
+            Err(e) => {
+                diags.push(error_at(
+                    Some(line_no),
+                    format!("`{key}`: invalid JSON value: {e}"),
+                ));
+                None
+            }
+        }
+    } else {
+        Some(parse_scalar(value_raw))
+    }
 }
 
 /// Insert `key` (possibly dotted) into `map`, creating intermediate maps.
@@ -535,7 +595,6 @@ pub fn script_srcs_in_body(body: &str) -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
-    Habits,
     Routines,
     Tasks,
     All,
@@ -629,7 +688,7 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
             if template.contains("..") {
                 diags.push(error_at(
                     None,
-                    format!("{sub_ctx}: `template` must be a task name or `tasks/<name>.md` path"),
+                    format!("{sub_ctx}: `template` must be a task name or `tasks/<name>.js` path"),
                 ));
                 return None;
             }
@@ -676,15 +735,27 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
             let duration_secs = req_duration(map, "duration", &sub_ctx, diags)?;
             let scope = match map.get("scope") {
                 Some(FValue::Str(s)) => match s.as_str() {
-                    "habits" => Scope::Habits,
                     "routines" => Scope::Routines,
                     "tasks" => Scope::Tasks,
                     "all" => Scope::All,
+                    // Habits folded into task templates (goal grammar) —
+                    // the scope's failure-side protections live under
+                    // `tasks` now, so say so instead of a bare rejection.
+                    "habits" => {
+                        diags.push(error_at(
+                            None,
+                            format!(
+                                "{sub_ctx}: `scope` habits no longer exists — goal templates are \
+                                 tasks, so their day-end failures are covered by `tasks`"
+                            ),
+                        ));
+                        return None;
+                    }
                     other => {
                         diags.push(error_at(
                             None,
                             format!(
-                                "{sub_ctx}: `scope` must be habits, routines, tasks, or all (got `{other}`)"
+                                "{sub_ctx}: `scope` must be routines, tasks, or all (got `{other}`)"
                             ),
                         ));
                         return None;
@@ -693,7 +764,7 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
                 _ => {
                     diags.push(error_at(
                         None,
-                        format!("{sub_ctx}: `scope` is required (habits, routines, tasks, all)"),
+                        format!("{sub_ctx}: `scope` is required (routines, tasks, all)"),
                     ));
                     return None;
                 }
@@ -968,124 +1039,133 @@ fn parse_limit(map: &FMap, diags: &mut Vec<Diag>) -> Option<Limit> {
     }
 }
 
+/// The `goal` recurrence unit. Only `day` exists for now; the enum keeps
+/// the grammar explicit so wider units (week, …) have a place to land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum HabitType {
-    Max,
+pub enum GoalEvery {
+    Day,
+}
+
+/// `min` = reach the target; `max` = stay under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalType {
     Min,
+    Max,
 }
 
+/// A daily goal carried by a task template (`goal:` front-matter). The
+/// do-surface is orthogonal to the accounting: a template with `goal` and
+/// **no body** is the zero-friction log surface (a log button for count
+/// goals, a minutes prompt for minutes goals); with a body, completing a
+/// session marks progress (count goals +1 per completed run, minutes
+/// goals + elapsed run minutes). Both surfaces just mark progress — the
+/// engine owns the accounting (`goal_days`, §9.1 of the design).
 #[derive(Clone, Debug, Serialize)]
-pub struct Habit {
-    pub title: String,
-    pub htype: HabitType,
-    pub count: u64,
-    /// Time habits log minutes instead of occurrences: `minutes` replaces
-    /// `count` as the daily goal/limit (the two are mutually exclusive).
+pub struct Goal {
+    pub every: GoalEvery,
+    pub gtype: GoalType,
+    /// Count goals tick one per log / completed run.
+    pub count: Option<u64>,
+    /// Minutes goals log an amount instead (`minutes` replaces `count`
+    /// as the daily target — the two units are mutually exclusive).
     pub minutes: Option<u64>,
-    pub success: Vec<Action>,
-    pub failure: Vec<Action>,
-    /// Markdown body below the front-matter (shown in the habit inspector).
-    pub body: String,
 }
 
-impl Habit {
-    /// The daily goal/limit, in the habit's unit (occurrences, or minutes).
-    pub fn limit(&self) -> u64 {
-        self.minutes.unwrap_or(self.count)
+impl Goal {
+    /// The daily target, in the goal's unit (occurrences, or minutes).
+    pub fn target(&self) -> u64 {
+        self.minutes.unwrap_or_else(|| self.count.unwrap_or(1))
     }
 
-    /// True when the habit logs minutes (`minutes:` set) rather than counts.
+    /// True when the goal logs minutes (`minutes:` set) rather than counts.
     pub fn is_time(&self) -> bool {
         self.minutes.is_some()
     }
 }
 
-/// Parse a `habits/*.md` file. Habits are always v2; a `format:` key is
-/// accepted but optional (must be 2 if present).
-pub fn parse_habit(content: &str) -> (Option<Habit>, Vec<Diag>) {
-    let mut diags = Vec::new();
-    let (fm, body) = split_frontmatter(content);
-    let Some(fm) = fm else {
-        diags.push(error_at(
-            None,
-            "habit has no front-matter — start the file with a `---` block",
-        ));
-        return (None, diags);
+/// Parse a template's `goal:` block (absent → `None`). On any error the
+/// diag lands and the goal is `None` — a broken goal must not act as one
+/// (validators reject the file; engine paths refuse error templates).
+fn parse_goal(map: &FMap, diags: &mut Vec<Diag>) -> Option<Goal> {
+    let g = match map.get("goal") {
+        None => return None,
+        Some(FValue::Map(g)) => g,
+        Some(_) => {
+            diags.push(error_at(
+                None,
+                "`goal` must be a map (every/type + count or minutes), e.g.\n\
+                 goal:\n  every: day\n  type: min\n  count: 3",
+            ));
+            return None;
+        }
     };
-    let (map, kv_diags) = parse_kv_block(&fm, 2);
-    diags.extend(kv_diags);
-
-    match map.get("format") {
-        None => {}
-        Some(FValue::Int(2)) => {}
-        _ => diags.push(error_at(None, "`format` must be 2")),
-    }
-
-    let title = req_str(&map, "title", "habit", &mut diags).unwrap_or_default();
-    let htype = match map.get("type") {
-        Some(FValue::Str(s)) if s == "max" => HabitType::Max,
-        Some(FValue::Str(s)) if s == "min" => HabitType::Min,
+    let ctx = "`goal`";
+    let every = match g.get("every") {
+        None => GoalEvery::Day,
+        Some(FValue::Str(s)) if s == "day" => GoalEvery::Day,
+        Some(_) => {
+            diags.push(error_at(
+                None,
+                format!("{ctx}: `every` must be `day` (the only recurrence unit for now)"),
+            ));
+            return None;
+        }
+    };
+    let gtype = match g.get("type") {
+        Some(FValue::Str(s)) if s == "min" => GoalType::Min,
+        Some(FValue::Str(s)) if s == "max" => GoalType::Max,
         _ => {
             diags.push(error_at(
                 None,
-                "habit `type` is required and must be `max` (stay under the count) or \
-                 `min` (reach the count)",
+                format!(
+                    "{ctx}: `type` is required and must be `min` (reach the target) or \
+                     `max` (stay under it)"
+                ),
             ));
-            HabitType::Max
+            return None;
         }
     };
-    let count = match get_int(&map, "count", "habit", &mut diags) {
-        Some(c) if c >= 0 => c as u64,
-        Some(c) => {
+    let count = get_int(g, "count", ctx, diags);
+    let minutes = get_int(g, "minutes", ctx, diags);
+    let (count, minutes) = match (count, minutes) {
+        (Some(_), Some(_)) => {
             diags.push(error_at(
                 None,
-                format!("habit `count` must be ≥ 0 (got {c})"),
+                format!("{ctx}: `count` and `minutes` are mutually exclusive — pick one unit"),
             ));
-            0
+            return None;
         }
-        None => 1,
-    };
-    // Time habits log minutes (`minutes: 40` = "do X for 40 min a day")
-    // instead of occurrences; the two units are mutually exclusive.
-    let minutes = match get_int(&map, "minutes", "habit", &mut diags) {
-        Some(m) if m >= 0 => Some(m as u64),
-        Some(m) => {
+        (Some(c), None) => {
+            if c < 0 {
+                diags.push(error_at(None, format!("{ctx}: `count` must be ≥ 0 (got {c})")));
+                return None;
+            }
+            (Some(c as u64), None)
+        }
+        (None, Some(m)) => {
+            if m < 0 {
+                diags.push(error_at(None, format!("{ctx}: `minutes` must be ≥ 0 (got {m})")));
+                return None;
+            }
+            (None, Some(m as u64))
+        }
+        (None, None) => {
             diags.push(error_at(
                 None,
-                format!("habit `minutes` must be ≥ 0 (got {m})"),
+                format!("{ctx} needs `count` or `minutes` as the daily target"),
             ));
-            Some(0)
+            return None;
         }
-        None => None,
     };
-    if minutes.is_some() && map.has("count") {
-        diags.push(error_at(
-            None,
-            "habit `count` and `minutes` are mutually exclusive — pick one unit",
-        ));
-    }
-    let success = get_actions(&map, "success", &mut diags);
-    let failure = get_actions(&map, "failure", &mut diags);
-    warn_unknown_keys(
-        &map,
-        &["format", "title", "type", "count", "minutes", "success", "failure"],
-        "habit",
-        &mut diags,
-    );
-
-    (
-        Some(Habit {
-            title,
-            htype,
-            count,
-            minutes,
-            success,
-            failure,
-            body: body.trim().to_string(),
-        }),
-        diags,
-    )
+    warn_unknown_keys(g, &["every", "type", "count", "minutes"], ctx, diags);
+    Some(Goal {
+        every,
+        gtype,
+        count,
+        minutes,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1101,10 +1181,15 @@ pub struct TaskTemplate {
     pub timeframe_secs: Option<u64>,
     pub timeouts: Vec<TimeoutRule>,
     pub max_timeout_secs: Option<u64>,
+    /// A daily goal makes the template a goal template: engine-side
+    /// day accounting over `goal_days`, with (no body) the zero-friction
+    /// log surface or (with body) sessions that mark progress on
+    /// completion. `None` = a plain session template.
+    pub goal: Option<Goal>,
     pub success: Vec<Action>,
     pub failure: Vec<Action>,
     /// The raw JS body — everything after the `---*/` line, verbatim (same
-    /// contract as [`Routine::body`]).
+    /// contract as [`Routine::body`]). Optional for goal templates.
     pub body: String,
 }
 
@@ -1144,6 +1229,7 @@ pub fn parse_task(content: &str) -> (Option<TaskTemplate>, Vec<Diag>) {
     let description = get_str(&map, "description", "task", &mut diags);
     let timeframe_secs = get_duration(&map, "timeframe", "task", &mut diags);
     let max_timeout_secs = get_duration(&map, "max_timeout", "task", &mut diags);
+    let goal = parse_goal(&map, &mut diags);
     let success = get_actions(&map, "success", &mut diags);
     let failure = get_actions(&map, "failure", &mut diags);
 
@@ -1195,6 +1281,7 @@ pub fn parse_task(content: &str) -> (Option<TaskTemplate>, Vec<Diag>) {
             "timeframe",
             "timeouts",
             "max_timeout",
+            "goal",
             "success",
             "failure",
         ],
@@ -1209,6 +1296,7 @@ pub fn parse_task(content: &str) -> (Option<TaskTemplate>, Vec<Diag>) {
             timeframe_secs,
             timeouts,
             max_timeout_secs,
+            goal,
             success,
             failure,
             body,
@@ -1635,7 +1723,7 @@ mod tests {
         ))
         .is_empty());
         assert!(errs(&actions_from(
-            "success.type: exemption\nsuccess.duration: 24h\nsuccess.scope: habits"
+            "success.type: exemption\nsuccess.duration: 24h\nsuccess.scope: tasks"
         ))
         .is_empty());
         assert!(errs(&actions_from("success: { \"type\": \"bogus\" }"))
@@ -1644,6 +1732,19 @@ mod tests {
         assert!(errs(&actions_from("success: { \"type\": \"points\" }"))
             .iter()
             .any(|m| m.contains("`delta`")));
+    }
+
+    #[test]
+    fn exemption_scope_habits_is_rejected_with_a_fix() {
+        // `habits` died with the goal grammar — the parser must say where
+        // the protection went instead of a bare bad-value error.
+        let d = actions_from("success: { \"type\": \"exemption\", \"duration\": \"24h\", \"scope\": \"habits\" }");
+        assert!(
+            errs(&d).iter().any(|m| m.contains("goal templates are tasks")),
+            "{d:?}"
+        );
+        let d2 = actions_from("success: { \"type\": \"exemption\", \"duration\": \"24h\", \"scope\": \"weekly\" }");
+        assert!(errs(&d2).iter().any(|m| m.contains("must be routines, tasks, or all")));
     }
 
     #[test]
@@ -1856,6 +1957,51 @@ fn screen_grammar_is_title_and_nothing_else() {
         .any(|m| m.contains("never closed")));
 }
 
+    #[test]
+    fn kv_nested_blocks_dotted_and_flow_agree() {
+        // The `goal:` + indented children form…
+        let (nested, d) = parse_kv_block("goal:\n  every: day\n  type: min\n  count: 3\n", 1);
+        assert!(d.is_empty(), "{d:?}");
+        // …dotted keys…
+        let (dotted, d1) = parse_kv_block(
+            "goal.every: day\ngoal.type: min\ngoal.count: 3\n",
+            1,
+        );
+        assert!(d1.is_empty(), "{d1:?}");
+        // …and inline JSON produce the same map.
+        let (flow, d2) = parse_kv_block(
+            "goal: { \"every\": \"day\", \"type\": \"min\", \"count\": 3 }\n",
+            1,
+        );
+        assert!(d2.is_empty(), "{d2:?}");
+        fn as_map(v: Option<&FValue>) -> &FMap {
+            match v {
+                Some(FValue::Map(m)) => m,
+                _ => panic!("expected a map, got {v:?}"),
+            }
+        }
+        for m in [as_map(nested.get("goal")), as_map(dotted.get("goal")), as_map(flow.get("goal"))] {
+            assert_eq!(m.get("every"), Some(&FValue::Str("day".into())));
+            assert_eq!(m.get("type"), Some(&FValue::Str("min".into())));
+            assert_eq!(m.get("count"), Some(&FValue::Int(3)));
+        }
+
+        // A `key:` line with no children is still the old empty-value
+        // error; a deeper line after a valued key says what's wrong.
+        let (_, d) = parse_kv_block("title:\n", 1);
+        assert!(errs(&d).iter().any(|m| m.contains("empty value")));
+        let (_, d) = parse_kv_block("title: x\n  stray: deeper\n", 1);
+        assert!(errs(&d).iter().any(|m| m.contains("unexpected indentation")));
+        // Mixing forms on one key is a duplicate, not a merge.
+        let (_, d) = parse_kv_block("goal: { \"type\": \"min\" }\ngoal:\n  type: max\n", 1);
+        assert!(errs(&d).iter().any(|m| m.contains("set more than once")));
+        // Sibling keys after a closed nested block return to the top level.
+        let (map, d) = parse_kv_block("goal:\n  type: min\n  count: 1\ntitle: T\n", 1);
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(map.get("title"), Some(&FValue::Str("T".into())));
+        assert!(matches!(map.get("goal"), Some(FValue::Map(_))));
+    }
+
     // ── containers ─────────────────────────────────────────────────────
 
     #[test]
@@ -1934,36 +2080,64 @@ fn screen_grammar_is_title_and_nothing_else() {
     }
 
     #[test]
-    fn habit_defaults_and_errors() {
-        let good = "---\ntitle: No X\ntype: max\ncount: 0\n---\ndescription\n";
-        let (h, d) = parse_habit(good);
+    fn task_goal_happy_paths_in_all_three_forms() {
+        // Nested block form, no body — the zero-friction log surface.
+        let nested = "/*---\ntitle: Cold shower\ngoal:\n  every: day\n  type: min\n  count: 3\n\
+                      success: { \"type\": \"points\", \"delta\": 5 }\n---*/\n";
+        let (t, d) = parse_task(nested);
         assert!(errs(&d).is_empty(), "{d:?}");
-        let h = h.expect("parsed");
-        assert_eq!(h.count, 0);
+        let t = t.expect("parsed");
+        let g = t.goal.expect("goal");
+        assert_eq!(g.gtype, GoalType::Min);
+        assert_eq!(g.count, Some(3));
+        assert_eq!(g.minutes, None);
+        assert_eq!(g.target(), 3);
+        assert!(!g.is_time());
+        assert!(t.body.is_empty(), "body-less goal template is legal");
 
-        let (h2, d2) = parse_habit("---\ntitle: Y\ntype: min\n---\n");
-        assert!(errs(&d2).is_empty());
-        assert_eq!(h2.expect("parsed").count, 1, "count defaults to 1");
-
-        let (_, d3) = parse_habit("---\ntitle: Z\ntype: sideways\n---\n");
-        assert!(errs(&d3).iter().any(|m| m.contains("`max`")));
+        // Dotted form with a minutes goal and a body.
+        let dotted = "/*---\ntitle: Practice\ngoal.type: min\ngoal.minutes: 40\n---*/\nawait wait(\"25m\");\n";
+        let (t, d) = parse_task(dotted);
+        assert!(errs(&d).is_empty(), "{d:?}");
+        let g = t.expect("parsed").goal.expect("goal");
+        assert_eq!(g.minutes, Some(40));
+        assert_eq!(g.target(), 40);
+        assert!(g.is_time());
     }
 
     #[test]
-    fn habit_minutes_mode() {
-        let (h, d) = parse_habit("---\ntitle: Practice\ntype: min\nminutes: 40\n---\n");
+    fn task_goal_errors() {
+        // `every` is optional but must be `day` when present.
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  type: min\n  count: 1\n---*/\n");
+        assert!(errs(&d).is_empty(), "every defaults to day: {d:?}");
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  every: week\n  type: min\n  count: 1\n---*/\n");
+        assert!(errs(&d).iter().any(|m| m.contains("`every` must be `day`")), "{d:?}");
+
+        // type is required.
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  count: 1\n---*/\n");
+        assert!(errs(&d).iter().any(|m| m.contains("`type` is required")), "{d:?}");
+
+        // count and minutes are mutually exclusive.
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  type: min\n  count: 2\n  minutes: 40\n---*/\n");
+        assert!(errs(&d).iter().any(|m| m.contains("mutually exclusive")), "{d:?}");
+
+        // One unit is required.
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  type: min\n---*/\n");
+        assert!(errs(&d).iter().any(|m| m.contains("`count` or `minutes`")), "{d:?}");
+
+        // `goal` must be a map.
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal: 3\n---*/\n");
+        assert!(errs(&d).iter().any(|m| m.contains("`goal` must be a map")), "{d:?}");
+
+        // Negative targets error; unknown keys inside `goal` warn.
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  type: max\n  count: -1\n---*/\n");
+        assert!(errs(&d).iter().any(|m| m.contains("`count` must be ≥ 0")), "{d:?}");
+        let (_, d) = parse_task("/*---\ntitle: X\ngoal:\n  type: max\n  count: 0\n  bogus: 1\n---*/\n");
+        assert!(warns(&d).iter().any(|m| m.contains("unknown key `bogus`")), "{d:?}");
+        // A max-0 goal (a prohibition) parses clean.
+        let (t, d) = parse_task("/*---\ntitle: X\ngoal:\n  type: max\n  count: 0\n---*/\n");
         assert!(errs(&d).is_empty(), "{d:?}");
-        let h = h.expect("parsed");
-        assert_eq!(h.minutes, Some(40));
-        assert_eq!(h.limit(), 40);
-        assert!(h.is_time());
-
-        // Both units is an authoring mistake.
-        let (_, d2) = parse_habit("---\ntitle: Q\ntype: min\ncount: 2\nminutes: 40\n---\n");
-        assert!(errs(&d2).iter().any(|m| m.contains("mutually exclusive")), "{d2:?}");
-
-        let (_, d3) = parse_habit("---\ntitle: R\ntype: max\nminutes: -5\n---\n");
-        assert!(errs(&d3).iter().any(|m| m.contains("`minutes` must be ≥ 0")), "{d3:?}");
+        assert_eq!(t.expect("parsed").goal.expect("goal").count, Some(0));
     }
 
     #[test]
@@ -1992,7 +2166,7 @@ fn screen_grammar_is_title_and_nothing_else() {
     #[test]
     fn store_entry_happy_and_missing_price() {
         let good = "{ \"title\": \"Pass\", \"price\": 25, \"stock\": 3, \"restock\": \"0 0 * * 1\", \
-                     \"action\": { \"type\": \"exemption\", \"duration\": \"24h\", \"scope\": \"habits\" } }";
+                     \"action\": { \"type\": \"exemption\", \"duration\": \"24h\", \"scope\": \"tasks\" } }";
         let (s, d) = parse_store_entry(good);
         assert!(errs(&d).is_empty(), "{d:?}");
         assert_eq!(s.expect("parsed").price, 25);
@@ -2031,22 +2205,34 @@ fn screen_grammar_is_title_and_nothing_else() {
         assert!(t.limit.is_some());
         assert!(t.cooldown_secs.is_some());
 
-        let habit = include_str!("../../examples/habit.md");
-        let (_, hd) = parse_habit(habit);
-        assert!(errs(&hd).is_empty(), "habit.md: {hd:?}");
-        assert!(warns(&hd).is_empty(), "habit.md: {hd:?}");
+        // The goal examples: a body-less count goal (zero-friction log
+        // surface) and a minutes goal with a session body.
+        let goal = include_str!("../../examples/task-goal.js");
+        let (g, gd) = parse_task(goal);
+        assert!(errs(&gd).is_empty(), "task-goal.js: {gd:?}");
+        assert!(warns(&gd).is_empty(), "task-goal.js: {gd:?}");
+        let g = g.expect("parses");
+        let goal_def = g.goal.expect("goal");
+        assert_eq!(goal_def.gtype, GoalType::Min);
+        assert_eq!(goal_def.count, Some(3));
+        assert!(g.body.trim().is_empty(), "the count goal ships body-less");
 
-        let habit_time = include_str!("../../examples/habit-time.md");
-        let (ht, htd) = parse_habit(habit_time);
-        assert!(errs(&htd).is_empty(), "habit-time.md: {htd:?}");
-        assert!(warns(&htd).is_empty(), "habit-time.md: {htd:?}");
-        assert_eq!(ht.expect("parses").minutes, Some(40));
+        let goal_time = include_str!("../../examples/task-goal-time.js");
+        let (gt, gtd) = parse_task(goal_time);
+        assert!(errs(&gtd).is_empty(), "task-goal-time.js: {gtd:?}");
+        assert!(warns(&gtd).is_empty(), "task-goal-time.js: {gtd:?}");
+        let gt = gt.expect("parses");
+        let time_def = gt.goal.expect("goal");
+        assert_eq!(time_def.minutes, Some(40));
+        assert!(!gt.body.trim().is_empty());
 
         let task = include_str!("../../examples/task.js");
         let (task, td2) = parse_task(task);
         assert!(errs(&td2).is_empty(), "task.js: {td2:?}");
         assert!(warns(&td2).is_empty(), "task.js: {td2:?}");
-        assert!(!task.expect("parses").body.trim().is_empty());
+        let task = task.expect("parses");
+        assert!(!task.body.trim().is_empty());
+        assert!(task.goal.is_none(), "plain session template carries no goal");
 
         let store = include_str!("../../examples/store.json");
         let (_, sd) = parse_store_entry(store);

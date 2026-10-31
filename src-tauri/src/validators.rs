@@ -8,8 +8,9 @@
 //!   - `conditioning/*.json` (TTS metadata sidecar)
 //!   - `journal/format.json` (journal field definitions)
 //!   - `voice/config.json` (voice-training tracker config)
-//!   - `habits/*.md`, `tasks/*.js`, `store/*.json` (containers parsed by
-//!     `format.rs`)
+//!   - `tasks/*.js`, `store/*.json` (containers parsed by `format.rs`;
+//!     task templates may carry a `goal:` block — daily goal metadata —
+//!     in their front-matter)
 //!
 //! Most of these are parsed leniently at runtime: a bad cron silently
 //! never schedules, an unknown tracker id is dropped, a dangling in-app
@@ -231,118 +232,6 @@ fn map_dow_classic_to_crate(field: &str) -> String {
         i += 1;
     }
     parts.join(",")
-}
-
-// ============================================================================
-// Markdown link extraction + in-app resolution (mirrors links.ts)
-// ============================================================================
-
-/// A markdown link `[text](target)`.
-struct MdLink {
-    target: String,
-}
-
-/// Extract all markdown links from a body. Skips images `![…](…)`.
-fn extract_md_links(body: &str) -> Vec<MdLink> {
-    let mut links = Vec::new();
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            // Skip images: '!' immediately before '['.
-            let is_image = i > 0 && bytes[i - 1] == b'!';
-            // Find matching ']'.
-            if let Some(close_bracket) = find_unescaped(bytes, i + 1, b']') {
-                // Next non-space char must be '('.
-                let mut j = close_bracket + 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    if let Some(close_paren) = find_unescaped(bytes, j + 1, b')') {
-                        let target = &body[j + 1..close_paren];
-                        // Strip an optional title, e.g. `(path "title")`.
-                        let target_clean = target.split_whitespace().next().unwrap_or("").trim();
-                        if !is_image && !target_clean.is_empty() {
-                            links.push(MdLink {
-                                target: target_clean.to_string(),
-                            });
-                        }
-                        i = close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    links
-}
-
-/// Find the next unescaped occurrence of `needle` starting at `from`.
-fn find_unescaped(bytes: &[u8], from: usize, needle: u8) -> Option<usize> {
-    let mut i = from;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Returns `Some(relative_path)` if `href` is an in-app link to a file we
-/// should existence-check, or `None` if it's external / has no file target
-/// (e.g. bare `inventory/…`). Port of `resolveAppPath` from
-/// `links.ts`, restricted to file-bearing targets.
-fn in_app_link_target(href: &str) -> Option<String> {
-    let mut h = href.trim();
-    if h.starts_with("./") {
-        h = &h[2..];
-    }
-    // External scheme or protocol-relative.
-    let scheme_re = regex::Regex::new(r"(?i)^[a-z][a-z0-9+.-]*:").unwrap();
-    if scheme_re.is_match(h) || h.starts_with("//") {
-        return None;
-    }
-    // Strip #fragment.
-    if let Some(hash) = h.find('#') {
-        h = &h[..hash];
-    }
-    let h = h.trim();
-    if h.is_empty() {
-        return None;
-    }
-
-    let segs: Vec<&str> = h.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        return None;
-    }
-
-    // Bare feature names route to a view but have no file target.
-    match h {
-        "inventory" | "inventory/items" | "routines" | "today" => return None,
-        _ => {}
-    }
-
-    let head = segs[0].to_ascii_lowercase();
-    // Map a recognized first segment to the on-disk directory.
-    let dir = match head.as_str() {
-        "routines" | "routine" => "routines",
-        // inventory items live in SQLite, not a file → nothing to check.
-        "inventory" => return None,
-        _ => return None,
-    };
-
-    // Need a second segment (the target file) to existence-check.
-    if segs.len() < 2 {
-        return None;
-    }
-    Some(format!("{}/{}", dir, segs[1..].join("/")))
 }
 
 // ============================================================================
@@ -654,8 +543,9 @@ fn collect_include_srcs(nodes: &[crate::tag_parser::Node]) -> Vec<String> {
 }
 
 // ============================================================================
-// v3 feature-format validators (routines/tasks as .js scripts, habits,
-// store entries — grammar parsed by `format.rs`, see FORMAT.md)
+// v3 feature-format validators (routines/tasks as .js scripts — tasks
+// optionally carrying a `goal:` block — and store entries; grammar parsed
+// by `format.rs`, see FORMAT.md)
 // ============================================================================
 
 /// Convert a parser diagnostic into a report problem, prefixing the line
@@ -768,7 +658,31 @@ fn check_v2_refs(
     for template in &templates {
         let rel = crate::format::template_to_path(template);
         match crate::bash::resolve_under(agent_dir, &rel) {
-            Ok(p) if p.exists() => {}
+            Ok(p) if p.exists() => {
+                // A `task` action on a goal template is a validator error:
+                // a file wears one hat (§9.1). Goal templates are logged
+                // (zero-friction surface) or run directly when they carry
+                // a body — assignment is the session-template path.
+                if let Ok(content) = std::fs::read_to_string(&p) {
+                    if crate::format::parse_task(&content)
+                        .0
+                        .is_some_and(|t| t.goal.is_some())
+                    {
+                        report.push(Problem {
+                            severity: "error".to_string(),
+                            message: format!(
+                                "`task` action references template `{template}`, but it is a goal \
+                                 template (`goal:` in its front-matter) — a file wears one hat; \
+                                 goal templates are logged or run, not assigned"
+                            ),
+                            fix: Some(format!(
+                                "drop the `goal:` block from `{rel}` if it should be assignable, \
+                                 or reference a session template instead"
+                            )),
+                        });
+                    }
+                }
+            }
             _ => report.push(Problem {
                 severity: "error".to_string(),
                 message: format!(
@@ -842,38 +756,10 @@ fn validate_routine_v2(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<F
     reports
 }
 
-/// `habits/*.md`.
-fn validate_habit(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileReport> {
-    let mut report = FileReport::new(rel_path);
-    if !rel_path.to_ascii_lowercase().ends_with(".md") {
-        report.push(err("habit files must use the .md extension"));
-        return vec![report];
-    }
-
-    let (habit, diags) = crate::format::parse_habit(content);
-    for d in diags {
-        report.push(diag_problem(d));
-    }
-
-    let (_, body) = crate::format::split_frontmatter(content);
-    check_md_links(&body, agent_dir, &mut report);
-
-    let mut extra = Vec::new();
-    if let Some(h) = &habit {
-        extra.extend(check_action_refs(
-            &h.success,
-            &h.failure,
-            agent_dir,
-            &mut report,
-        ));
-    }
-
-    let mut reports = vec![report];
-    reports.extend(extra);
-    reports
-}
-
-/// `tasks/*.js`. Same checks as routines (front matter + JS syntax + refs).
+/// `tasks/*.js`. Same checks as routines (front matter + JS syntax + refs),
+/// plus one task-specific rule: a `task` action may not reference a goal
+/// template (`goal:` front-matter) — a file wears one hat; goal templates
+/// are logged or run directly, never assigned ([`check_v2_refs`]).
 fn validate_task(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileReport> {
     let mut report = FileReport::new(rel_path);
     if !rel_path.to_ascii_lowercase().ends_with(".js") {
@@ -952,40 +838,6 @@ fn validate_screen(rel_path: &str, content: &str) -> Vec<FileReport> {
     }
 
     vec![report]
-}
-
-// ============================================================================
-// Shared: cross-file link existence check
-// ============================================================================
-
-fn check_md_links(body: &str, agent_dir: &Path, report: &mut FileReport) {
-    for link in extract_md_links(body) {
-        let Some(target_rel) = in_app_link_target(&link.target) else {
-            continue;
-        };
-        let resolved = match crate::bash::resolve_under(agent_dir, &target_rel) {
-            Ok(p) => p,
-            // Invalid path (escapes sandbox etc.) → report as a bad link.
-            Err(e) => {
-                report.push(Problem {
-                    severity: "error".to_string(),
-                    message: format!("link `{}` points outside the data area ({e})", link.target),
-                    fix: Some(format!("use a relative path like `{target_rel}`")),
-                });
-                continue;
-            }
-        };
-        if !resolved.exists() {
-            report.push(Problem {
-                severity: "error".to_string(),
-                message: format!(
-                    "link `{}` references `{}`, which does not exist",
-                    link.target, target_rel
-                ),
-                fix: Some(format!("create `{target_rel}` or fix the link target")),
-            });
-        }
-    }
 }
 
 // ============================================================================
@@ -1247,20 +1099,6 @@ fn validate_data_files_inner(path: Option<String>, state: &AppState) -> Validate
         }
     }
 
-    // habits/*.md (v2), recursive.
-    for (rel, full) in list_dir_files_recursive("habits", &agent_dir) {
-        if !rel.to_ascii_lowercase().ends_with(".md") || !in_scope_of(&rel) {
-            continue;
-        }
-        let content = std::fs::read_to_string(&full).unwrap_or_default();
-        for r in validate_habit(&rel, &content, &agent_dir) {
-            if r.path.to_ascii_lowercase().ends_with(".xml") {
-                reachable_xml.insert(r.path.clone());
-            }
-            collect(&mut files, &mut errors, &mut warnings, r);
-        }
-    }
-
     // tasks/*.js, recursive.
     for (rel, full) in list_dir_files_recursive("tasks", &agent_dir) {
         if !rel.to_ascii_lowercase().ends_with(".js") || !in_scope_of(&rel) {
@@ -1417,27 +1255,6 @@ mod tests {
             .unwrap();
         // 2026-08-21 is a Friday → next Sunday 20:00 UTC is the 23rd.
         assert_eq!(fire.to_rfc3339(), "2026-08-23T20:00:00+00:00");
-    }
-
-    #[test]
-    fn extract_links_basic_and_image_skipped() {
-        let body = "see [a](conditioning/foo.json) and ![img](x.png) and [b](rule/bar.md)";
-        let links: Vec<String> = extract_md_links(body)
-            .into_iter()
-            .map(|l| l.target)
-            .collect();
-        assert_eq!(links, vec!["conditioning/foo.json", "rule/bar.md"]);
-    }
-
-    #[test]
-    fn in_app_link_resolves_and_skips_external() {
-        assert_eq!(
-            in_app_link_target("routines/dress.md").as_deref(),
-            Some("routines/dress.md")
-        );
-        assert_eq!(in_app_link_target("rules/dress.md"), None);
-        assert_eq!(in_app_link_target("https://x.com"), None);
-        assert_eq!(in_app_link_target("inventory/items#42"), None);
     }
 
     // ── Conditioning script tree validation ──────────────────────────────
@@ -1852,18 +1669,58 @@ mod tests {
     }
 
     #[test]
-    fn v2_habit_dangling_task_template_is_error() {
+    fn task_action_on_a_goal_template_is_error() {
+        // A file wears one hat: `task` actions may only assign session
+        // templates — a goal template (`goal:` front-matter) is logged or
+        // run directly, never assigned.
         let dir = agent_dir_with(&[(
-            "habits/nox.md",
-            "---\ntitle: No X\ntype: max\ncount: 0\nfailure: { \"type\": \"task\", \"template\": \"missing-one\" }\n---\ndesc\n",
+            "tasks/nox.js",
+            "/*---\ntitle: No X\ngoal:\n  every: day\n  type: max\n  count: 0\n---*/\n",
         )]);
-        let content = std::fs::read_to_string(dir.path().join("habits/nox.md")).unwrap();
-        let reports = validate_habit("habits/nox.md", &content, dir.path());
+        let reports = validate_routine_v2(
+            "routines/trigger.js",
+            &"/*---\ntitle: Trigger\nfailure: { \"type\": \"task\", \"template\": \"nox\" }\n---*/\nbody\n".to_string(),
+            dir.path(),
+        );
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, "error");
+        assert!(problems_for(&reports[0])
+            .iter()
+            .any(|m| m.contains("it is a goal template")));
+        // The fix hint names both outs.
+        assert!(reports[0]
+            .problems
+            .iter()
+            .any(|p| p.fix.as_deref().is_some_and(|f| f.contains("drop the `goal:` block"))));
+    }
+
+    #[test]
+    fn task_action_dangling_template_is_error() {
+        let dir = agent_dir_with(&[]);
+        let reports = validate_routine_v2(
+            "routines/trigger.js",
+            &"/*---\ntitle: Trigger\nfailure: { \"type\": \"task\", \"template\": \"missing-one\" }\n---*/\nbody\n".to_string(),
+            dir.path(),
+        );
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, "error");
         assert!(problems_for(&reports[0])
             .iter()
             .any(|m| m.contains("tasks/missing-one.js")));
+    }
+
+    #[test]
+    fn goal_template_lints_clean_and_bodyless_is_fine() {
+        // Dogfood: a body-less goal template passes the full validation —
+        // the empty body is the zero-friction surface, not a problem.
+        let dir = agent_dir_with(&[]);
+        let reports = validate_task(
+            "tasks/goal.js",
+            "/*---\ntitle: Cold shower\ngoal:\n  every: day\n  type: min\n  count: 3\n---*/\n",
+            dir.path(),
+        );
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
     }
 
     #[test]
@@ -1967,11 +1824,11 @@ mod tests {
         let task = include_str!("../../examples/task.js");
         let reports = validate_task("examples/task.js", task, dir.path());
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
-        let habit = include_str!("../../examples/habit.md");
-        let reports = validate_habit("examples/habit.md", habit, dir.path());
+        let goal = include_str!("../../examples/task-goal.js");
+        let reports = validate_task("examples/task-goal.js", goal, dir.path());
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
-        let habit_time = include_str!("../../examples/habit-time.md");
-        let reports = validate_habit("examples/habit-time.md", habit_time, dir.path());
+        let goal_time = include_str!("../../examples/task-goal-time.js");
+        let reports = validate_task("examples/task-goal-time.js", goal_time, dir.path());
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
         let store = include_str!("../../examples/store.json");
         let reports = validate_store_entry("examples/store.json", store, dir.path());

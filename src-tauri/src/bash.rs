@@ -532,8 +532,9 @@ pub fn ensure_agent_dir(data_dir: &Path) -> std::io::Result<()> {
     // Conventional subdirs the agent is expected to populate. We pre-create
     // them so the layout is discoverable on first run; the agent is free to
     // create others. (Layout is the v3 feature format — see FORMAT.md:
-    // routines/*.js, tasks/*.js, habits/*.md, store/*.json.)
-    for sub in ["docs", "routines", "habits", "tasks", "store", "hypnos"] {
+    // routines/*.js, tasks/*.js — optionally with a `goal:` block —,
+    // store/*.json.)
+    for sub in ["docs", "routines", "tasks", "store", "hypnos"] {
         std::fs::create_dir_all(agent.join(sub))?;
     }
     // The old auto-generated RedGIFs discovery snapshot — replaced by the
@@ -554,8 +555,8 @@ pub fn ensure_agent_dir(data_dir: &Path) -> std::io::Result<()> {
 /// are left untouched so edits persist.
 ///
 /// The system prompt's docs (`docs/internal/feature-files.md`) reference
-/// these paths as the formatting standard for routines, tasks, habits,
-/// the store, and TTS scripts.
+/// these paths as the formatting standard for routines, tasks (plain and
+/// goal templates), the store, and TTS scripts.
 fn seed_examples(agent_dir: &Path) -> std::io::Result<()> {
     /// One bundled example: its relative path under `examples/` and its
     /// contents (embedded at compile time from the repo's `examples/` dir).
@@ -573,16 +574,19 @@ fn seed_examples(agent_dir: &Path) -> std::io::Result<()> {
             contents: include_str!("../../examples/routine-tease.js"),
         },
         BundledExample {
-            rel: "examples/habit.md",
-            contents: include_str!("../../examples/habit.md"),
-        },
-        BundledExample {
-            rel: "examples/habit-time.md",
-            contents: include_str!("../../examples/habit-time.md"),
-        },
-        BundledExample {
             rel: "examples/task.js",
             contents: include_str!("../../examples/task.js"),
+        },
+        // Goal templates: daily-goal accounting on a task file. The
+        // count-goal example ships body-less (the zero-friction log
+        // surface); the minutes-goal one carries a session body.
+        BundledExample {
+            rel: "examples/task-goal.js",
+            contents: include_str!("../../examples/task-goal.js"),
+        },
+        BundledExample {
+            rel: "examples/task-goal-time.js",
+            contents: include_str!("../../examples/task-goal-time.js"),
         },
         BundledExample {
             rel: "examples/store.json",

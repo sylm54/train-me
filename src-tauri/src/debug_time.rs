@@ -1,7 +1,7 @@
 //! Debug-only engine clock control ("time machine").
 //!
 //! Lets a debug build shift the engine's notion of "now" so scheduled
-//! routines, lapse windows, habit day boundaries and store restocks can be
+//! routines, lapse windows, goal day boundaries and store restocks can be
 //! exercised without waiting for real time to pass. The offset is a plain
 //! process-global: every engine read of the current time goes through
 //! [`now`] (schedule.rs `utc_now`, economy.rs `now_ts`, run context), so a

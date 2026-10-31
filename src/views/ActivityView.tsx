@@ -62,7 +62,7 @@ interface FeatureTab {
 const FEATURE_TABS: FeatureTab[] = [
   { value: "all", label: "All" },
   { value: "routine", label: "Routines" },
-  { value: "habit", label: "Habits" },
+  { value: "goal", label: "Goals" },
   { value: "script", label: "Scripts" },
   { value: "chastity", label: "Chastity" },
   { value: "inventory", label: "Inventory" },

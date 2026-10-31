@@ -2,10 +2,10 @@
 //!
 //! The source of truth for "what was supposed to happen" — the occurrence
 //! ledger from FORMAT.md §6. Nothing here trusts OS alarms: expected
-//! occurrences (routine × cron fire, habit × local day, task instance)
-//! are materialized idempotently, and [`reconcile`] resolves whatever
-//! lapsed whenever the app is running. Background work (boot receivers,
-//! WorkManager nudges — future) only reduces detection latency; running
+//! occurrences (routine × cron fire, task instance) are materialized
+//! idempotently, and [`reconcile`] resolves whatever lapsed whenever the
+//! app is running. Background work (boot receivers, WorkManager nudges
+//! — future) only reduces detection latency; running
 //! [`reconcile_schedule`] on app open is what makes the engine correct.
 //!
 //! Layout:
@@ -14,16 +14,18 @@
 //!                       `routine:<path>:<due>` / ad-hoc ids for on-demand
 //!                       starts), `pending → in_progress → completed |
 //!                       failed | lapsed | lapsed-exempt`.
-//!   - `habit_days`    — per-habit daily counters (`open → success |
-//!                       failed`), evaluated at day boundaries.
+//!   - `goal_days`     — per-template daily counters for goal templates
+//!                       (`tasks/*.js` with a `goal:` block;
+//!                       `open → success | failed | exempt`), evaluated
+//!                       lazily at day boundaries.
 //!   - `task_instances`— assigned template instances with deadline,
 //!                       escalation timeouts, and their fired markers.
 //!
 //! Actions are executed by [`execute_actions`], idempotently keyed by a
-//! `source` prefix (occurrence/instance id + action index) — the economy
-//! ledger's UNIQUE(source) turns any double evaluation into a no-op.
-//! Failure-side actions respect active exemptions (which also protect
-//! streaks by suppressing the break-causing activity log entry);
+//! `source` prefix (occurrence/instance/goal id + action index) — the
+//! economy ledger's UNIQUE(source) turns any double evaluation into a
+//! no-op. Failure-side actions respect active exemptions (which also
+//! protect streaks by resolving the day `exempt` instead of `failed`);
 //! success-side actions always fire.
 
 use std::path::Path;
@@ -37,7 +39,7 @@ use crate::format::{self, Action};
 use crate::AppState;
 
 /// How far back reconcile looks for un-materialized cron fires / unevaluated
-/// habit days. Anything older is treated as intentionally forgotten.
+/// goal days. Anything older is treated as intentionally forgotten.
 const LOOKBACK_SECS: i64 = 36 * 3600;
 /// How far ahead occurrences are materialized (for the Today view).
 const HORIZON_SECS: i64 = 24 * 3600;
@@ -59,18 +61,20 @@ CREATE TABLE IF NOT EXISTS occurrences (
 );
 CREATE INDEX IF NOT EXISTS idx_occ_container ON occurrences(container);
 CREATE INDEX IF NOT EXISTS idx_occ_status ON occurrences(status);
-CREATE TABLE IF NOT EXISTS habit_days (
-    habit TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS goal_days (
+    template TEXT NOT NULL,
     day TEXT NOT NULL,
     count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'open',
-    PRIMARY KEY (habit, day)
+    PRIMARY KEY (template, day)
 );
 CREATE TABLE IF NOT EXISTS task_instances (
     iid TEXT PRIMARY KEY,
     template TEXT NOT NULL,
     title TEXT NOT NULL,
     assigned TEXT NOT NULL,
+    started TEXT,
+    resolved TEXT,
     deadline TEXT,
     max_timeout TEXT,
     timeouts_json TEXT NOT NULL DEFAULT '[]',
@@ -378,7 +382,6 @@ fn execute_action(
 
 fn scope_label(scope: &format::Scope) -> String {
     match scope {
-        format::Scope::Habits => "habits".to_string(),
         format::Scope::Routines => "routines".to_string(),
         format::Scope::Tasks => "tasks".to_string(),
         format::Scope::All => "all".to_string(),
@@ -533,7 +536,7 @@ fn resolve_task_instance_inner(
 pub struct ReconcileReport {
     pub materialized: usize,
     pub lapsed: usize,
-    pub habit_days_evaluated: usize,
+    pub goal_days_evaluated: usize,
     pub tasks_failed: usize,
     pub actions_fired: usize,
     pub lines: Vec<String>,
@@ -630,27 +633,32 @@ pub fn reconcile_blocking(
         report.lines.extend(lapse.2);
     }
 
-    // ── Habits: ensure today's row, evaluate past days ──────────────────
+    // ── Goal templates: ensure today's row, evaluate past days ──────────
+    // Goal templates are `tasks/*.js` with a `goal:` block; the day row
+    // is keyed by the resolved template path (`tasks/<name>.js`).
     let today = local_day(now);
-    let habits: Vec<(String, format::Habit)> = list_v2_files(agent_dir, "habits", ".md")
+    let goals: Vec<(String, format::TaskTemplate)> = list_v2_files(agent_dir, "tasks", ".js")
         .into_iter()
         .filter_map(|(rel, content)| {
-            format::parse_habit(&content).0.map(|h| (rel, h))
+            format::parse_task(&content)
+                .0
+                .filter(|t| t.goal.is_some())
+                .map(|t| (rel, t))
         })
         .collect();
-    for (rel, _) in &habits {
+    for (rel, _) in &goals {
         let created = sched
             .execute(
-                "INSERT OR IGNORE INTO habit_days (habit, day, count, status) \
+                "INSERT OR IGNORE INTO goal_days (template, day, count, status) \
                  VALUES (?1, ?2, 0, 'open')",
                 rusqlite::params![rel, today],
             )
             .unwrap_or(0);
         report.materialized += created;
     }
-    // Past open days: evaluate under/over the count, fire actions once.
+    // Past open days: evaluate under/over the target, fire actions once.
     let past_rows: Vec<(String, String, i64)> = sched
-        .prepare("SELECT habit, day, count FROM habit_days WHERE status = 'open' AND day < ?1")
+        .prepare("SELECT template, day, count FROM goal_days WHERE status = 'open' AND day < ?1")
         .and_then(|mut stmt| {
             let rows = stmt.query_map(rusqlite::params![today], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -658,22 +666,24 @@ pub fn reconcile_blocking(
             Ok(rows.filter_map(Result::ok).collect::<Vec<_>>())
         })
         .unwrap_or_default();
-    for (habit_rel, day, count) in past_rows {
-        let Some((_, habit)) = habits.iter().find(|(rel, _)| *rel == habit_rel) else {
-            // Habit file deleted — close the day without consequences.
+    for (template_rel, day, count) in past_rows {
+        let Some((_, task)) = goals.iter().find(|(rel, _)| *rel == template_rel) else {
+            // Template deleted or no longer a goal — close the day
+            // without consequences.
             let _ = sched.execute(
-                "UPDATE habit_days SET status = 'success' WHERE habit = ?1 AND day = ?2",
-                rusqlite::params![habit_rel, day],
+                "UPDATE goal_days SET status = 'success' WHERE template = ?1 AND day = ?2",
+                rusqlite::params![template_rel, day],
             );
             continue;
         };
-        let limit = habit.limit() as i64;
-        let success = match habit.htype {
-            format::HabitType::Max => count <= limit,
-            format::HabitType::Min => count >= limit,
+        let Some(goal) = &task.goal else { continue };
+        let target = goal.target() as i64;
+        let success = match goal.gtype {
+            format::GoalType::Max => count <= target,
+            format::GoalType::Min => count >= target,
         };
-        if habit_day_resolve(&sched, &econ, app, agent_dir, &habit_rel, &day, habit, success, &mut report) {
-            report.habit_days_evaluated += 1;
+        if goal_day_resolve(&sched, &econ, app, agent_dir, &template_rel, &day, task, success, &mut report) {
+            report.goal_days_evaluated += 1;
         }
     }
 
@@ -772,48 +782,132 @@ fn resolve_lapsed_routine(
     (lapsed, fired, lines)
 }
 
-/// Resolve a habit day: set status, fire success (always) or failure
-/// (unless exempt). Returns true when the day transitioned.
-fn habit_day_resolve(
+/// Resolve a goal day: set status, fire success (always) or failure
+/// (unless an active exemption covers `tasks` — the day then resolves
+/// `exempt`, which the streak walks treat as neutral, like
+/// `lapsed-exempt` for routines). The status is decided BEFORE the
+/// guarded mark, so a re-reconcile can never re-decide an already-set
+/// day. Returns true when the day transitioned.
+fn goal_day_resolve(
     sched: &Connection,
     econ: &Connection,
     app: Option<&tauri::AppHandle>,
     agent_dir: &Path,
-    habit_rel: &str,
+    template_rel: &str,
     day: &str,
-    habit: &format::Habit,
+    task: &format::TaskTemplate,
     success: bool,
     report: &mut ReconcileReport,
 ) -> bool {
-    let new_status = if success { "success" } else { "failed" };
+    let exempt = !success && economy::exemption_active(econ, "tasks").unwrap_or(false);
+    let new_status = if success {
+        "success"
+    } else if exempt {
+        "exempt"
+    } else {
+        "failed"
+    };
     let marked = sched
         .execute(
-            "UPDATE habit_days SET status = ?3 WHERE habit = ?1 AND day = ?2 AND status = 'open'",
-            rusqlite::params![habit_rel, day, new_status],
+            "UPDATE goal_days SET status = ?3 WHERE template = ?1 AND day = ?2 AND status = 'open'",
+            rusqlite::params![template_rel, day, new_status],
         )
         .unwrap_or(0);
     if marked == 0 {
         return false;
     }
-    let source = format!("habit:{habit_rel}:{day}:{}", if success { "success" } else { "failure" });
+    let source = format!(
+        "goal:{template_rel}:{day}:{}",
+        if success { "success" } else { "failure" }
+    );
     if success {
-        report.actions_fired += habit.success.len();
-        report.lines.extend(execute_actions(
-            econ, sched, app, agent_dir, &habit.success, &source,
-        ));
-    } else if economy::exemption_active(econ, "habits").unwrap_or(false) {
+        report.actions_fired += task.success.len();
         report
             .lines
-            .push(format!("{habit_rel} {day}: failed (exempt — no failure fired)"));
+            .extend(execute_actions(econ, sched, app, agent_dir, &task.success, &source));
+    } else if exempt {
+        report
+            .lines
+            .push(format!("{template_rel} {day}: failed (exempt — no failure fired)"));
     } else {
-        report.actions_fired += habit.failure.len();
-        report.lines.extend(execute_actions(
-            econ, sched, app, agent_dir, &habit.failure, &source,
-        ));
-        log_activity(agent_dir, "habit", "broke", habit_rel);
-        notify(app, "Habit failed", &habit.title);
+        report.actions_fired += task.failure.len();
+        report
+            .lines
+            .extend(execute_actions(econ, sched, app, agent_dir, &task.failure, &source));
+        log_activity(agent_dir, "goal", "broke", template_rel);
+        notify(app, "Goal failed", &task.title);
     }
     true
+}
+
+/// Add `amount` (in the goal's unit) to the template's goal-day for `day`
+/// and evaluate the immediate consequences: a `max` goal breached
+/// (count over the target at log time) fails the day at once; a `min`
+/// goal reached fires success the moment the target is met. Shared by
+/// the log surface (`goal_log_inner`) and session completion
+/// (`finish_run_inner`) — both do-surfaces just mark progress; the
+/// accounting lives here. Returns the human-readable log lines.
+fn apply_goal_progress(
+    sched: &Connection,
+    econ: &Connection,
+    app: Option<&tauri::AppHandle>,
+    agent_dir: &Path,
+    template_rel: &str,
+    task: &format::TaskTemplate,
+    goal: &format::Goal,
+    amount: i64,
+    day: String,
+) -> Result<Vec<String>, String> {
+    sched
+        .execute(
+            "INSERT OR IGNORE INTO goal_days (template, day, count, status) VALUES (?1, ?2, 0, 'open')",
+            rusqlite::params![template_rel, day],
+        )
+        .map_err(|e| e.to_string())?;
+    sched
+        .execute(
+            "UPDATE goal_days SET count = count + ?3 WHERE template = ?1 AND day = ?2",
+            rusqlite::params![template_rel, day, amount],
+        )
+        .map_err(|e| e.to_string())?;
+    let (count, status): (i64, String) = sched
+        .query_row(
+            "SELECT count, status FROM goal_days WHERE template = ?1 AND day = ?2",
+            rusqlite::params![template_rel, day],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Time logs carry their magnitude so the activity log shows what the
+    // minutes went to; count logs keep the bare template path.
+    if goal.is_time() {
+        log_activity(agent_dir, "goal", "log", &format!("{template_rel} +{amount}m"));
+    } else {
+        log_activity(agent_dir, "goal", "log", template_rel);
+    }
+
+    let mut lines = Vec::new();
+    let mut report = ReconcileReport::default();
+    let target = goal.target() as i64;
+    if status == "open" {
+        match goal.gtype {
+            // Any progress beyond the target fails immediately.
+            format::GoalType::Max if count > target => {
+                if goal_day_resolve(sched, econ, app, agent_dir, template_rel, &day, task, false, &mut report) {
+                    lines.push(format!("limit exceeded ({count}/{target}) — failure fired"));
+                }
+            }
+            // Success the moment the target is reached.
+            format::GoalType::Min if count >= target => {
+                if goal_day_resolve(sched, econ, app, agent_dir, template_rel, &day, task, true, &mut report) {
+                    lines.push("goal reached — success fired".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    lines.extend(report.lines);
+    Ok(lines)
 }
 
 /// Escalate elapsed timeouts and fail instances past their deadline.
@@ -1082,7 +1176,13 @@ fn collect_routine_stats(
     }
 }
 
-/// History stats for task instances of one template.
+/// History stats for task instances of one template. For goal templates
+/// the meaningful history is the goal-day ledger, not the (sparser)
+/// session instances — when `goal_days` rows exist for the resolved
+/// template path, `streak`/`best_streak` switch to goal-day semantics
+/// (`success` counts, `exempt` is streak-neutral) and `today_count`
+/// rides along. A goal row exists from the first reconcile onward, so
+/// presence marks the template as a goal.
 fn collect_task_stats(
     sched: &Connection,
     template: &str,
@@ -1125,6 +1225,54 @@ fn collect_task_stats(
     vars.insert("fails".into(), serde_json::json!(fails));
     vars.insert("streak".into(), serde_json::json!(streak));
     vars.insert("best_streak".into(), serde_json::json!(best));
+
+    // Goal-day stats, when this is a goal template with recorded days.
+    let goal_rel = format::template_to_path(template);
+    let goal_statuses: Vec<String> = {
+        let Ok(mut stmt) = sched.prepare(
+            "SELECT status FROM goal_days \
+             WHERE template = ?1 AND status IN ('success', 'failed', 'exempt') ORDER BY day DESC",
+        ) else {
+            return;
+        };
+        let collected = match stmt.query_map([&goal_rel], |r| r.get::<_, String>(0)) {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => return,
+        };
+        collected
+    };
+    if goal_statuses.is_empty() {
+        return;
+    }
+    let mut streak: i64 = 0;
+    for status in &goal_statuses {
+        match status.as_str() {
+            "success" => streak += 1,
+            "exempt" => {}
+            _ => break,
+        }
+    }
+    let mut best: i64 = 0;
+    let mut run: i64 = 0;
+    for status in goal_statuses.iter().rev() {
+        match status.as_str() {
+            "success" => {
+                run += 1;
+                best = best.max(run);
+            }
+            "exempt" => {}
+            _ => run = 0,
+        }
+    }
+    vars.insert("streak".into(), serde_json::json!(streak));
+    vars.insert("best_streak".into(), serde_json::json!(best));
+    if let Ok((today_count, _)) = sched.query_row(
+        "SELECT count, status FROM goal_days WHERE template = ?1 AND day = ?2",
+        rusqlite::params![goal_rel, local_day(utc_now())],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        vars.insert("today_count".into(), serde_json::json!(today_count));
+    }
 }
 
 #[derive(Serialize)]
@@ -1231,8 +1379,9 @@ fn start_run_inner(
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).map_err(|_| format!("unknown task instance `{ref_id}`"))?;
         if !sched.execute(
-            "UPDATE task_instances SET status = 'in_progress' WHERE iid = ?1 AND status IN ('assigned', 'in_progress')",
-            [ref_id],
+            "UPDATE task_instances SET status = 'in_progress', started = COALESCE(started, ?2) \
+             WHERE iid = ?1 AND status IN ('assigned', 'in_progress')",
+            [ref_id, &ts(now)],
         ).map(|n| n > 0).unwrap_or(false) {
             return Err("task instance is no longer open".into());
         }
@@ -1731,14 +1880,16 @@ pub fn finish_run_inner(
         // deadline (`deadline` / `max_timeout`, whichever is sooner), so a
         // completion past that point — or for an already-resolved
         // instance — must not flip it to completed. The failure side
-        // fires (or already fired) from reconcile, exactly once.
+        // fires (or already fired) from reconcile, exactly once. The
+        // resolution timestamp rides the same guarded write, so goal
+        // progress below (which it feeds) can never double-count.
         let marked = sched
             .execute(
-                "UPDATE task_instances SET status = 'completed' WHERE iid = ?1 \
+                "UPDATE task_instances SET status = 'completed', resolved = ?2 WHERE iid = ?1 \
                  AND status IN ('assigned', 'in_progress') \
-                 AND (deadline IS NULL OR deadline >= ?2) \
-                 AND (max_timeout IS NULL OR max_timeout >= ?2)",
-                rusqlite::params![run_id, now_s],
+                 AND (deadline IS NULL OR deadline >= ?3) \
+                 AND (max_timeout IS NULL OR max_timeout >= ?3)",
+                rusqlite::params![run_id, now_s, now_s],
             )
             .map_err(|e| e.to_string())?;
         if marked == 0 {
@@ -1750,8 +1901,52 @@ pub fn finish_run_inner(
                 balance: economy::balance(&econ)?,
             });
         }
-        let actions = task.map(|t| t.success).unwrap_or_default();
-        let lines = execute_actions(&econ, &sched, app, agent_dir, &actions, &format!("{run_id}:success"));
+        let mut lines = Vec::new();
+        if let Some(task) = &task {
+            // Goal templates: completing the session marks progress on
+            // the goal day — count goals +1 per completed run, minutes
+            // goals + the elapsed run minutes (resolved − started,
+            // clamped 1..=1440). The do-surface is orthogonal to the
+            // accounting; this is the session surface's marking step.
+            if let Some(goal) = &task.goal {
+                let template_rel = format::template_to_path(&template);
+                let amount = if goal.is_time() {
+                    let started: Option<String> = sched
+                        .query_row(
+                            "SELECT COALESCE(started, assigned) FROM task_instances WHERE iid = ?1",
+                            [run_id],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    let started = started.as_deref().and_then(economy::parse_ts).unwrap_or(now);
+                    (now - started).num_minutes().clamp(1, 24 * 60)
+                } else {
+                    1
+                };
+                match apply_goal_progress(
+                    &sched,
+                    &econ,
+                    app,
+                    agent_dir,
+                    &template_rel,
+                    task,
+                    goal,
+                    amount,
+                    local_day(now),
+                ) {
+                    Ok(mut goal_lines) => lines.append(&mut goal_lines),
+                    Err(e) => lines.push(format!("goal progress failed: {e}")),
+                }
+            }
+            lines.extend(execute_actions(
+                &econ,
+                &sched,
+                app,
+                agent_dir,
+                &task.success,
+                &format!("{run_id}:success"),
+            ));
+        }
         log_activity(agent_dir, "task", "done", run_id);
         return Ok(RunOutcome {
             lines,
@@ -1823,8 +2018,8 @@ pub fn fail_run_inner(
     // Task instance give-up.
     if let Some((_, template)) = as_task_instance(&sched, run_id) {
         sched.execute(
-            "UPDATE task_instances SET status = 'failed' WHERE iid = ?1",
-            [run_id],
+            "UPDATE task_instances SET status = 'failed', resolved = ?2 WHERE iid = ?1",
+            rusqlite::params![run_id, ts(now)],
         ).map_err(|e| e.to_string())?;
         let full = crate::bash::resolve_under(agent_dir, &format::template_to_path(&template))?;
         let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
@@ -1877,15 +2072,16 @@ fn as_task_instance(sched: &Connection, run_id: &str) -> Option<(String, String)
 }
 
 // ============================================================================
-// Habits + store commands
+// Goal log command (the zero-friction do-surface)
 // ============================================================================
 
 #[derive(Serialize, Debug)]
-pub struct HabitLogResult {
+pub struct GoalLogResult {
+    /// The day's total, in the goal's unit.
     pub count: i64,
-    pub limit: i64,
-    pub htype: String,
-    /// `count` habits tick one per log; `minutes` habits log an amount.
+    pub target: i64,
+    pub gtype: String,
+    /// `count` goals tick one per log; `minutes` goals log an amount.
     pub unit: String,
     pub status: String,
     pub title: String,
@@ -1894,123 +2090,95 @@ pub struct HabitLogResult {
 }
 
 #[tauri::command]
-pub async fn v2_habit_log(
-    habit_ref: String,
+pub async fn v2_goal_log(
+    template: String,
     minutes: Option<i64>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<HabitLogResult, String> {
+) -> Result<GoalLogResult, String> {
     let agent_dir = state.agent_dir.clone();
     let state_dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let sched = open(&state_dir.join("schedule.db"))?;
         let econ = open(&state_dir.join("economy.db"))?;
-        habit_log_inner(&sched, &econ, Some(&app), &agent_dir, &habit_ref, minutes)
+        goal_log_inner(&sched, &econ, Some(&app), &agent_dir, &template, minutes)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Core of `v2_habit_log`, split out so tests can drive it without a Tauri
-/// runtime. Count habits tick one per call; time habits add `minutes`
-/// (1–1440 per call) to the day's total.
-fn habit_log_inner(
+/// Core of `v2_goal_log`, split out so tests can drive it without a Tauri
+/// runtime. Count goals tick one per call; time goals add `minutes`
+/// (1–1440 per call) to the day's total. This is the zero-friction
+/// do-surface for body-less goal templates — it creates no task instance
+/// and starts no session; the accounting is engine-side.
+fn goal_log_inner(
     sched: &Connection,
     econ: &Connection,
     app: Option<&tauri::AppHandle>,
     agent_dir: &Path,
-    habit_ref: &str,
+    template: &str,
     minutes: Option<i64>,
-) -> Result<HabitLogResult, String> {
-    let full = crate::bash::resolve_under(agent_dir, habit_ref)?;
-    let content = std::fs::read_to_string(&full).map_err(|e| e.to_string())?;
-    let (habit, diags) = format::parse_habit(&content);
+) -> Result<GoalLogResult, String> {
+    let rel = format::template_to_path(template);
+    let full = crate::bash::resolve_under(agent_dir, &rel)?;
+    let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
+    let (task, diags) = format::parse_task(&content);
     if let Some(e) = parse_errors(&diags) {
-        return Err(format!("habit invalid: {e}"));
+        return Err(format!("task template invalid: {e}"));
     }
-    let habit = habit.ok_or("habit parse failed")?;
+    let task = task.ok_or("task parse failed")?;
+    let Some(goal) = task.goal.clone() else {
+        return Err(format!("`{rel}` sets no `goal` — there is nothing to log"));
+    };
 
-    // Unit contract: a `minutes` habit takes an amount, a count habit
+    // Unit contract: a `minutes` goal takes an amount, a count goal
     // doesn't (one tap = one occurrence).
-    let amount = match (habit.is_time(), minutes) {
+    let amount = match (goal.is_time(), minutes) {
         (true, Some(m)) if (1..=24 * 60).contains(&m) => m,
         (true, Some(m)) => {
             return Err(format!("minutes must be between 1 and 1440 per log (got {m})"))
         }
         (true, None) => {
-            return Err("this habit logs minutes — pass an amount with each log".into())
+            return Err("this goal logs minutes — pass an amount with each log".into())
         }
         (false, Some(_)) => {
-            return Err("this habit logs counts, one per log — no amount expected".into())
+            return Err("this goal logs counts, one per log — no amount expected".into())
         }
         (false, None) => 1,
     };
 
     let today = local_day(utc_now());
-    sched.execute(
-        "INSERT OR IGNORE INTO habit_days (habit, day, count, status) VALUES (?1, ?2, 0, 'open')",
-        rusqlite::params![habit_ref, today],
-    ).map_err(|e| e.to_string())?;
-    sched.execute(
-        "UPDATE habit_days SET count = count + ?3 WHERE habit = ?1 AND day = ?2",
-        rusqlite::params![habit_ref, today, amount],
-    ).map_err(|e| e.to_string())?;
-    let (count, status): (i64, String) = sched.query_row(
-        "SELECT count, status FROM habit_days WHERE habit = ?1 AND day = ?2",
-        rusqlite::params![habit_ref, today],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).map_err(|e| e.to_string())?;
+    let lines = apply_goal_progress(
+        sched,
+        econ,
+        app,
+        agent_dir,
+        &rel,
+        &task,
+        &goal,
+        amount,
+        today.clone(),
+    )?;
 
-    // Time logs carry their magnitude so the activity log shows what the
-    // minutes went to; count logs keep the bare habit path.
-    if habit.is_time() {
-        log_activity(agent_dir, "habit", "log", &format!("{habit_ref} +{amount}m"));
-    } else {
-        log_activity(agent_dir, "habit", "log", habit_ref);
-    }
-
-    // Immediate consequences at the moment of logging.
-    let limit = habit.limit() as i64;
-    let mut lines = Vec::new();
-    let mut report = ReconcileReport::default();
-    if status == "open" {
-        let resolved = match habit.htype {
-            // Any action beyond the limit fails immediately.
-            format::HabitType::Max if count > limit => {
-                Some(habit_day_resolve(sched, econ, app, agent_dir, habit_ref, &today, &habit, false, &mut report))
-            }
-            // Success the moment the count is reached.
-            format::HabitType::Min if count >= limit => {
-                let r = habit_day_resolve(sched, econ, app, agent_dir, habit_ref, &today, &habit, true, &mut report);
-                if r {
-                    lines.push("goal reached — success fired".to_string());
-                }
-                Some(r)
-            }
-            _ => None,
-        };
-        if resolved == Some(true) && matches!(habit.htype, format::HabitType::Max) {
-            lines.push(format!("limit exceeded ({count}/{limit}) — failure fired"));
-        }
-    }
-    lines.extend(report.lines);
-
-    let (count, status): (i64, String) = sched.query_row(
-        "SELECT count, status FROM habit_days WHERE habit = ?1 AND day = ?2",
-        rusqlite::params![habit_ref, today],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).map_err(|e| e.to_string())?;
-    let unit = if habit.is_time() { "minutes" } else { "count" };
-    Ok(HabitLogResult {
+    let (count, status): (i64, String) = sched
+        .query_row(
+            "SELECT count, status FROM goal_days WHERE template = ?1 AND day = ?2",
+            rusqlite::params![rel, today],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let unit = if goal.is_time() { "minutes" } else { "count" };
+    Ok(GoalLogResult {
         count,
-        limit,
-        htype: match habit.htype {
-            format::HabitType::Max => "max".into(),
-            format::HabitType::Min => "min".into(),
+        target: goal.target() as i64,
+        gtype: match goal.gtype {
+            format::GoalType::Max => "max".into(),
+            format::GoalType::Min => "min".into(),
         },
         unit: unit.into(),
         status,
-        title: habit.title,
+        title: task.title,
         lines,
         balance: economy::balance(econ)?,
     })
@@ -2023,47 +2191,53 @@ pub struct PurchaseResult {
 }
 
 // ============================================================================
-// Habit detail (drives the habit inspector in the Today view)
+// Goal detail (drives the goal inspector in the Today view)
 // ============================================================================
 
 #[derive(Serialize)]
-pub struct HabitDay {
+pub struct GoalDay {
     pub day: String,
     pub count: i64,
     pub status: String,
 }
 
 #[derive(Serialize)]
-pub struct HabitDetail {
-    pub habit: format::Habit,
+pub struct GoalDetail {
+    pub title: String,
+    /// The parsed `goal:` block (target/unit/type), for the inspector.
+    pub goal: format::Goal,
+    pub success: Vec<Action>,
+    pub failure: Vec<Action>,
     /// Recorded days, newest first (capped at 60).
-    pub history: Vec<HabitDay>,
+    pub history: Vec<GoalDay>,
 }
 
 #[tauri::command]
-pub async fn v2_habit_history(
-    habit_ref: String,
+pub async fn v2_goal_history(
+    template: String,
     state: State<'_, AppState>,
-) -> Result<HabitDetail, String> {
+) -> Result<GoalDetail, String> {
     let agent_dir = state.agent_dir.clone();
     let state_dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let sched = open(&state_dir.join("schedule.db"))?;
-        let full = crate::bash::resolve_under(&agent_dir, &habit_ref)?;
-        let content = std::fs::read_to_string(&full).map_err(|e| e.to_string())?;
-        let (habit, diags) = format::parse_habit(&content);
+        let rel = format::template_to_path(&template);
+        let full = crate::bash::resolve_under(&agent_dir, &rel)?;
+        let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
+        let (task, diags) = format::parse_task(&content);
         if let Some(e) = parse_errors(&diags) {
-            return Err(format!("habit invalid: {e}"));
+            return Err(format!("task template invalid: {e}"));
         }
-        let habit = habit.ok_or("habit parse failed")?;
-        let history: Vec<HabitDay> = sched
+        let task = task.ok_or("task parse failed")?;
+        let goal = task.goal.ok_or_else(|| format!("`{rel}` sets no `goal`"))?;
+        let history: Vec<GoalDay> = sched
             .prepare(
-                "SELECT day, count, status FROM habit_days \
-                 WHERE habit = ?1 ORDER BY day DESC LIMIT 60",
+                "SELECT day, count, status FROM goal_days \
+                 WHERE template = ?1 ORDER BY day DESC LIMIT 60",
             )
             .and_then(|mut stmt| {
-                let rows = stmt.query_map([&habit_ref], |r| {
-                    Ok(HabitDay {
+                let rows = stmt.query_map([&rel], |r| {
+                    Ok(GoalDay {
                         day: r.get(0)?,
                         count: r.get(1)?,
                         status: r.get(2)?,
@@ -2072,7 +2246,13 @@ pub async fn v2_habit_history(
                 Ok(rows.filter_map(Result::ok).collect())
             })
             .map_err(|e| e.to_string())?;
-        Ok(HabitDetail { habit, history })
+        Ok(GoalDetail {
+            title: task.title,
+            goal,
+            success: task.success,
+            failure: task.failure,
+            history,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2152,17 +2332,24 @@ pub struct RoutineCard {
     pub audio: Vec<String>,
 }
 
+/// A goal template's Today card: live day progress plus whether the
+/// template carries a session body (with body → the card also offers
+/// starting a session, whose completion marks progress; without → the
+/// zero-friction log surface only).
 #[derive(Serialize, Clone)]
-pub struct HabitCard {
+pub struct GoalCard {
+    /// Resolved template path (`tasks/<name>.js`) — the `goal_days` key.
     pub path: String,
     pub title: String,
-    pub htype: String,
-    /// `count` habits tick one per log; `minutes` habits log an amount.
+    pub gtype: String,
+    /// `count` goals tick one per log; `minutes` goals log an amount.
     pub unit: String,
-    pub limit: i64,
+    pub target: i64,
     pub today_count: i64,
     pub status: String,
-    /// Audio scripts referenced by this habit's actions.
+    /// Whether the template has a (non-empty) module body.
+    pub has_body: bool,
+    /// Audio scripts referenced by the template (body + actions).
     pub audio: Vec<String>,
 }
 
@@ -2227,7 +2414,7 @@ pub struct V2Summary {
     pub pending: Vec<economy::PendingRow>,
     pub ledger: Vec<economy::LedgerRow>,
     pub routines: Vec<RoutineCard>,
-    pub habits: Vec<HabitCard>,
+    pub goals: Vec<GoalCard>,
     pub tasks: Vec<TaskCard>,
     pub store: Vec<StoreCard>,
     /// Routine occurrences overlapping today (local day) — the timeline.
@@ -2336,51 +2523,52 @@ pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Su
             });
         }
 
-        // Habits.
-        let mut habits = Vec::new();
-        for (rel, content) in list_v2_files(&agent_dir, "habits", ".md") {
-            let Some(habit) = format::parse_habit(&content).0 else {
-                continue;
-            };
-            sched.execute(
-                "INSERT OR IGNORE INTO habit_days (habit, day, count, status) VALUES (?1, ?2, 0, 'open')",
-                rusqlite::params![rel, today],
-            ).map_err(|e| e.to_string())?;
-            let (today_count, status): (i64, String) = sched.query_row(
-                "SELECT count, status FROM habit_days WHERE habit = ?1 AND day = ?2",
-                rusqlite::params![rel, today],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            ).map_err(|e| e.to_string())?;
-            // Derived before the literal: `habit.title` moves out of `habit`.
-            let unit = if habit.is_time() { "minutes" } else { "count" };
-            let limit = habit.limit() as i64;
-            habits.push(HabitCard {
-                path: rel,
-                title: habit.title,
-                htype: match habit.htype {
-                    format::HabitType::Max => "max".into(),
-                    format::HabitType::Min => "min".into(),
-                },
-                unit: unit.into(),
-                limit,
-                today_count,
-                status,
-                audio: container_audio(None, &[&habit.success, &habit.failure]),
-            });
-        }
-
-        // Tasks. Open instances only; template audio refs are parsed once
-        // per template file so each card can offer prerender. Keyed by the
-        // resolved template path (templates may be bare names or full
-        // `tasks/…md` paths — see `template_to_path`).
+        // Tasks + goal templates. One parse per template file feeds both
+        // the instance cards' audio map and the goal cards. Goal days are
+        // keyed by the resolved template path (templates may be bare
+        // names or full `tasks/…js` paths — see `template_to_path`);
+        // today's row is ensured so the card always shows live progress.
         let mut template_audio: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
+        let mut goals = Vec::new();
         for (rel, content) in list_v2_files(&agent_dir, "tasks", ".js") {
-            if let Some(t) = format::parse_task(&content).0 {
-                template_audio.insert(
-                    rel,
-                    container_audio(Some(&t.body), &[&t.success, &t.failure]),
-                );
+            let Some(t) = format::parse_task(&content).0 else {
+                continue;
+            };
+            template_audio.insert(
+                rel.clone(),
+                container_audio(Some(&t.body), &[&t.success, &t.failure]),
+            );
+            if let Some(goal) = &t.goal {
+                sched.execute(
+                    "INSERT OR IGNORE INTO goal_days (template, day, count, status) VALUES (?1, ?2, 0, 'open')",
+                    rusqlite::params![rel, today],
+                ).map_err(|e| e.to_string())?;
+                let (today_count, status): (i64, String) = sched.query_row(
+                    "SELECT count, status FROM goal_days WHERE template = ?1 AND day = ?2",
+                    rusqlite::params![rel, today],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).map_err(|e| e.to_string())?;
+                // Derived before the literal: `t.title`/`t.body` move out
+                // of `t` below.
+                let unit = if goal.is_time() { "minutes" } else { "count" };
+                let gtype = match goal.gtype {
+                    format::GoalType::Max => "max",
+                    format::GoalType::Min => "min",
+                };
+                let target = goal.target() as i64;
+                let has_body = !t.body.trim().is_empty();
+                goals.push(GoalCard {
+                    path: rel,
+                    title: t.title,
+                    gtype: gtype.into(),
+                    unit: unit.into(),
+                    target,
+                    today_count,
+                    status,
+                    has_body,
+                    audio: container_audio(Some(&t.body), &[&t.success, &t.failure]),
+                });
             }
         }
         let tasks = {
@@ -2489,7 +2677,7 @@ pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Su
             pending: economy::list_pending(&econ)?,
             ledger: economy::recent_ledger(&econ, 10)?,
             routines,
-            habits,
+            goals,
             tasks,
             store,
             timeline,
@@ -2557,7 +2745,6 @@ pub struct ParsedV2File {
     pub kind: String,
     pub diags: Vec<DiagOut>,
     pub routine: Option<format::Routine>,
-    pub habit: Option<format::Habit>,
     pub task: Option<format::TaskTemplate>,
     pub store: Option<format::StoreEntry>,
 }
@@ -2587,18 +2774,6 @@ pub fn parse_v2_file(path: String, state: State<'_, AppState>) -> Result<ParsedV
                 kind: "routine".into(),
                 diags: to_out(diags),
                 routine,
-                habit: None,
-                task: None,
-                store: None,
-            })
-        }
-        "habits" => {
-            let (habit, diags) = format::parse_habit(&content);
-            Ok(ParsedV2File {
-                kind: "habit".into(),
-                diags: to_out(diags),
-                routine: None,
-                habit,
                 task: None,
                 store: None,
             })
@@ -2609,7 +2784,6 @@ pub fn parse_v2_file(path: String, state: State<'_, AppState>) -> Result<ParsedV
                 kind: "task".into(),
                 diags: to_out(diags),
                 routine: None,
-                habit: None,
                 task,
                 store: None,
             })
@@ -2620,13 +2794,12 @@ pub fn parse_v2_file(path: String, state: State<'_, AppState>) -> Result<ParsedV
                 kind: "store".into(),
                 diags: to_out(diags),
                 routine: None,
-                habit: None,
                 task: None,
                 store,
             })
         }
         other => Err(format!(
-            "`{other}` is not a v2 container directory (routines/, habits/, tasks/, store/)"
+            "`{other}` is not a v2 container directory (routines/, tasks/, store/)"
         )),
     }
 }
@@ -2719,12 +2892,21 @@ mod tests {
         (tmp, agent, state, clock)
     }
 
-    fn habit() -> String {
-        "---\ntitle: No X\ntype: max\ncount: 0\nsuccess: { \"type\": \"points\", \"delta\": 5 }\nfailure: { \"type\": \"points\", \"delta\": -10 }\n---\npositive case\n".to_string()
+    /// A `max, count: 0` goal template (a prohibition), body-less — the
+    /// zero-friction log surface.
+    fn goal_task() -> String {
+        "/*---\ntitle: No X\ngoal:\n  every: day\n  type: max\n  count: 0\nsuccess: { \"type\": \"points\", \"delta\": 5 }\nfailure: { \"type\": \"points\", \"delta\": -10 }\n---*/\n".to_string()
     }
 
-    fn time_habit() -> String {
-        "---\ntitle: Practice\ntype: min\nminutes: 40\nsuccess: { \"type\": \"points\", \"delta\": 5 }\nfailure: { \"type\": \"points\", \"delta\": -10 }\n---\npositive case\n".to_string()
+    /// A `min, minutes: 40` goal template, body-less.
+    fn time_goal_task() -> String {
+        "/*---\ntitle: Practice\ngoal:\n  every: day\n  type: min\n  minutes: 40\nsuccess: { \"type\": \"points\", \"delta\": 5 }\nfailure: { \"type\": \"points\", \"delta\": -10 }\n---*/\n".to_string()
+    }
+
+    /// A `min, count: 3` goal template WITH a session body — completing
+    /// runs marks progress.
+    fn session_goal_task() -> String {
+        "/*---\ntitle: Warmup\ngoal:\n  every: day\n  type: min\n  count: 3\nsuccess: { \"type\": \"points\", \"delta\": 5 }\nfailure: { \"type\": \"points\", \"delta\": -10 }\n---*/\nawait wait(\"1m\");\n".to_string()
     }
 
     #[test]
@@ -2813,39 +2995,59 @@ mod tests {
     }
 
     #[test]
-    fn habit_max_breach_fires_failure_immediately() {
-        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
-        // Insert an open row for TODAY as if logged once already.
+    fn goal_today_is_not_evaluated_by_reconcile() {
+        // Today's row is materialized open; day-end evaluation is lazy —
+        // only PAST days resolve in reconcile.
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
+        let report = reconcile_blocking(&agent, &state, None);
+        assert_eq!(report.goal_days_evaluated, 0, "today not evaluated");
+        assert!(report.materialized >= 1, "today's row ensured: {report:?}");
         let sched = open(&state.join("schedule.db")).unwrap();
-        let today = local_day(utc_now());
-        sched
-            .execute(
-                "INSERT INTO habit_days (habit, day, count, status) VALUES ('habits/nox.md', ?1, 0, 'open')",
-                [&today],
+        let (count, status): (i64, String) = sched
+            .query_row(
+                "SELECT count, status FROM goal_days WHERE template = 'tasks/nox.js'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        drop(sched);
-        let report = reconcile_blocking(&agent, &state, None);
-        assert_eq!(report.habit_days_evaluated, 0, "today not evaluated");
-        let econ = open(&state.join("economy.db")).unwrap();
-        assert_eq!(economy::balance(&econ).unwrap(), 0);
+        assert_eq!((count, status.as_str()), (0, "open"));
         let _ = tmp;
     }
 
     #[test]
-    fn habit_past_day_evaluates_max_under_limit_success() {
-        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
+    fn goal_max_breach_fires_failure_immediately() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let econ = open(&state.join("economy.db")).unwrap();
+        // One log on a max-0 goal breaches at log time.
+        let res = goal_log_inner(&sched, &econ, None, &agent, "nox", None).unwrap();
+        assert_eq!(res.count, 1);
+        assert_eq!(res.status, "failed");
+        assert_eq!(res.gtype, "max");
+        assert_eq!(res.unit, "count");
+        assert!(res.lines.iter().any(|l| l.contains("limit exceeded (1/0)")), "{:?}", res.lines);
+        assert_eq!(economy::balance(&econ).unwrap(), -10, "failure fired at log time");
+        // A second log changes nothing (the day is resolved).
+        let res2 = goal_log_inner(&sched, &econ, None, &agent, "nox", None).unwrap();
+        assert_eq!(res2.count, 2);
+        assert_eq!(economy::balance(&econ).unwrap(), -10);
+        let _ = tmp;
+    }
+
+    #[test]
+    fn goal_past_day_evaluates_max_under_limit_success() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let yesterday = local_day(utc_now() - chrono::Duration::days(1));
         sched
             .execute(
-                "INSERT INTO habit_days (habit, day, count, status) VALUES ('habits/nox.md', ?1, 0, 'open')",
+                "INSERT INTO goal_days (template, day, count, status) VALUES ('tasks/nox.js', ?1, 0, 'open')",
                 [&yesterday],
             )
             .unwrap();
         drop(sched);
         let report = reconcile_blocking(&agent, &state, None);
-        assert!(report.habit_days_evaluated >= 1);
+        assert!(report.goal_days_evaluated >= 1);
         let econ = open(&state.join("economy.db")).unwrap();
         assert_eq!(economy::balance(&econ).unwrap(), 5, "success fired once");
         // Idempotent on re-reconcile.
@@ -2856,26 +3058,26 @@ mod tests {
     }
 
     #[test]
-    fn habit_time_log_reaches_goal_and_fires_success() {
-        let (tmp, agent, state, _clock) = env(&[("habits/practice.md", &time_habit())]);
+    fn goal_time_log_reaches_goal_and_fires_success() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/practice.js", &time_goal_task())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
         // 25 minutes: under the goal, day stays open, nothing fires.
-        let res = habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", Some(25))
+        let res = goal_log_inner(&sched, &econ, None, &agent, "tasks/practice.js", Some(25))
             .unwrap();
         assert_eq!(res.count, 25);
-        assert_eq!(res.limit, 40);
+        assert_eq!(res.target, 40);
         assert_eq!(res.unit, "minutes");
         assert_eq!(res.status, "open");
         assert_eq!(economy::balance(&econ).unwrap(), 0);
         // +15 more reaches 40 — success fires exactly once.
-        let res = habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", Some(15))
+        let res = goal_log_inner(&sched, &econ, None, &agent, "tasks/practice.js", Some(15))
             .unwrap();
         assert_eq!(res.count, 40);
         assert_eq!(res.status, "success");
         assert_eq!(economy::balance(&econ).unwrap(), 5);
         // Logs past a resolved day change nothing.
-        let res = habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", Some(10))
+        let res = goal_log_inner(&sched, &econ, None, &agent, "tasks/practice.js", Some(10))
             .unwrap();
         assert_eq!(res.count, 50);
         assert_eq!(economy::balance(&econ).unwrap(), 5);
@@ -2883,19 +3085,19 @@ mod tests {
     }
 
     #[test]
-    fn habit_time_log_validates_amount() {
-        let (tmp, agent, state, _clock) = env(&[("habits/practice.md", &time_habit())]);
+    fn goal_time_log_validates_amount() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/practice.js", &time_goal_task())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
-        let err = habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", None)
+        let err = goal_log_inner(&sched, &econ, None, &agent, "tasks/practice.js", None)
             .unwrap_err();
         assert!(err.contains("logs minutes"), "{err}");
-        assert!(habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", Some(0)).is_err());
-        assert!(habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", Some(2000)).is_err());
+        assert!(goal_log_inner(&sched, &econ, None, &agent, "tasks/practice.js", Some(0)).is_err());
+        assert!(goal_log_inner(&sched, &econ, None, &agent, "tasks/practice.js", Some(2000)).is_err());
         // Nothing was logged.
         let (count,): (i64,) = sched
             .query_row(
-                "SELECT COALESCE(SUM(count), 0) FROM habit_days WHERE habit = 'habits/practice.md'",
+                "SELECT COALESCE(SUM(count), 0) FROM goal_days WHERE template = 'tasks/practice.js'",
                 [],
                 |r| Ok((r.get(0)?,)),
             )
@@ -2905,33 +3107,207 @@ mod tests {
     }
 
     #[test]
-    fn habit_count_log_rejects_amount() {
-        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
+    fn goal_count_log_rejects_amount() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
-        let err = habit_log_inner(&sched, &econ, None, &agent, "habits/nox.md", Some(5))
+        let err = goal_log_inner(&sched, &econ, None, &agent, "tasks/nox.js", Some(5))
             .unwrap_err();
         assert!(err.contains("no amount expected"), "{err}");
         let _ = tmp;
     }
 
     #[test]
-    fn habit_time_past_day_under_goal_fails() {
-        let (tmp, agent, state, _clock) = env(&[("habits/practice.md", &time_habit())]);
+    fn goal_log_on_a_plain_template_is_rejected() {
+        let (tmp, agent, state, _clock) =
+            env(&[("tasks/plain.js", "/*---\ntitle: Plain\n---*/\nawait wait(\"1m\");\n")]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let econ = open(&state.join("economy.db")).unwrap();
+        let err = goal_log_inner(&sched, &econ, None, &agent, "plain", None).unwrap_err();
+        assert!(err.contains("sets no `goal`"), "{err}");
+        let _ = tmp;
+    }
+
+    /// The zero-friction invariant: logging a body-less goal template
+    /// creates no task instance and starts no session — the button is the
+    /// whole surface.
+    #[test]
+    fn zero_friction_goal_log_creates_no_session() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let econ = open(&state.join("economy.db")).unwrap();
+        goal_log_inner(&sched, &econ, None, &agent, "nox", None).unwrap();
+        let instances: i64 = sched
+            .query_row("SELECT COUNT(*) FROM task_instances", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(instances, 0, "logging must not assign an instance");
+        let _ = tmp;
+    }
+
+    #[test]
+    fn goal_time_past_day_under_goal_fails() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/practice.js", &time_goal_task())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let yesterday = local_day(utc_now() - chrono::Duration::days(1));
         // 25 of 40 minutes — fails at day-end like an unreached `min`.
         sched
             .execute(
-                "INSERT INTO habit_days (habit, day, count, status) VALUES ('habits/practice.md', ?1, 25, 'open')",
+                "INSERT INTO goal_days (template, day, count, status) VALUES ('tasks/practice.js', ?1, 25, 'open')",
                 [&yesterday],
             )
             .unwrap();
         drop(sched);
         let report = reconcile_blocking(&agent, &state, None);
-        assert!(report.habit_days_evaluated >= 1);
+        assert!(report.goal_days_evaluated >= 1);
         let econ = open(&state.join("economy.db")).unwrap();
         assert_eq!(economy::balance(&econ).unwrap(), -10, "25/40 min fails at day end");
+        let _ = tmp;
+    }
+
+    /// A goal template WITH a body: completing sessions marks progress —
+    /// count goals +1 per completed run, and the third completion reaches
+    /// the target and fires the goal's success actions.
+    #[test]
+    fn session_completion_marks_count_goal_progress() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/warmup.js", &session_goal_task())]);
+        for i in 0..3 {
+            let (sched, econ) = (
+                open(&state.join("schedule.db")).unwrap(),
+                open(&state.join("economy.db")).unwrap(),
+            );
+            let iid = format!("task:warmup:{i}");
+            sched
+                .execute(
+                    "INSERT INTO task_instances (iid, template, title, assigned) \
+                     VALUES (?1, 'warmup', 'Warmup', ?2)",
+                    rusqlite::params![iid, ts(utc_now())],
+                )
+                .unwrap();
+            drop(sched);
+            drop(econ);
+            finish_run_inner(&agent, &state, None, &iid).unwrap();
+        }
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let (count, status): (i64, String) = sched
+            .query_row(
+                "SELECT count, status FROM goal_days WHERE template = 'tasks/warmup.js'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 3, "one per completed run");
+        assert_eq!(status, "success", "reaching the target resolved the day");
+        let econ = open(&state.join("economy.db")).unwrap();
+        // Goal success (+5) fired once; the template's own success actions
+        // fired per instance (+0 here — the template's success list is
+        // empty in this fixture, so only the goal's +5 lands... the goal
+        // block carries success +5; the task's `success:` is the same
+        // list, +5 per instance too).
+        assert_eq!(economy::balance(&econ).unwrap(), 20, "3 × task success (+5) + goal success (+5)");
+        let _ = tmp;
+    }
+
+    /// Minutes goals accumulate elapsed run minutes on completion
+    /// (`resolved − started`, clamped 1..=1440).
+    #[test]
+    fn session_completion_marks_minutes_goal_progress() {
+        let task = "/*---\ntitle: Practice\ngoal:\n  every: day\n  type: min\n  minutes: 40\n\
+                    success: { \"type\": \"points\", \"delta\": 5 }\nfailure: { \"type\": \"points\", \"delta\": -10 }\n---*/\nawait wait(\"25m\");\n";
+        let (tmp, agent, state, _clock) = env(&[("tasks/practice.js", task)]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        // A run started 50 minutes ago and just finished → +50 minutes,
+        // which reaches the 40-minute goal at once.
+        sched
+            .execute(
+                "INSERT INTO task_instances (iid, template, title, assigned, started, status) \
+                 VALUES ('task:practice:1', 'practice', 'Practice', ?1, ?1, 'in_progress')",
+                rusqlite::params![ts(utc_now() - chrono::Duration::minutes(50))],
+            )
+            .unwrap();
+        drop(sched);
+        let outcome = finish_run_inner(&agent, &state, None, "task:practice:1").unwrap();
+        assert!(
+            outcome.lines.iter().any(|l| l.contains("goal reached")),
+            "{:?}",
+            outcome.lines
+        );
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let (count, status): (i64, String) = sched
+            .query_row(
+                "SELECT count, status FROM goal_days WHERE template = 'tasks/practice.js'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 50, "elapsed minutes landed");
+        assert_eq!(status, "success");
+        let econ = open(&state.join("economy.db")).unwrap();
+        assert_eq!(economy::balance(&econ).unwrap(), 10, "task success + goal success");
+        let _ = tmp;
+    }
+
+    /// A short session still counts one minute (the clamp's floor) — the
+    /// session surface must mark *something* for a minutes goal.
+    #[test]
+    fn session_completion_minutes_clamp_to_one() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/practice.js", &time_goal_task())]);
+        let sched = open(&state.join("schedule.db")).unwrap();
+        sched
+            .execute(
+                "INSERT INTO task_instances (iid, template, title, assigned, status) \
+                 VALUES ('task:practice:quick', 'practice', 'Practice', ?1, 'in_progress')",
+                rusqlite::params![ts(utc_now() - chrono::Duration::seconds(30))],
+            )
+            .unwrap();
+        drop(sched);
+        finish_run_inner(&agent, &state, None, "task:practice:quick").unwrap();
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let (count, _): (i64, String) = sched
+            .query_row(
+                "SELECT count, status FROM goal_days WHERE template = 'tasks/practice.js'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "sub-minute run counts one minute");
+        let _ = tmp;
+    }
+
+    /// Run-context vars for a goal template carry goal-day semantics:
+    /// `streak` walks `goal_days` (`exempt` neutral), `today_count` is
+    /// the live day total.
+    #[test]
+    fn run_context_carries_goal_day_streak() {
+        let (tmp, _agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
+        {
+            let sched = open(&state.join("schedule.db")).unwrap();
+            let today = local_day(utc_now());
+            let day = |back: i64| local_day(utc_now() - chrono::Duration::days(back));
+            // newest → oldest: success, success, exempt (neutral), failed, success.
+            for (back, status) in [(0, "success"), (1, "success"), (2, "exempt"), (3, "failed"), (4, "success")] {
+                sched
+                    .execute(
+                        "INSERT INTO goal_days (template, day, count, status) VALUES ('tasks/nox.js', ?1, 0, ?2)",
+                        rusqlite::params![day(back), status],
+                    )
+                    .unwrap();
+            }
+            // today_count comes from today's row (count 2 here).
+            sched
+                .execute(
+                    "UPDATE goal_days SET count = 2 WHERE template = 'tasks/nox.js' AND day = ?1",
+                    [&today],
+                )
+                .unwrap();
+        }
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let econ = open(&state.join("economy.db")).unwrap();
+        let vars = build_run_context(&sched, &econ, &state, Some(("task", "nox")));
+        assert_eq!(vars.get("streak").and_then(|v| v.as_i64()), Some(2), "exempt is streak-neutral: {vars:?}");
+        // Longest all-success run: [day-4]=1 and [day-1, day-0]=2 — the
+        // exempt day neither breaks nor counts.
+        assert_eq!(vars.get("best_streak").and_then(|v| v.as_i64()), Some(2), "{vars:?}");
+        assert_eq!(vars.get("today_count").and_then(|v| v.as_i64()), Some(2), "{vars:?}");
         let _ = tmp;
     }
 
@@ -2967,22 +3343,22 @@ mod tests {
     }
 
     #[test]
-    fn exemption_suppresses_failure_but_not_success() {
-        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
+    fn exemption_suppresses_failure_and_marks_the_day_exempt() {
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
         let econ = open(&state.join("economy.db")).unwrap();
         economy::grant_exemption(
             &econ,
-            "habits",
+            "tasks",
             &economy::ts_at(utc_now() + chrono::Duration::hours(1)),
         )
         .unwrap();
         drop(econ);
         let sched = open(&state.join("schedule.db")).unwrap();
         let yesterday = local_day(utc_now() - chrono::Duration::days(1));
-        // count 3 over limit 0 → would fail without exemption.
+        // count 3 over target 0 → would fail without the exemption.
         sched
             .execute(
-                "INSERT INTO habit_days (habit, day, count, status) VALUES ('habits/nox.md', ?1, 3, 'open')",
+                "INSERT INTO goal_days (template, day, count, status) VALUES ('tasks/nox.js', ?1, 3, 'open')",
                 [&yesterday],
             )
             .unwrap();
@@ -2991,6 +3367,16 @@ mod tests {
         assert!(report.lines.iter().any(|l| l.contains("exempt")));
         let econ = open(&state.join("economy.db")).unwrap();
         assert_eq!(economy::balance(&econ).unwrap(), 0, "failure suppressed");
+        // Streak protection: the day resolved `exempt`, not `failed`.
+        let sched = open(&state.join("schedule.db")).unwrap();
+        let status: String = sched
+            .query_row(
+                "SELECT status FROM goal_days WHERE template = 'tasks/nox.js' AND day = ?1",
+                [&yesterday],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "exempt");
         let _ = tmp;
     }
 

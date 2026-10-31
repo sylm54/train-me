@@ -492,23 +492,38 @@ declare module "tm:data" {
   ): Promise<{ day: string; status: string }[]>;
 
   /**
+   * One goal template's per-day progress, newest first (default last 30
+   * days). `count` is the day's total in the goal's unit (occurrences or
+   * minutes); `status` is `open`, `success`, `failed`, or `exempt`
+   * (streak-neutral). Rejects when the template has no `goal:`.
+   */
+  export function goalProgress(
+    template: string,
+    opts?: { days?: number },
+  ): Promise<
+    { day: string; count: number; target: number; unit: "count" | "minutes"; status: string }[]
+  >;
+
+  /**
    * Lock state only — the hidden code never crosses to bodies.
    */
   export function chastity(): Promise<{ locked: boolean; lockedAt: string | null }>;
 
   /**
    * The engine's Today view, curated: the local day, the balance, today's
-   * routine timeline, the habit day-cards, and the open task instances.
+   * routine timeline, the goal day-cards, and the open task instances.
    * `timeline[]`: `{ container, title, occurrence, due, window_end,
-   * status, adhoc }`. `habits[]`: `{ path, title, htype, unit, limit,
-   * today_count, status, audio }`. `tasks[]`: `{ iid, title, template,
-   * deadline, status, audio }`.
+   * status, adhoc }`. `goals[]`: `{ path, title, gtype, unit, target,
+   * today_count, status, has_body, audio }` (goal templates — tasks with
+   * a `goal:` block; `has_body` marks the ones whose completion marks
+   * progress). `tasks[]`: `{ iid, title, template, deadline, status,
+   * audio }`.
    */
   export function today(): Promise<{
     day: string;
     balance: number;
     timeline: Record<string, unknown>[];
-    habits: Record<string, unknown>[];
+    goals: Record<string, unknown>[];
     tasks: Record<string, unknown>[];
   }>;
 }

@@ -3,7 +3,7 @@
  *
  * While the user is in the app, notifications surface as a transient
  * overlay stack (immediate feedback for the gamification loop — points,
- * habit outcomes, queued scripts); when the app isn't foregrounded, they
+ * goal outcomes, queued scripts); when the app isn't foregrounded, they
  * fall back to OS notifications via the existing wrapper. This replaces
  * the old always-OS behavior wired in App.tsx.
  *
