@@ -22,6 +22,24 @@ use crate::AppState;
 #[cfg(debug_assertions)]
 static OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
 
+/// Test-only mutual exclusion around the process-global offset: tests
+/// that SHIFT the clock (js runtime's debug-skip test) and tests that
+/// READ it across assertions (schedule's occurrence/window machinery)
+/// take this lock for their duration, so a shifted clock can never leak
+/// into a parallel test's materialization math.
+#[cfg(test)]
+pub(crate) static TEST_CLOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the test clock lock (poison-tolerant). Held for the test's
+/// duration.
+#[cfg(test)]
+pub(crate) fn lock_test_clock() -> std::sync::MutexGuard<'static, ()> {
+    match TEST_CLOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// The debug offset in seconds. Always `0` in release builds (const-folded).
 pub fn offset_secs() -> i64 {
     #[cfg(debug_assertions)]

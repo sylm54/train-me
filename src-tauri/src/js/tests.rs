@@ -183,6 +183,11 @@ fn debug_time_skip_fast_forwards_a_pending_wait() {
     if !cfg!(debug_assertions) {
         return;
     }
+    // The offset shift below is process-global: hold the test clock
+    // lock so parallel engine-clock readers (the schedule tests, via
+    // their `env()`) never observe the shifted clock (see
+    // `debug_time::TEST_CLOCK`).
+    let _clock = crate::debug_time::lock_test_clock();
     let (tmp, _agent, _state) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());
     let data_dir = tmp.path().to_path_buf();

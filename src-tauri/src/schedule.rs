@@ -2415,7 +2415,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn env(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    #[allow(clippy::type_complexity)]
+    fn env(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        // Engine-clock readers serialize against tests that shift the
+        // debug offset (see `debug_time::TEST_CLOCK`).
+        let clock = crate::debug_time::lock_test_clock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent = tmp.path().join("agent_data");
         let state = tmp.path().join("state");
@@ -2426,7 +2437,7 @@ mod tests {
         }
         ensure_schema(&state.join("schedule.db")).expect("schedule schema");
         economy::ensure_schema(&state.join("economy.db")).expect("economy schema");
-        (tmp, agent, state)
+        (tmp, agent, state, clock)
     }
 
     fn habit() -> String {
@@ -2444,7 +2455,7 @@ mod tests {
         let routine = "/*---\ntitle: Drill\nschedule: * * * * *\ntimeframe: 1m\n\
                        success: { \"type\": \"points\", \"delta\": 15 }\n\
                        failure: { \"type\": \"points\", \"delta\": -5 }\n---*/\nawait wait(\"1m\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", routine)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", routine)]);
         // Pretend the routine has existed for two days (same content hash),
         // so the lookback materializes the missed fires of the past day.
         {
@@ -2496,7 +2507,7 @@ mod tests {
         // the next scheduled fire, not the missed past ones.
         let routine = "/*---\ntitle: Drill\nschedule: * * * * *\ntimeframe: 1m\n\
                        failure: { \"type\": \"points\", \"delta\": -5 }\n---*/\nawait wait(\"1m\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", routine)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", routine)]);
         let report = reconcile_blocking(&agent, &state, None);
         assert!(report.materialized > 0, "future fires materialized: {report:?}");
         assert_eq!(report.lapsed, 0, "no retro-failures for a new routine: {report:?}");
@@ -2510,7 +2521,7 @@ mod tests {
         // Re-writing a routine (here: tightening the schedule) counts as
         // new content — the past of the NEW schedule is not punished either.
         let v1 = "/*---\ntitle: Drill\nschedule: 0 6 * * *\n---*/\nawait log(\"intro\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", v1)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", v1)]);
         reconcile_blocking(&agent, &state, None);
         let v2 = "/*---\ntitle: Drill\nschedule: * * * * *\ntimeframe: 1m\n\
                   failure: { \"type\": \"points\", \"delta\": -5 }\n---*/\nawait wait(\"1m\");\n";
@@ -2524,7 +2535,7 @@ mod tests {
 
     #[test]
     fn habit_max_breach_fires_failure_immediately() {
-        let (tmp, agent, state) = env(&[("habits/nox.md", &habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
         // Insert an open row for TODAY as if logged once already.
         let sched = open(&state.join("schedule.db")).unwrap();
         let today = local_day(utc_now());
@@ -2544,7 +2555,7 @@ mod tests {
 
     #[test]
     fn habit_past_day_evaluates_max_under_limit_success() {
-        let (tmp, agent, state) = env(&[("habits/nox.md", &habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let yesterday = local_day(utc_now() - chrono::Duration::days(1));
         sched
@@ -2567,7 +2578,7 @@ mod tests {
 
     #[test]
     fn habit_time_log_reaches_goal_and_fires_success() {
-        let (tmp, agent, state) = env(&[("habits/practice.md", &time_habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/practice.md", &time_habit())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
         // 25 minutes: under the goal, day stays open, nothing fires.
@@ -2594,7 +2605,7 @@ mod tests {
 
     #[test]
     fn habit_time_log_validates_amount() {
-        let (tmp, agent, state) = env(&[("habits/practice.md", &time_habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/practice.md", &time_habit())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
         let err = habit_log_inner(&sched, &econ, None, &agent, "habits/practice.md", None)
@@ -2616,7 +2627,7 @@ mod tests {
 
     #[test]
     fn habit_count_log_rejects_amount() {
-        let (tmp, agent, state) = env(&[("habits/nox.md", &habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
         let err = habit_log_inner(&sched, &econ, None, &agent, "habits/nox.md", Some(5))
@@ -2627,7 +2638,7 @@ mod tests {
 
     #[test]
     fn habit_time_past_day_under_goal_fails() {
-        let (tmp, agent, state) = env(&[("habits/practice.md", &time_habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/practice.md", &time_habit())]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let yesterday = local_day(utc_now() - chrono::Duration::days(1));
         // 25 of 40 minutes — fails at day-end like an unreached `min`.
@@ -2652,7 +2663,7 @@ mod tests {
                     max_timeout: 1m\n\
                     success: { \"type\": \"points\", \"delta\": 10 }\n\
                     failure: { \"type\": \"points\", \"delta\": -20 }\n---*/\nawait wait(\"1m\");\n";
-        let (tmp, agent, state) = env(&[("tasks/check.js", task)]);
+        let (tmp, agent, state, _clock) = env(&[("tasks/check.js", task)]);
         let sched = open(&state.join("schedule.db")).unwrap();
         let assigned = ts(utc_now() - chrono::Duration::minutes(5));
         sched
@@ -2678,7 +2689,7 @@ mod tests {
 
     #[test]
     fn exemption_suppresses_failure_but_not_success() {
-        let (tmp, agent, state) = env(&[("habits/nox.md", &habit())]);
+        let (tmp, agent, state, _clock) = env(&[("habits/nox.md", &habit())]);
         let econ = open(&state.join("economy.db")).unwrap();
         economy::grant_exemption(
             &econ,
@@ -2728,7 +2739,7 @@ mod tests {
         // it (mark-before-fire gating — same guarantee class as `notification`).
         let routine = "/*---\ntitle: Drill\nschedule: @daily\ntimeframe: 1h\n\
                        failure: { \"type\": \"agent\", \"message\": \"Drill lapsed — follow up with the user.\" }\n---*/\nawait wait(\"1h\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", routine)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", routine)]);
         // One occurrence whose window already closed.
         {
             let sched = open(&state.join("schedule.db")).unwrap();
@@ -2770,7 +2781,7 @@ mod tests {
         // and the run-context vars alongside the occurrence info.
         let routine = "/*---\ntitle: Drill\nschedule: 0 8 * * *\n---*/\nawait wait(\"45m\");\n";
         let task = "/*---\ntitle: Check\n---*/\nawait audio(\"hypnos/x.xml\");\n";
-        let (tmp, agent, state) = env(&[
+        let (tmp, agent, state, _clock) = env(&[
             ("routines/drill.js", routine),
             ("tasks/check.js", task),
         ]);
@@ -2814,7 +2825,7 @@ mod tests {
         let routine = "/*---\ntitle: Drill\nschedule: @daily\ntimeframe: 1h\n\
                        success: { \"type\": \"points\", \"delta\": 10 }\n\
                        failure: { \"type\": \"points\", \"delta\": -20 }\n---*/\nawait wait(\"10m\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", routine)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", routine)]);
         {
             let sched = open(&state.join("schedule.db")).unwrap();
             let past = ts(utc_now() - chrono::Duration::hours(2));
@@ -2864,7 +2875,7 @@ mod tests {
     fn finish_after_window_before_reconcile_is_ignored() {
         let routine = "/*---\ntitle: Drill\nschedule: @daily\ntimeframe: 1h\n\
                        success: { \"type\": \"points\", \"delta\": 10 }\n---*/\nawait wait(\"10m\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", routine)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", routine)]);
         {
             let sched = open(&state.join("schedule.db")).unwrap();
             let started = ts(utc_now() - chrono::Duration::hours(2));
@@ -2905,7 +2916,7 @@ mod tests {
     fn finish_in_window_completes_and_fires_success_once() {
         let routine = "/*---\ntitle: Drill\nschedule: 0 8 * * *\n\
                        success: { \"type\": \"points\", \"delta\": 10 }\n---*/\nawait wait(\"45m\");\n";
-        let (tmp, agent, state) = env(&[("routines/drill.js", routine)]);
+        let (tmp, agent, state, _clock) = env(&[("routines/drill.js", routine)]);
         let run = start_run_inner(&agent, &state, "routine", "routines/drill.js", None).unwrap();
         let outcome = finish_run_inner(&agent, &state, None, &run.run_id).unwrap();
         assert!(
@@ -2944,7 +2955,7 @@ mod tests {
     fn finish_task_respects_deadline_and_status() {
         let task = "/*---\ntitle: Check\n\
                     success: { \"type\": \"points\", \"delta\": 10 }\n---*/\nawait wait(\"1m\");\n";
-        let (tmp, agent, state) = env(&[("tasks/check.js", task)]);
+        let (tmp, agent, state, _clock) = env(&[("tasks/check.js", task)]);
         {
             let sched = open(&state.join("schedule.db")).unwrap();
             let past = ts(utc_now() - chrono::Duration::minutes(5));
@@ -3004,7 +3015,7 @@ mod tests {
     fn resolve_task_instance_finds_assigns_and_reassigns() {
         let task = "/*---\ntitle: Dishes\n\
                     success: { \"type\": \"points\", \"delta\": 5 }\n---*/\nawait wait(\"1m\");\n";
-        let (tmp, agent, state) = env(&[("tasks/dishes.js", task)]);
+        let (tmp, agent, state, _clock) = env(&[("tasks/dishes.js", task)]);
 
         // Read-only: no instance exists → title from the template, no row.
         let info = resolve_task_instance_inner(&agent, &state, "tasks/dishes.js", false).unwrap();
