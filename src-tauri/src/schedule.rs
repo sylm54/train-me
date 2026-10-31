@@ -28,7 +28,7 @@
 //! protect streaks by resolving the day `exempt` instead of `failed`);
 //! success-side actions always fire.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -178,14 +178,17 @@ pub fn log_activity(agent_dir: &Path, feature: &str, action: &str, details: &str
 
 /// List `dir/*.ext` files under the agent dir (non-recursive). Public for
 /// the prerender scanner.
-pub fn list_v2_files(agent_dir: &Path, dir: &str, ext: &str) -> Vec<(String, String)> {
+pub fn list_v2_files(agent_dir: &Path, dir: &str, exts: &[&str]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(agent_dir.join(dir)) else {
         return out;
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.to_ascii_lowercase().ends_with(ext) {
+        if !exts
+            .iter()
+            .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+        {
             continue;
         }
         let rel = format!("{dir}/{name}");
@@ -195,6 +198,28 @@ pub fn list_v2_files(agent_dir: &Path, dir: &str, ext: &str) -> Vec<(String, Str
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// Resolve a template name to its file: `tasks/<name>.js` (the
+/// conventional container) first, then `tasks/<name>.ts` (a TypeScript
+/// template). Returns the sandbox-relative path that exists — the
+/// `goal_days` key convention is exactly this rel string — and errors
+/// naming the conventional path when neither exists.
+fn resolve_template(agent_dir: &Path, template: &str) -> Result<(String, PathBuf), String> {
+    let primary = format::template_to_path(template);
+    let mut candidates = vec![primary.clone()];
+    if let Some(stem) = primary.strip_suffix(".js") {
+        candidates.push(format!("{stem}.ts"));
+    }
+    let mut last_rel = primary.clone();
+    for rel in candidates {
+        last_rel = rel.clone();
+        let full = crate::bash::resolve_under(agent_dir, &rel)?;
+        if full.is_file() {
+            return Ok((rel, full));
+        }
+    }
+    Err(format!("`{last_rel}` does not exist"))
 }
 
 // ============================================================================
@@ -405,8 +430,7 @@ pub fn assign_task_instance(
     template: &str,
     source: &str,
 ) -> Result<(String, String), String> {
-    let rel = format::template_to_path(template);
-    let full = crate::bash::resolve_under(agent_dir, &rel)?;
+    let (rel, full) = resolve_template(agent_dir, template)?;
     let content = std::fs::read_to_string(&full).map_err(|e| format!("`{rel}`: {e}"))?;
     let (task, diags) = format::parse_task(&content);
     let errors: Vec<String> = diags
@@ -515,8 +539,7 @@ fn resolve_task_instance_inner(
     }
 
     // Read-only: parse the template for its display title, creating nothing.
-    let rel = format::template_to_path(normalized);
-    let full = crate::bash::resolve_under(agent_dir, &rel)?;
+    let (rel, full) = resolve_template(agent_dir, normalized)?;
     let content = std::fs::read_to_string(&full).map_err(|e| format!("`{rel}`: {e}"))?;
     let (task, _) = format::parse_task(&content);
     let title = task
@@ -592,7 +615,7 @@ pub fn reconcile_blocking(
     let now = utc_now();
 
     // ── Routines: materialize expected occurrences, resolve lapses ──────
-    for (rel, content) in list_v2_files(agent_dir, "routines", ".js") {
+    for (rel, content) in list_v2_files(agent_dir, "routines", &[".js", ".ts"]) {
         let (Some(routine), _) = format::parse_routine(&content) else {
             continue;
         };
@@ -634,10 +657,11 @@ pub fn reconcile_blocking(
     }
 
     // ── Goal templates: ensure today's row, evaluate past days ──────────
-    // Goal templates are `tasks/*.js` with a `goal:` block; the day row
-    // is keyed by the resolved template path (`tasks/<name>.js`).
+    // Goal templates are `tasks/*` (`.js` or `.ts`) with a `goal:` block;
+    // the day row is keyed by the resolved template path
+    // (`tasks/<name>.js` or `.ts`).
     let today = local_day(now);
-    let goals: Vec<(String, format::TaskTemplate)> = list_v2_files(agent_dir, "tasks", ".js")
+    let goals: Vec<(String, format::TaskTemplate)> = list_v2_files(agent_dir, "tasks", &[".js", ".ts"])
         .into_iter()
         .filter_map(|(rel, content)| {
             format::parse_task(&content)
@@ -1032,8 +1056,7 @@ fn load_task_failure(sched: &Connection, agent_dir: &Path, iid: &str) -> Option<
             r.get(0)
         })
         .ok()?;
-    let rel = format::template_to_path(&template);
-    let full = crate::bash::resolve_under(agent_dir, &rel).ok()?;
+    let (_, full) = resolve_template(agent_dir, &template).ok()?;
     let content = std::fs::read_to_string(full).ok()?;
     format::parse_task(&content).0.map(|t| t.failure)
 }
@@ -1055,6 +1078,7 @@ fn load_task_failure(sched: &Connection, agent_dir: &Path, iid: &str) -> Option<
 pub fn build_run_context(
     sched: &Connection,
     econ: &Connection,
+    agent_dir: &Path,
     state_dir: &Path,
     target: Option<(&str, &str)>,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -1089,7 +1113,7 @@ pub fn build_run_context(
     );
 
     match target {
-        Some(("task", template)) => collect_task_stats(sched, template, &mut vars),
+        Some(("task", template)) => collect_task_stats(sched, agent_dir, template, &mut vars),
         Some(("routine", rel)) | Some((_, rel)) => {
             collect_routine_stats(sched, rel, &local, &mut vars)
         }
@@ -1185,6 +1209,7 @@ fn collect_routine_stats(
 /// presence marks the template as a goal.
 fn collect_task_stats(
     sched: &Connection,
+    agent_dir: &Path,
     template: &str,
     vars: &mut serde_json::Map<String, serde_json::Value>,
 ) {
@@ -1227,7 +1252,9 @@ fn collect_task_stats(
     vars.insert("best_streak".into(), serde_json::json!(best));
 
     // Goal-day stats, when this is a goal template with recorded days.
-    let goal_rel = format::template_to_path(template);
+    let goal_rel = resolve_template(agent_dir, template)
+        .map(|(rel, _)| rel)
+        .unwrap_or_else(|_| format::template_to_path(template));
     let goal_statuses: Vec<String> = {
         let Ok(mut stmt) = sched.prepare(
             "SELECT status FROM goal_days \
@@ -1385,14 +1412,14 @@ fn start_run_inner(
         ).map(|n| n > 0).unwrap_or(false) {
             return Err("task instance is no longer open".into());
         }
-        let full = crate::bash::resolve_under(agent_dir, &format::template_to_path(&template))?;
+        let (_, full) = resolve_template(agent_dir, &template)?;
         let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
         let (task, diags) = format::parse_task(&content);
         if let Some(e) = parse_errors(&diags) {
             return Err(format!("task template invalid: {e}"));
         }
         let task = task.ok_or("task parse failed")?;
-        let vars = build_run_context(&sched, &econ, state_dir, Some(("task", template.as_str())));
+        let vars = build_run_context(&sched, &econ, agent_dir, state_dir, Some(("task", template.as_str())));
         let body_first_line = body_first_line_of(&content);
         return Ok(RunStart {
             run_id: ref_id.to_string(),
@@ -1422,7 +1449,7 @@ fn start_run_inner(
         [ref_id],
         |r| Ok((r.get(0)?,)),
     ) {
-        let vars = build_run_context(&sched, &econ, state_dir, Some(("routine", ref_id)));
+        let vars = build_run_context(&sched, &econ, agent_dir, state_dir, Some(("routine", ref_id)));
         return Ok(RunStart {
             run_id: id,
             title: routine.title.clone(),
@@ -1532,7 +1559,7 @@ fn start_run_inner(
         rusqlite::params![run_id, ref_id, ts(now), window_end],
     ).map_err(|e| e.to_string())?;
     log_activity(agent_dir, "routine", "start", &run_id);
-    let vars = build_run_context(&sched, &econ, state_dir, Some(("routine", ref_id)));
+    let vars = build_run_context(&sched, &econ, agent_dir, state_dir, Some(("routine", ref_id)));
     Ok(RunStart {
         run_id,
         title: routine.title.clone(),
@@ -1573,8 +1600,11 @@ pub fn start_program(
     mode: crate::js::ops::RunMode,
     src: &str,
 ) -> Result<RunStartView, String> {
-    if src.contains("..") || !src.starts_with("js/") || !src.to_ascii_lowercase().ends_with(".js") {
-        return Err(format!("`{src}`: programs live at `js/<name>.js`"));
+    if src.contains("..")
+        || !src.starts_with("js/")
+        || !(src.to_ascii_lowercase().ends_with(".js") || src.to_ascii_lowercase().ends_with(".ts"))
+    {
+        return Err(format!("`{src}`: programs live at `js/<name>.js` or `js/<name>.ts`"));
     }
     let full = crate::bash::resolve_under(agent_dir, src)?;
     let content = std::fs::read_to_string(&full).map_err(|e| format!("`{src}`: {e}"))?;
@@ -1589,7 +1619,7 @@ pub fn start_program(
         now.timestamp_micros(),
         rand::random::<u32>()
     );
-    let vars = build_run_context(sched, econ, state_dir, None);
+    let vars = build_run_context(sched, econ, agent_dir, state_dir, None);
     let view = RunStartView {
         run_id: run_id.clone(),
         title: program.title.clone(),
@@ -1672,8 +1702,13 @@ pub fn start_screen(
     mode: crate::js::ops::RunMode,
     src: &str,
 ) -> Result<RunStartView, String> {
-    if src.contains("..") || !src.starts_with("screens/") || !src.to_ascii_lowercase().ends_with(".js") {
-        return Err(format!("`{src}`: screens live at `screens/<name>.js`"));
+    if src.contains("..")
+        || !src.starts_with("screens/")
+        || !(src.to_ascii_lowercase().ends_with(".js") || src.to_ascii_lowercase().ends_with(".ts"))
+    {
+        return Err(format!(
+            "`{src}`: screens live at `screens/<name>.js` or `screens/<name>.ts`"
+        ));
     }
     let full = crate::bash::resolve_under(agent_dir, src)?;
     let content = std::fs::read_to_string(&full).map_err(|e| format!("`{src}`: {e}"))?;
@@ -1694,7 +1729,7 @@ pub fn start_screen(
         now.timestamp_micros(),
         rand::random::<u32>()
     );
-    let vars = build_run_context(sched, econ, state_dir, None);
+    let vars = build_run_context(sched, econ, agent_dir, state_dir, None);
     let view = RunStartView {
         run_id: run_id.clone(),
         title: screen.title.clone(),
@@ -1764,10 +1799,12 @@ pub async fn list_screens(state: State<'_, AppState>) -> Result<Vec<ScreenCard>,
                     stack.push(p);
                     continue;
                 }
-                let is_js = p.extension().and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("js"))
+                let is_body = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("ts"))
                     .unwrap_or(false);
-                if !is_js {
+                if !is_body {
                     continue;
                 }
                 let rel = p
@@ -1798,6 +1835,7 @@ pub async fn v2_context(
     ref_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let agent_dir = state.agent_dir.clone();
     let state_dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let sched = open(&state_dir.join("schedule.db"))?;
@@ -1813,6 +1851,7 @@ pub async fn v2_context(
         Ok(build_run_context(
             &sched,
             &econ,
+            &agent_dir,
             &state_dir,
             target.as_ref().map(|(k, r)| (*k, r.as_str())),
         ))
@@ -1870,10 +1909,7 @@ pub fn finish_run_inner(
     let now_s = ts(now);
 
     if let Some((_, template)) = as_task_instance(&sched, run_id) {
-        let full = crate::bash::resolve_under(
-            &agent_dir,
-            &format::template_to_path(&template),
-        )?;
+        let (_, full) = resolve_template(&agent_dir, &template)?;
         let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
         let (task, _) = format::parse_task(&content);
         // Guard: reconcile fails an instance once `now` passes its hard
@@ -1909,7 +1945,7 @@ pub fn finish_run_inner(
             // clamped 1..=1440). The do-surface is orthogonal to the
             // accounting; this is the session surface's marking step.
             if let Some(goal) = &task.goal {
-                let template_rel = format::template_to_path(&template);
+                let (template_rel, _) = resolve_template(agent_dir, &template)?;
                 let amount = if goal.is_time() {
                     let started: Option<String> = sched
                         .query_row(
@@ -2021,7 +2057,7 @@ pub fn fail_run_inner(
             "UPDATE task_instances SET status = 'failed', resolved = ?2 WHERE iid = ?1",
             rusqlite::params![run_id, ts(now)],
         ).map_err(|e| e.to_string())?;
-        let full = crate::bash::resolve_under(agent_dir, &format::template_to_path(&template))?;
+        let (_, full) = resolve_template(agent_dir, &template)?;
         let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
         let (task, _) = format::parse_task(&content);
         let actions = task.map(|t| t.failure).unwrap_or_default();
@@ -2120,8 +2156,7 @@ fn goal_log_inner(
     template: &str,
     minutes: Option<i64>,
 ) -> Result<GoalLogResult, String> {
-    let rel = format::template_to_path(template);
-    let full = crate::bash::resolve_under(agent_dir, &rel)?;
+    let (rel, full) = resolve_template(agent_dir, template)?;
     let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
     let (task, diags) = format::parse_task(&content);
     if let Some(e) = parse_errors(&diags) {
@@ -2221,8 +2256,7 @@ pub async fn v2_goal_history(
     let state_dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let sched = open(&state_dir.join("schedule.db"))?;
-        let rel = format::template_to_path(&template);
-        let full = crate::bash::resolve_under(&agent_dir, &rel)?;
+        let (rel, full) = resolve_template(&agent_dir, &template)?;
         let content = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
         let (task, diags) = format::parse_task(&content);
         if let Some(e) = parse_errors(&diags) {
@@ -2444,7 +2478,7 @@ pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Su
         // Titles for the timeline's occurrence → routine join.
         let mut titles: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        for (rel, content) in list_v2_files(&agent_dir, "routines", ".js") {
+        for (rel, content) in list_v2_files(&agent_dir, "routines", &[".js", ".ts"]) {
             let Some(routine) = format::parse_routine(&content).0 else {
                 continue;
             };
@@ -2531,7 +2565,7 @@ pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Su
         let mut template_audio: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         let mut goals = Vec::new();
-        for (rel, content) in list_v2_files(&agent_dir, "tasks", ".js") {
+        for (rel, content) in list_v2_files(&agent_dir, "tasks", &[".js", ".ts"]) {
             let Some(t) = format::parse_task(&content).0 else {
                 continue;
             };
@@ -2582,7 +2616,9 @@ pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Su
                     iid: r.get(0)?,
                     title: r.get(1)?,
                     audio: template_audio
-                        .get(&format::template_to_path(&template))
+                        .get(&resolve_template(&agent_dir, &template)
+                            .map(|(rel, _)| rel)
+                            .unwrap_or_else(|_| format::template_to_path(&template)))
                         .cloned()
                         .unwrap_or_default(),
                     template,
@@ -2595,7 +2631,7 @@ pub(crate) fn v2_summary_core(agent_dir: &Path, state_dir: &Path) -> Result<V2Su
 
         // Store.
         let mut store = Vec::new();
-        for (rel, content) in list_v2_files(&agent_dir, "store", ".json") {
+        for (rel, content) in list_v2_files(&agent_dir, "store", &[".json"]) {
             let Some(entry) = format::parse_store_entry(&content).0 else {
                 continue;
             };
@@ -3278,7 +3314,7 @@ mod tests {
     /// the live day total.
     #[test]
     fn run_context_carries_goal_day_streak() {
-        let (tmp, _agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
+        let (tmp, agent, state, _clock) = env(&[("tasks/nox.js", &goal_task())]);
         {
             let sched = open(&state.join("schedule.db")).unwrap();
             let today = local_day(utc_now());
@@ -3302,7 +3338,7 @@ mod tests {
         }
         let sched = open(&state.join("schedule.db")).unwrap();
         let econ = open(&state.join("economy.db")).unwrap();
-        let vars = build_run_context(&sched, &econ, &state, Some(("task", "nox")));
+        let vars = build_run_context(&sched, &econ, &agent, &state, Some(("task", "nox")));
         assert_eq!(vars.get("streak").and_then(|v| v.as_i64()), Some(2), "exempt is streak-neutral: {vars:?}");
         // Longest all-success run: [day-4]=1 and [day-1, day-0]=2 — the
         // exempt day neither breaks nor counts.

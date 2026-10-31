@@ -6,10 +6,12 @@
  * framework CI can catch the same classes of errors before packaging. Keep
  * in sync when the grammar changes.
  *
- * Format v3: routines/tasks are `.js` files with a comment front-matter
- * block (opens with `/*---`, closes with `---` + a block-comment end) and a
- * raw JS body (syntax-checked here, never executed); habits (`.md`) and
- * store entries (`.json`) are unchanged.
+ * Format v3: routines/tasks are script files (`.js` with a comment
+ * front-matter block — opens with `/*---`, closes with `---` + a
+ * block-comment end — and a raw JS body, syntax-checked here but never
+ * executed; or `.ts`, TypeScript, whose bodies the APP typechecks and
+ * strips — this CLI only parses their grammar). Habits (`.md`) and store
+ * entries (`.json`) are unchanged.
  */
 
 export interface Diag {
@@ -299,7 +301,7 @@ function parseAction(v: FValue, ctx: string, diags: Diag[], depth: number): Acti
       if (template.includes("..")) {
         diags.push({
           severity: "error",
-          message: `${sub}: \`template\` must be a task name or \`tasks/<name>.js\` path`,
+          message: `${sub}: \`template\` must be a task name or \`tasks/<name>.js|.ts\` path`,
         });
         return null;
       }
@@ -471,7 +473,13 @@ function validateTimeouts(m: FMap, diags: Diag[]): ActionRef[] {
 }
 
 /** Parse a `routines/*.js` file (comment front-matter + JS body). */
-export function validateRoutine(content: string, diags: Diag[]): ParsedContainer | null {
+export function validateRoutine(
+  content: string,
+  diags: Diag[],
+  /** `.ts` bodies are TypeScript — the app's embedded compiler checks
+   * them; this CLI has no tsr and only parses the grammar. */
+  ext: ".js" | ".ts" = ".js",
+): ParsedContainer | null {
   const split = splitJsFrontmatter(content);
   if (split.kind === "missing") {
     diags.push({
@@ -513,7 +521,12 @@ export function validateRoutine(content: string, diags: Diag[]): ParsedContainer
     });
   }
   if (!body.trim()) diags.push({ severity: "warning", message: "routine body is empty" });
-  checkJsSyntax(body, jsBodyFirstLine(fm), diags);
+  if (ext === ".ts") {
+    // TypeScript body: grammar-only here; the app typechecks it (strict,
+    // erasable syntax only) against tm.d.ts and strips types before run.
+  } else {
+    checkJsSyntax(body, jsBodyFirstLine(fm), diags);
+  }
   return {
     scripts: [...scriptSrcsInBody(body), ...success.flatMap((a) => a.scripts), ...failure.flatMap((a) => a.scripts)],
     templates: [...success.flatMap((a) => a.templates), ...failure.flatMap((a) => a.templates)],
@@ -562,7 +575,11 @@ export function validateHabit(content: string, diags: Diag[]): ParsedContainer |
 }
 
 /** Parse a `tasks/*.js` file (same contract as routines). */
-export function validateTask(content: string, diags: Diag[]): ParsedContainer | null {
+export function validateTask(
+  content: string,
+  diags: Diag[],
+  ext: ".js" | ".ts" = ".js",
+): ParsedContainer | null {
   const split = splitJsFrontmatter(content);
   if (split.kind === "missing") {
     diags.push({
@@ -591,7 +608,12 @@ export function validateTask(content: string, diags: Diag[]): ParsedContainer | 
     m, ["title", "description", "timeframe", "timeouts", "max_timeout", "success", "failure"],
     "task", diags,
   );
-  checkJsSyntax(body, jsBodyFirstLine(fm), diags);
+  if (ext === ".ts") {
+    // TypeScript body: grammar-only here; the app typechecks it (strict,
+    // erasable syntax only) against tm.d.ts and strips types before run.
+  } else {
+    checkJsSyntax(body, jsBodyFirstLine(fm), diags);
+  }
   return {
     scripts: [
       ...scriptSrcsInBody(body),

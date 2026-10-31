@@ -15,14 +15,23 @@
 //
 // There is NO ambient `tm` object — everything is an import.
 //
+// Body files may be `.js` or `.ts`. A `.ts` body is TypeScript: it is
+// TYPECHECKED (strict) against this file in the validate_files pass and the
+// type annotations are stripped (and only stripped — erasable syntax only:
+// no enums, namespaces, or class parameter properties; they are validator
+// errors) before boa executes it. Import styles: `import type { WidgetProps }
+// from "tm:ui"` names the types below; a type used only in type positions
+// is dropped from the emitted output automatically.
+//
 // Execution contract (read this once, it applies everywhere below):
 //   - Bodies are strict-mode code (modules always are): implicit globals
 //     throw `ReferenceError`; `with`, octal literals, and duplicate
 //     parameter names are parse errors.
 //   - Files under the sandbox root import each other normally
 //     (`import { x } from "./lib/util.js"` — the `.js` extension is
-//     optional). Every import re-evaluates per run; module top-level state
-//     never leaks across runs.
+//     optional; `./util.ts` imports a TypeScript sibling, which the runtime
+//     strips the same way). Every import re-evaluates per run; module
+//     top-level state never leaks across runs.
 //   - Errors surface with file-absolute line numbers, exactly the lines
 //     your editor shows.
 //   - `fail(reason)` throws synchronously; catching it does not unspeak
@@ -85,257 +94,257 @@ declare module "tm:ui" {
    * it before promising interactivity or fresh audio renders.
    */
   export const attached: boolean;
-}
 
-// ── Widget handles ──────────────────────────────────────────────────────────
+  // ── Widget handles ────────────────────────────────────────────────────────
 
-/**
- * `show`'s result. Events/state flow through the webview: the widget
- * component reports state snapshots (`w.state`), events (`w.on`/`w.once`),
- * and completion (`w.done`) back into the runtime.
- */
-export interface WidgetHandle {
-  /** The stage id this handle addresses. */
-  id: string;
   /**
-   * Resolves with the widget's completion value (`buttons` → the picked
-   * item, `slider` → the final value, `input` → the submitted text, …).
-   * `null` once the widget is REMOVED (gone is an answer, not a hang).
-   * Widgets that never complete (e.g. `text`) resolve only via removal.
+   * `show`'s result. Events/state flow through the webview: the widget
+   * component reports state snapshots (`w.state`), events (`w.on`/`w.once`),
+   * and completion (`w.done`) back into the runtime.
    */
-  readonly done: Promise<unknown>;
-  /** Latest state snapshot the widget reported (sync getter). */
-  readonly state: Record<string, unknown> | null;
-  /** Merge a patch into the widget's props (re-validated; may reject). */
-  set(patch: Partial<WidgetProps>): Promise<null>;
-  /**
-   * Subscribe to a widget event (e.g. `"pick"`, `"change"`, `"submit"`,
-   * `"tick"`, `"done"` — per widget type). Returns an unsubscribe fn.
-   */
-  on(event: string, cb: (payload: unknown) => void): () => void;
-  /** Next event as a promise. `null` when the widget is removed first. */
-  once(event: string): Promise<unknown>;
-  /** Remove the widget (same as `hide(w)`). */
-  remove(): Promise<null>;
-  /**
-   * Ask the mounted `voice` widget to record + save a take; resolves
-   * with the sandbox-relative file path. Headless: rejects.
-   */
-  save(name: string): Promise<string>;
-}
-
-// ── Widget props (validated Rust-side — typos reject the `show`) ───────────
-
-/** Any registered widget's props. `type` selects the shape. */
-export type WidgetProps =
-  | TextProps
-  | ChecklistProps
-  | ButtonsProps
-  | SliderProps
-  | InputProps
-  | TierlistProps
-  | TimerProps
-  | MediaProps
-  | BeatmeterProps
-  | VoiceProps
-  | LockProps
-  | StackProps
-  | ProgressProps
-  | StatProps
-  | ChartProps;
-
-interface CommonProps {
-  /** Optional heading rendered with the widget. */
-  title?: string;
-}
-
-export interface TextProps extends CommonProps {
-  type: "text";
-  /** Markdown body. */
-  text: string;
-}
-
-export interface ChecklistProps extends CommonProps {
-  type: "checklist";
-  /** Non-empty item labels; completion = all checked. */
-  items: string[];
-}
-
-export interface ButtonsProps extends CommonProps {
-  type: "buttons";
-  /** The choices; `w.done` resolves with the picked label. */
-  items: string[];
-  /** Prompt line above the buttons. */
-  prompt?: string;
-}
-
-export interface SliderProps extends CommonProps {
-  type: "slider";
-  min: number;
-  max: number;
-  /** Positive; default 1. */
-  step?: number;
-  /** Snapped into the range; default: midpoint. State: `value`. */
-  initial?: number;
-  label?: string;
-}
-
-export interface InputProps extends CommonProps {
-  type: "input";
-  /** Submit button text (required). */
-  submit: string;
-  label?: string;
-  placeholder?: string;
-  /** Multi-line textarea instead of a one-line field. */
-  multiline?: boolean;
-}
-
-export interface TierlistProps extends CommonProps {
-  type: "tierlist";
-  /** ≥ 2 unique tier names. */
-  tiers: string[];
-  /** ≥ 2 unique items the user drags into tiers. */
-  items: string[];
-  prompt?: string;
-}
-
-export interface TimerProps extends CommonProps {
-  type: "timer";
-  /** Seconds; positive. */
-  duration: number;
-  /** `"down"` counts to zero, `"up"` counts from zero. */
-  mode: "down" | "up";
-  label?: string;
-}
-
-export interface MediaProps extends CommonProps {
-  type: "media";
-  /** Local sandbox-relative files (exclusive with `url`). */
-  file?: string[];
-  /** Remote URLs (exclusive with `file`). */
-  url?: string[];
-  /** Live source when neither `file` nor `url` (default `"redgifs"`). */
-  source?: string;
-  /** Switch slides every N seconds or `"min..max"` seconds. */
-  every?: number | string;
-  /** Tempo alternative to `every` (exclusive). */
-  bpm?: number;
-  /** Comma-separated tag filter for live sources. */
-  niche?: string;
-  /**
-   * Block height (px) for direct flow use; absent, the widget fills its
-   * frame (in a stack `fill` slot that is the whole slot).
-   */
-  h?: number;
-}
-
-export interface BeatmeterProps extends CommonProps {
-  type: "beatmeter";
-  /** Positive. */
-  bpm: number;
-  /** `X` accent / `x` normal / `.` rest; default `"x"`. */
-  pattern?: string;
-  /** Sandbox-relative sound file to beat with. */
-  sound?: string;
-  /** 0..1.5; default 0.5. */
-  volume?: number;
-  /** Accent multiplier ≥ 0; default 1.5. */
-  accentGain?: number;
-  /** Sync beats to a playing audio handle (pass the handle itself). */
-  sync?: AudioHandle;
-}
-
-export interface VoiceProps extends CommonProps {
-  type: "voice";
-  /** Subset of: pitch, resonance, intonation, weight, loudness, genderspace. */
-  analyzers?: string[] | string;
-  minHz?: number;
-  maxHz?: number;
-  targetHz?: number;
-  targetCentroid?: number;
-  targetDb?: number;
-  /** Seconds; default 60. */
-  duration?: number | string;
-  /** 0..1; default 0.75 — the score the take must hold to complete. */
-  requiredScore?: number;
-  /** 0..1; default 0 — fraction of the window the score must hold. */
-  holdRatio?: number;
-}
-
-export interface LockProps {
-  type: "lock";
-  state: "locked" | "unlocked";
-}
-
-/**
- * Overlay composition: the stage is a vertical flow, and `stack` is the
- * one widget that overlays — absolutely-positioned children inside its
- * box, in child order (later = on top). Stack height is max(`minH`, the
- * tallest non-fill child); a stack of only `fill` children needs `minH`.
- * Stacks nest arbitrarily.
- *
- * VISUAL COMPOSITION ONLY: children get no script surface (no `w.done`,
- * no events, no state) and a child `id` is a React key, not a stage
- * address. Talk to widgets by showing them at the top level.
- */
-export interface StackProps {
-  type: "stack";
-  /** Child specs, in z order. */
-  children: {
+  interface WidgetHandle {
+    /** The stage id this handle addresses. */
+    id: string;
     /**
-     * A string anchor — `"fill"` stretches the child to the stack's box,
-     * the others anchor it to an edge/corner — or an `{ align, inset,
-     * pad }` object (align both axes, default center; inset = px padding
-     * from the stack edge; pad = px sizing shrink inside the place).
-     * Default `"center"`.
+     * Resolves with the widget's completion value (`buttons` → the picked
+     * item, `slider` → the final value, `input` → the submitted text, …).
+     * `null` once the widget is REMOVED (gone is an answer, not a hang).
+     * Widgets that never complete (e.g. `text`) resolve only via removal.
      */
-    place?:
-      | "fill" | "center" | "top" | "bottom" | "left" | "right"
-      | "topLeft" | "topRight" | "bottomLeft" | "bottomRight"
-      | {
-          align?: "start" | "center" | "end";
-          inset?: number | { t?: number; r?: number; b?: number; l?: number };
-          pad?: number | { t?: number; r?: number; b?: number; l?: number };
-        };
-    /** The child widget's props (same per-type shapes as `show`). */
-    widget: { type: string; id?: string } & Record<string, unknown>;
-  }[];
-  /** px lower bound for the stack's height; default 0. */
-  minH?: number;
-  /** Default edge spacing (px) for string anchors; default 0. */
-  gap?: number;
-}
+    readonly done: Promise<unknown>;
+    /** Latest state snapshot the widget reported (sync getter). */
+    readonly state: Record<string, unknown> | null;
+    /** Merge a patch into the widget's props (re-validated; may reject). */
+    set(patch: Partial<WidgetProps>): Promise<null>;
+    /**
+     * Subscribe to a widget event (e.g. `"pick"`, `"change"`, `"submit"`,
+     * `"tick"`, `"done"` — per widget type). Returns an unsubscribe fn.
+     */
+    on(event: string, cb: (payload: unknown) => void): () => void;
+    /** Next event as a promise. `null` when the widget is removed first. */
+    once(event: string): Promise<unknown>;
+    /** Remove the widget (same as `hide(w)`). */
+    remove(): Promise<null>;
+    /**
+     * Ask the mounted `voice` widget to record + save a take; resolves
+     * with the sandbox-relative file path. Headless: rejects.
+     */
+    save(name: string): Promise<string>;
+  }
 
-/** A determinate bar. No done (until removed → `null`); no events. */
-export interface ProgressProps {
-  type: "progress";
-  /** 0..1. */
-  value: number;
-  label?: string;
-  /** Default `"info"`. */
-  tone?: "info" | "warn" | "danger" | "success";
-  /** Animated stripes. Default false. */
-  striped?: boolean;
-}
+  // ── Widget props (validated Rust-side — typos reject the `show`) ─────────
 
-/** A label/value table card. Completes on mount like `text` (`true`). */
-export interface StatProps {
-  type: "stat";
-  rows: { label: string; value: string | number; hint?: string }[];
-  title?: string;
-}
+  /** Any registered widget's props. `type` selects the shape. */
+  type WidgetProps =
+    | TextProps
+    | ChecklistProps
+    | ButtonsProps
+    | SliderProps
+    | InputProps
+    | TierlistProps
+    | TimerProps
+    | MediaProps
+    | BeatmeterProps
+    | VoiceProps
+    | LockProps
+    | StackProps
+    | ProgressProps
+    | StatProps
+    | ChartProps;
 
-/** A tiny inline chart. No done (until removed → `null`); no events. */
-export interface ChartProps {
-  type: "chart";
-  kind: "sparkline" | "bars";
-  data: number[];
-  /** Scale bounds; default: the data's own range. */
-  min?: number;
-  max?: number;
-  label?: string;
-  /** Default `"info"`. */
-  tone?: "info" | "warn" | "danger" | "success";
+  interface CommonProps {
+    /** Optional heading rendered with the widget. */
+    title?: string;
+  }
+
+  interface TextProps extends CommonProps {
+    type: "text";
+    /** Markdown body. */
+    text: string;
+  }
+
+  interface ChecklistProps extends CommonProps {
+    type: "checklist";
+    /** Non-empty item labels; completion = all checked. */
+    items: string[];
+  }
+
+  interface ButtonsProps extends CommonProps {
+    type: "buttons";
+    /** The choices; `w.done` resolves with the picked label. */
+    items: string[];
+    /** Prompt line above the buttons. */
+    prompt?: string;
+  }
+
+  interface SliderProps extends CommonProps {
+    type: "slider";
+    min: number;
+    max: number;
+    /** Positive; default 1. */
+    step?: number;
+    /** Snapped into the range; default: midpoint. State: `value`. */
+    initial?: number;
+    label?: string;
+  }
+
+  interface InputProps extends CommonProps {
+    type: "input";
+    /** Submit button text (required). */
+    submit: string;
+    label?: string;
+    placeholder?: string;
+    /** Multi-line textarea instead of a one-line field. */
+    multiline?: boolean;
+  }
+
+  interface TierlistProps extends CommonProps {
+    type: "tierlist";
+    /** ≥ 2 unique tier names. */
+    tiers: string[];
+    /** ≥ 2 unique items the user drags into tiers. */
+    items: string[];
+    prompt?: string;
+  }
+
+  interface TimerProps extends CommonProps {
+    type: "timer";
+    /** Seconds; positive. */
+    duration: number;
+    /** `"down"` counts to zero, `"up"` counts from zero. */
+    mode: "down" | "up";
+    label?: string;
+  }
+
+  interface MediaProps extends CommonProps {
+    type: "media";
+    /** Local sandbox-relative files (exclusive with `url`). */
+    file?: string[];
+    /** Remote URLs (exclusive with `file`). */
+    url?: string[];
+    /** Live source when neither `file` nor `url` (default `"redgifs"`). */
+    source?: string;
+    /** Switch slides every N seconds or `"min..max"` seconds. */
+    every?: number | string;
+    /** Tempo alternative to `every` (exclusive). */
+    bpm?: number;
+    /** Comma-separated tag filter for live sources. */
+    niche?: string;
+    /**
+     * Block height (px) for direct flow use; absent, the widget fills its
+     * frame (in a stack `fill` slot that is the whole slot).
+     */
+    h?: number;
+  }
+
+  interface BeatmeterProps extends CommonProps {
+    type: "beatmeter";
+    /** Positive. */
+    bpm: number;
+    /** `X` accent / `x` normal / `.` rest; default `"x"`. */
+    pattern?: string;
+    /** Sandbox-relative sound file to beat with. */
+    sound?: string;
+    /** 0..1.5; default 0.5. */
+    volume?: number;
+    /** Accent multiplier ≥ 0; default 1.5. */
+    accentGain?: number;
+    /** Sync beats to a playing audio handle (pass the handle itself). */
+    sync?: import("tm:audio").AudioHandle;
+  }
+
+  interface VoiceProps extends CommonProps {
+    type: "voice";
+    /** Subset of: pitch, resonance, intonation, weight, loudness, genderspace. */
+    analyzers?: string[] | string;
+    minHz?: number;
+    maxHz?: number;
+    targetHz?: number;
+    targetCentroid?: number;
+    targetDb?: number;
+    /** Seconds; default 60. */
+    duration?: number | string;
+    /** 0..1; default 0.75 — the score the take must hold to complete. */
+    requiredScore?: number;
+    /** 0..1; default 0 — fraction of the window the score must hold. */
+    holdRatio?: number;
+  }
+
+  interface LockProps {
+    type: "lock";
+    state: "locked" | "unlocked";
+  }
+
+  /**
+   * Overlay composition: the stage is a vertical flow, and `stack` is the
+   * one widget that overlays — absolutely-positioned children inside its
+   * box, in child order (later = on top). Stack height is max(`minH`, the
+   * tallest non-fill child); a stack of only `fill` children needs `minH`.
+   * Stacks nest arbitrarily.
+   *
+   * VISUAL COMPOSITION ONLY: children get no script surface (no `w.done`,
+   * no events, no state) and a child `id` is a React key, not a stage
+   * address. Talk to widgets by showing them at the top level.
+   */
+  interface StackProps {
+    type: "stack";
+    /** Child specs, in z order. */
+    children: {
+      /**
+       * A string anchor — `"fill"` stretches the child to the stack's box,
+       * the others anchor it to an edge/corner — or an `{ align, inset,
+       * pad }` object (align both axes, default center; inset = px padding
+       * from the stack edge; pad = px sizing shrink inside the place).
+       * Default `"center"`.
+       */
+      place?:
+        | "fill" | "center" | "top" | "bottom" | "left" | "right"
+        | "topLeft" | "topRight" | "bottomLeft" | "bottomRight"
+        | {
+            align?: "start" | "center" | "end";
+            inset?: number | { t?: number; r?: number; b?: number; l?: number };
+            pad?: number | { t?: number; r?: number; b?: number; l?: number };
+          };
+      /** The child widget's props (same per-type shapes as `show`). */
+      widget: { type: string; id?: string } & Record<string, unknown>;
+    }[];
+    /** px lower bound for the stack's height; default 0. */
+    minH?: number;
+    /** Default edge spacing (px) for string anchors; default 0. */
+    gap?: number;
+  }
+
+  /** A determinate bar. No done (until removed → `null`); no events. */
+  interface ProgressProps {
+    type: "progress";
+    /** 0..1. */
+    value: number;
+    label?: string;
+    /** Default `"info"`. */
+    tone?: "info" | "warn" | "danger" | "success";
+    /** Animated stripes. Default false. */
+    striped?: boolean;
+  }
+
+  /** A label/value table card. Completes on mount like `text` (`true`). */
+  interface StatProps {
+    type: "stat";
+    rows: { label: string; value: string | number; hint?: string }[];
+    title?: string;
+  }
+
+  /** A tiny inline chart. No done (until removed → `null`); no events. */
+  interface ChartProps {
+    type: "chart";
+    kind: "sparkline" | "bars";
+    data: number[];
+    /** Scale bounds; default: the data's own range. */
+    min?: number;
+    max?: number;
+    label?: string;
+    /** Default `"info"`. */
+    tone?: "info" | "warn" | "danger" | "success";
+  }
 }
 
 // ── tm:audio — prerendered TTS scripts ──────────────────────────────────────
@@ -355,40 +364,40 @@ declare module "tm:audio" {
    * too — a handle that started nominal stays nominal for its lifetime.
    */
   export function play(src: string): Promise<AudioHandle>;
-}
 
-/**
- * A playing TTS script. The webview walks the rendered manifest; Rust
- * owns the timing truth (positions are nominal seconds).
- */
-export interface AudioHandle {
-  /** Resolves `null` on natural end / `stop()`; rejects with the reason on error. */
-  readonly end: Promise<null>;
-  /** Nominal position (seconds). Sync getter. */
-  readonly position: number;
-  /** Total nominal duration (`Infinity` for unbounded scripts). */
-  readonly duration: number;
-  readonly playing: boolean;
-  pause(): Promise<null>;
-  resume(): Promise<null>;
-  /** Settles `end` like a natural end. */
-  stop(): Promise<null>;
-  /** 0..1. */
-  setVolume(v: number): Promise<null>;
-  /** 0.5..1.5. */
-  setSpeed(rate: number): Promise<null>;
-  /** Resolve when the script crosses `<mark name>`/`<zone name>`; `null` if playback ends first. */
-  mark(name: string): Promise<null>;
-  zone(name: string): Promise<null>;
-  /** Nominal seconds until the boundary (≥ 0). */
-  timeUntil(name: string): Promise<number>;
-  /** Restart the walk at a zone/mark; everything before it is dropped. */
-  seek(name: string): Promise<null>;
   /**
-   * Restart at a zone and play it `n` times in total (omit `n` = loop
-   * until `stop()`/`seek`), then continue with whatever follows.
+   * A playing TTS script. The webview walks the rendered manifest; Rust
+   * owns the timing truth (positions are nominal seconds).
    */
-  loopZone(name: string, n?: number): Promise<null>;
+  interface AudioHandle {
+    /** Resolves `null` on natural end / `stop()`; rejects with the reason on error. */
+    readonly end: Promise<null>;
+    /** Nominal position (seconds). Sync getter. */
+    readonly position: number;
+    /** Total nominal duration (`Infinity` for unbounded scripts). */
+    readonly duration: number;
+    readonly playing: boolean;
+    pause(): Promise<null>;
+    resume(): Promise<null>;
+    /** Settles `end` like a natural end. */
+    stop(): Promise<null>;
+    /** 0..1. */
+    setVolume(v: number): Promise<null>;
+    /** 0.5..1.5. */
+    setSpeed(rate: number): Promise<null>;
+    /** Resolve when the script crosses `<mark name>`/`<zone name>`; `null` if playback ends first. */
+    mark(name: string): Promise<null>;
+    zone(name: string): Promise<null>;
+    /** Nominal seconds until the boundary (≥ 0). */
+    timeUntil(name: string): Promise<number>;
+    /** Restart the walk at a zone/mark; everything before it is dropped. */
+    seek(name: string): Promise<null>;
+    /**
+     * Restart at a zone and play it `n` times in total (omit `n` = loop
+     * until `stop()`/`seek`), then continue with whatever follows.
+     */
+    loopZone(name: string, n?: number): Promise<null>;
+  }
 }
 
 // ── tm:fs — general files under the agent sandbox root ──────────────────────
@@ -420,16 +429,16 @@ declare module "tm:fs" {
   /** Recursive for directories. Only the destination is carve-out checked. */
   export function copy(from: string, to: string): Promise<null>;
   export function exists(path: string): Promise<boolean>;
-}
 
-export interface FileEntry {
-  /** Sandbox-relative path. */
-  path: string;
-  kind: "file" | "dir";
-  /** File size in bytes (0 for dirs). */
-  bytes: number;
-  /** RFC 3339 mtime, or null when unavailable. */
-  modified: string | null;
+  interface FileEntry {
+    /** Sandbox-relative path. */
+    path: string;
+    kind: "file" | "dir";
+    /** File size in bytes (0 for dirs). */
+    bytes: number;
+    /** RFC 3339 mtime, or null when unavailable. */
+    modified: string | null;
+  }
 }
 
 // ── tm:db — SQLite on your own files ────────────────────────────────────────
@@ -445,14 +454,14 @@ export interface FileEntry {
  */
 declare module "tm:db" {
   export function open(path: string, opts?: { readonly?: boolean }): Promise<Database>;
-}
 
-export interface Database {
-  /** Rows as objects (column name → value). Blobs come back as byte arrays. */
-  query(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>;
-  /** `INSERT`/`UPDATE`/`DELETE`/DDL. */
-  exec(sql: string, params?: unknown[]): Promise<{ changes: number }>;
-  close(): Promise<null>;
+  interface Database {
+    /** Rows as objects (column name → value). Blobs come back as byte arrays. */
+    query(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>;
+    /** `INSERT`/`UPDATE`/`DELETE`/DDL. */
+    exec(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+    close(): Promise<null>;
+  }
 }
 
 // ── tm:data — engine-curated reads (the engine DB schema stays private) ─────
@@ -547,24 +556,24 @@ declare module "tm:agent" {
    * Malformed REQUESTS reject the promise (that is a bug, not a fallback).
    */
   export function decide(req: DecisionRequest): Promise<Decision>;
+
+  type DecisionRequest =
+    | { kind: "classify"; labels: string[]; context: string }
+    | { kind: "route"; options: string[]; context: string }
+    | { kind: "yesno"; question: string; context: string }
+    | { kind: "probability"; statement: string; context: string };
+
+  type Decision = {
+    kind: string;
+    /** classify/route: the chosen label/option. */
+    label?: string;
+    /** yesno */
+    yes?: boolean;
+    /** probability: 0..1 */
+    p?: number;
+    /** 0..1 */
+    confidence: number;
+    /** `"local"` = deterministic fallback, not a model opinion. */
+    source: "model" | "local";
+  };
 }
-
-export type DecisionRequest =
-  | { kind: "classify"; labels: string[]; context: string }
-  | { kind: "route"; options: string[]; context: string }
-  | { kind: "yesno"; question: string; context: string }
-  | { kind: "probability"; statement: string; context: string };
-
-export type Decision = {
-  kind: string;
-  /** classify/route: the chosen label/option. */
-  label?: string;
-  /** yesno */
-  yes?: boolean;
-  /** probability: 0..1 */
-  p?: number;
-  /** 0..1 */
-  confidence: number;
-  /** `"local"` = deterministic fallback, not a model opinion. */
-  source: "model" | "local";
-};

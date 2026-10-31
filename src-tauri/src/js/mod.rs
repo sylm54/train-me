@@ -24,6 +24,7 @@ pub mod loader;
 pub mod modules;
 pub mod ops;
 pub mod store;
+pub mod ts;
 pub mod widgets;
 mod worker;
 #[cfg(test)]

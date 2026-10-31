@@ -5,7 +5,8 @@ description: Feature-file grammar, comment front matter + JS bodies for routines
 # Feature Files
 
 The single grammar: **routines and tasks are JavaScript orchestration
-scripts** (`routines/*.js`, `tasks/*.js`), a comment front-matter block
+scripts** (`routines/*`, `tasks/*` — `.js`, or `.ts` TypeScript), a
+comment front-matter block
 declares the engine contract, the body drives the session through the
 sandboxed `tm` API (see `docs/internal/runtime-api.md`). Habits and store
 entries are markdown/JSON.
@@ -38,7 +39,7 @@ failure: { "type": "task", "template": "punishment-light" }
 // body: plain orchestration JS — see docs/internal/runtime-api.md
 ```
 
-## Routines — `routines/*.js`
+## Routines — `routines/*.js|.ts`
 
 | Key | Type | Notes |
 | --- | ---- | ----- |
@@ -56,7 +57,7 @@ failure: { "type": "task", "template": "punishment-light" }
 - **On-demand**: a `limit`-less routine is treated as
   `limit: { daily: 1 }` so if you want to allow more completions give a budget.
 
-## Tasks — `tasks/*.js`
+## Tasks — `tasks/*.js|.ts`
 
 One-off assignable scripts; an *instance* is created by the `task`
 action or by you. Instances carry their own deadline and idempotency key.
@@ -107,7 +108,7 @@ action object or an array of them:
 | Type | Fields | Effect |
 | ---- | ------ | ------ |
 | `points` | `delta: int` | give or take away points (balances may go negative) |
-| `task` | `template: name` | assign a `tasks/<name>.js` instance |
+| `task` | `template: name` | assign a `tasks/<name>.js|.ts` instance |
 | `script` | `src: path.xml` | auto-play a short jingle when in-app; queued on Today otherwise |
 | `notification` | `text: string` | in-app overlay; OS notification when the app is closed |
 | `exemption` | `duration: dur.`, `scope: habits\|routines\|tasks\|all` | suspend failures and **protect streaks**; `all` is the blanket pause |

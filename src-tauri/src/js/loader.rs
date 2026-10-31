@@ -7,7 +7,10 @@
 //!   root: `./`/`../`/`/`-relative specifiers against the referrer's
 //!   path, bare specifiers against the root. Every resolution goes
 //!   through `bash::resolve_under` — traversal escapes are load errors,
-//!   not panics. The `.js` extension is optional.
+//!   not panics. The `.js` extension is optional; an extension-less
+//!   specifier tries `.js` then `.ts`. A `.ts` module is emit-stripped
+//!   (types deleted, imports verbatim) through the same tsr pass the
+//!   entry module gets — see `js/ts.rs`.
 //! - Reads happen synchronously on the worker thread via `std::fs`
 //!   (module files are small; a run's loader only serves its own run).
 //! - One `Module` per resolved path per run (cache), so module
@@ -76,39 +79,78 @@ impl TmModuleLoader {
     }
 
     /// Resolve a non-`tm:` specifier to `(absolute path, virtual
-    /// sandbox-rooted path)`.
+    /// sandbox-rooted path)`. The `.js` extension is optional — an
+    /// extension-less specifier tries `.js` then `.ts` (TypeScript
+    /// siblings; `.ts` modules are emit-stripped below). An explicit
+    /// extension is taken as written.
     fn resolve(
         &self,
         referrer: &Referrer,
         specifier: &str,
     ) -> Result<(PathBuf, String), String> {
-        // Normalize the specifier: forward slashes, optional .js.
-        let mut spec = specifier.replace('\\', "/");
-        if !spec.ends_with(".js") && !spec.ends_with(".json") {
-            spec.push_str(".js");
-        }
-
-        let joined = if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
-            // Relative to the referrer's directory (the entry module and
-            // every parsed file module carry sandbox-rooted "/…" paths,
-            // so the join stays inside the sandbox namespace).
-            let base = referrer
-                .path()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let base_str = base.to_string_lossy().replace('\\', "/");
-            let base_str = base_str.trim_end_matches('/').to_string();
-            lexical_join(&base_str, &spec)
+        // Normalize the specifier: forward slashes, then candidate extensions.
+        let spec = specifier.replace('\\', "/");
+        let candidates: Vec<String> = if spec.ends_with(".json") || spec.ends_with(".ts") {
+            vec![spec.clone()]
+        } else if spec.ends_with(".js") {
+            // A `.js` specifier is usually literal — but a `.ts` body's
+            // `./util.ts` import EMITS as `./util.js` (tsr's
+            // `rewriteRelativeImportExtensions`), so an explicit `.js`
+            // falls back to the `.ts` sibling when no `.js` file exists.
+            let with_ts = format!("{}.ts", &spec[..spec.len() - 3]);
+            vec![spec.clone(), with_ts]
         } else {
-            // Bare specifier: against the sandbox root.
-            lexical_join("", &spec)
+            let with_js = {
+                let mut s = spec.clone();
+                s.push_str(".js");
+                s
+            };
+            let with_ts = {
+                let mut s = spec;
+                s.push_str(".ts");
+                s
+            };
+            vec![with_js, with_ts]
         };
 
-        // `joined` is sandbox-rooted ("/routines/util.js") — route it
-        // through resolve_under for the containment check.
-        let abs = crate::bash::resolve_under(&self.agent_dir, &joined)
-            .map_err(|e| format!("import \"{specifier}\": {e}"))?;
-        Ok((abs, joined))
+        let joined = |spec: &str| -> String {
+            if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+                // Relative to the referrer's directory (the entry module
+                // and every parsed file module carry sandbox-rooted "/…"
+                // paths, so the join stays inside the sandbox namespace).
+                let base = referrer
+                    .path()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let base_str = base.to_string_lossy().replace('\\', "/");
+                let base_str = base_str.trim_end_matches('/').to_string();
+                lexical_join(&base_str, spec)
+            } else {
+                // Bare specifier: against the sandbox root.
+                lexical_join("", spec)
+            }
+        };
+
+        // Try the candidates in order; the first one that exists on disk
+        // wins, and when none exists the first candidate is reported (the
+        // containment check turns a miss into the load error).
+        let mut fallback: Option<(PathBuf, String)> = None;
+        for candidate in &candidates {
+            let joined = joined(candidate);
+            let abs = match crate::bash::resolve_under(&self.agent_dir, &joined) {
+                Ok(abs) => abs,
+                // Containment failure is the same for every candidate —
+                // report it against the specifier as written.
+                Err(e) => return Err(format!("import \"{specifier}\": {e}")),
+            };
+            if abs.is_file() {
+                return Ok((abs, joined));
+            }
+            if fallback.is_none() {
+                fallback = Some((abs, joined));
+            }
+        }
+        fallback.ok_or_else(|| format!("import \"{specifier}\": module not found"))
     }
 }
 
@@ -160,8 +202,38 @@ impl ModuleLoader for TmModuleLoader {
                             let bytes = std::fs::read(&abs).map_err(|e| {
                                 js_error_from(format!("import \"{specifier}\": {e}"))
                             })?;
+                            // A TypeScript sibling is emit-stripped through
+                            // the same one-pass check the entry module
+                            // gets (`js/ts.rs`): its type annotations are
+                            // deleted, its imports resolve against the
+                            // sandbox, and type errors reject the import.
+                            // The emitted JS is what boa parses; the
+                            // per-run module cache keeps the emit to once
+                            // per (run, module).
+                            let source: Vec<u8> = if super::ts::is_ts_path(&virtual_path) {
+                                let text = String::from_utf8_lossy(&bytes).into_owned();
+                                let check = super::ts::check_and_emit(
+                                    &text,
+                                    &virtual_path,
+                                    &self.agent_dir,
+                                );
+                                match check.emitted {
+                                    Some(emitted) => emitted.js.into_bytes(),
+                                    None => {
+                                        return Err(js_error_from(format!(
+                                            "import \"{specifier}\": {}",
+                                            super::ts::render_failures(&check)
+                                        )));
+                                    }
+                                }
+                            } else {
+                                bytes
+                            };
                             let module = Module::parse(
-                                Source::from_reader(bytes.as_slice(), Some(Path::new(&virtual_path))),
+                                Source::from_reader(
+                                    source.as_slice(),
+                                    Some(Path::new(&virtual_path)),
+                                ),
                                 None,
                                 &mut context.borrow_mut(),
                             )?;

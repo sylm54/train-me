@@ -219,16 +219,45 @@ fn run_worker_inner(spec: WorkerSpec) -> Result<SettleInfo, String> {
         }),
     );
 
-    // ── Entry module: parse, load, link, evaluate ──────────────────────
+    // ── Entry module: TS strip, then parse, load, link, evaluate ───────
+    // A `.ts` body goes through one tsr pass first (check + emit-strip,
+    // `js/ts.rs`): diagnostics with Error severity fail the run with their
+    // rendered text; a clean body is REPLACED by its type-stripped emit —
+    // type annotations deleted, `import`/`export` verbatim — and boa
+    // parses and evaluates exactly that. The emit's source map rides
+    // along so the remapper below reports the author's lines.
+    let mut ts_map: Option<super::ts::SourceMap> = None;
+    let entry_source: String = if super::ts::is_ts_path(&spec.entry_path) {
+        let check =
+            super::ts::check_and_emit(&spec.body, &spec.entry_path, &spec.shared.agent_dir);
+        match check.emitted {
+            Some(emitted) => {
+                ts_map = emitted.map;
+                emitted.js
+            }
+            None => {
+                let msg = super::ts::render_failures(&check);
+                return Ok(settle(&spec, SettleOutcome::Failure(msg)));
+            }
+        }
+    } else {
+        spec.body.clone()
+    };
+    let remapper = LineRemapper {
+        first_line: spec.body_first_line,
+        last_line: spec.body_first_line + body_lines.saturating_sub(1),
+        map: ts_map.as_ref(),
+    };
+
     let path = std::path::PathBuf::from(&spec.entry_path);
     let module = match Module::parse(
-        Source::from_reader(spec.body.as_bytes(), Some(&path)),
+        Source::from_reader(entry_source.as_bytes(), Some(&path)),
         None,
         &mut ctx,
     ) {
         Ok(m) => m,
         Err(e) => {
-            let msg = remap_error_lines(&e.to_string(), spec.body_first_line, body_lines);
+            let msg = remapper.remap(&e.to_string());
             return Ok(settle(&spec, SettleOutcome::Failure(msg)));
         }
     };
@@ -250,23 +279,19 @@ fn run_worker_inner(spec: WorkerSpec) -> Result<SettleInfo, String> {
             }
             PromiseState::Fulfilled(_) => break,
             PromiseState::Rejected(reason) => {
-                let msg = remap_error_lines(
-                    &format!("{}", display_value(&reason, &mut ctx)),
-                    spec.body_first_line,
-                    body_lines,
-                );
+                let msg = remapper.remap(&format!("{}", display_value(&reason, &mut ctx)));
                 return Ok(settle(&spec, SettleOutcome::Failure(msg)));
             }
         }
     }
     if let Err(e) = module.link(&mut ctx) {
-        let msg = remap_error_lines(&e.to_string(), spec.body_first_line, body_lines);
+        let msg = remapper.remap(&e.to_string());
         return Ok(settle(&spec, SettleOutcome::Failure(msg)));
     }
     let entry = match module.evaluate(&mut ctx) {
         Ok(p) => p,
         Err(e) => {
-            let msg = remap_error_lines(&e.to_string(), spec.body_first_line, body_lines);
+            let msg = remapper.remap(&e.to_string());
             return Ok(settle(&spec, SettleOutcome::Failure(msg)));
         }
     };
@@ -298,11 +323,7 @@ fn run_worker_inner(spec: WorkerSpec) -> Result<SettleInfo, String> {
         match entry.state() {
             PromiseState::Fulfilled(_) => break SettleOutcome::Success,
             PromiseState::Rejected(reason) => {
-                let msg = remap_error_lines(
-                    &format!("{}", display_value(&reason, &mut ctx)),
-                    spec.body_first_line,
-                    body_lines,
-                );
+                let msg = remapper.remap(&format!("{}", display_value(&reason, &mut ctx)));
                 break SettleOutcome::Failure(msg);
             }
             PromiseState::Pending => {}
@@ -682,10 +703,60 @@ pub(crate) fn settle_audio_end(core: &SharedCore, handle: &str, ctx: &mut Contex
 // Error line remap (validator ↔ runtime alignment)
 // ============================================================================
 
+/// Remaps one run's engine rejections to file-absolute lines. For `.js`
+/// bodies the emit is verbatim, so the module-relative formula
+/// (`file_line = body_first_line + L - 1`, clamped into the body) applies
+/// directly. For `.ts` bodies boa saw the type-stripped EMIT, whose lines
+/// have shifted — the remapper first walks the emit's source map
+/// (`js/ts.rs`) from the reported (line, column) back to the author's
+/// line, and only falls back to the formula when the map has no answer.
+pub(crate) struct LineRemapper<'a> {
+    first_line: usize,
+    last_line: usize,
+    map: Option<&'a super::ts::SourceMap>,
+}
+
+impl LineRemapper<'_> {
+    pub(crate) fn remap(&self, msg: &str) -> String {
+        let (first_line, last_line) = (self.first_line, self.last_line);
+        let re = regex_re();
+        re.replace_all(msg, |caps: &regex::Captures| -> String {
+            let line: u64 = caps[1].parse().unwrap_or(0);
+            if line == 0 {
+                return caps[0].to_string();
+            }
+            let col: Option<u64> = caps
+                .get(2)
+                .and_then(|c| c.as_str().parse().ok())
+                .filter(|&c| c > 0);
+            // Map path: emitted (line, column) → author (line, column).
+            if let Some(map) = self.map {
+                let gen_col = col.map_or(0, |c| (c - 1) as usize);
+                if let Some((orig_line, orig_col)) =
+                    map.original_position(line as usize, gen_col)
+                {
+                    let file_line = (self.first_line + orig_line - 1)
+                        .clamp(self.first_line, self.last_line.max(self.first_line));
+                    return match col {
+                        Some(_) => format!("line {file_line}, col {orig_col}"),
+                        None => format!("line {file_line}"),
+                    };
+                }
+            }
+            let file_line = (first_line + line as usize - 1)
+                .clamp(first_line, last_line.max(first_line));
+            format!("line {file_line}")
+        })
+        .into_owned()
+    }
+}
+
 /// Remap boa's module-relative `line L` fragments to file-absolute lines
 /// (`file_line = body_first_line + L - 1`, clamped into the body) — the
 /// same formula the module-goal validator uses, so runtime rejections
-/// land on the lines the author's editor shows.
+/// land on the lines the author's editor shows. The map-aware variant is
+/// [`LineRemapper`]; this plain form stays for verbatim `.js` bodies.
+#[cfg(test)]
 pub(crate) fn remap_error_lines(msg: &str, body_first_line: usize, body_lines: usize) -> String {
     let last = body_first_line + body_lines.saturating_sub(1);
     let re = regex_re();
@@ -695,14 +766,18 @@ pub(crate) fn remap_error_lines(msg: &str, body_first_line: usize, body_lines: u
             return caps[0].to_string();
         }
         let file_line = (body_first_line + line as usize - 1).clamp(body_first_line, last.max(body_first_line));
-        format!("line {file_line}")
+        match caps.get(2) {
+            // The regex consumes the column too — carry it through.
+            Some(col) => format!("line {file_line}, col {}", col.as_str()),
+            None => format!("line {file_line}"),
+        }
     })
     .into_owned()
 }
 
 fn regex_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"line (\d+)").expect("valid regex"))
+    RE.get_or_init(|| regex::Regex::new(r"line (\d+)(?:, col(?:umn)? (\d+))?").expect("valid regex"))
 }
 
 // ============================================================================

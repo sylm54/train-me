@@ -110,12 +110,13 @@ pub fn collect_script_refs(
         }
     }
 
-    let list = |dir: &str, ext: &str| crate::schedule::list_v2_files(agent_dir, dir, ext);
+    let list =
+        |dir: &str, exts: &[&str]| crate::schedule::list_v2_files(agent_dir, dir, exts);
 
-    // Routines: `.xml` strings quoted in the JS body (hints) + script
-    // actions, prioritized by the routine's next fire (on-demand routines
-    // sort mid-pack).
-    for (rel, content) in list("routines", ".js") {
+    // Routines: `.xml` strings quoted in the body (hints) + script actions,
+    // prioritized by the routine's next fire (on-demand routines sort
+    // mid-pack). Bodies are `.js` or `.ts`.
+    for (rel, content) in list("routines", &[".js", ".ts"]) {
         if !wanted(&rel) {
             continue;
         }
@@ -137,7 +138,7 @@ pub fn collect_script_refs(
     }
 
     // Task templates: same model, no cron — mid-pack.
-    for (rel, content) in list("tasks", ".js") {
+    for (rel, content) in list("tasks", &[".js", ".ts"]) {
         if !wanted(&rel) {
             continue;
         }
@@ -159,7 +160,7 @@ pub fn collect_script_refs(
     // tasks — the tasks pass above already collected their body/action
     // refs.)
     let low = now.timestamp() + 86_400;
-    for (rel, content) in list("store", ".json") {
+    for (rel, content) in list("store", &[".json"]) {
         if !wanted(&rel) {
             continue;
         }

@@ -4,6 +4,21 @@ description: The JS runtime API for routine/task bodies — the `tm` surface (wa
 
 # The JS Runtime API
 
+A routine/task body is plain async JavaScript — or TypeScript: a `.ts`
+body is typechecked (strict) against `docs/internal/tm.d.ts` and its
+sibling files by the app itself, and the type annotations are STRIPPED
+before execution (erasable syntax only: no enums, namespaces, or class
+parameter properties — the runtime deletes types, it never lowers code;
+no DOM types). `import type { WidgetProps } from "tm:ui"` names the
+types of the contract below. Import your own sandbox files freely
+(`./util` or `./util.ts` for a TypeScript sibling). Validation reports
+type errors with your file's exact line numbers; a run started with
+type errors fails with those diagnostics.
+
+The typed contract of everything below is
+[`docs/internal/tm.d.ts`](tm.d.ts) — read it once, then let validation
+keep you honest.
+
 A routine/task body is plain async JavaScript. The only
 channel out is the `tm` API. The body runs as
 

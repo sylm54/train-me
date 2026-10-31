@@ -719,12 +719,17 @@ fn parse_action(v: &FValue, ctx: &str, depth: usize, diags: &mut Vec<Diag>) -> O
         }
         "js" => {
             let src = req_str(map, "src", &sub_ctx, diags)?;
-            // Programs live at `js/<name>.js` (subdirs fine) — anything
-            // else would blur the line against routines/tasks/scripts.
-            if src.contains("..") || !src.starts_with("js/") || !src.to_ascii_lowercase().ends_with(".js") {
+            // Programs live at `js/<name>.js` or `js/<name>.ts` (subdirs
+            // fine) — anything else would blur the line against
+            // routines/tasks/scripts.
+            let lower = src.to_ascii_lowercase();
+            if src.contains("..")
+                || !src.starts_with("js/")
+                || !(lower.ends_with(".js") || lower.ends_with(".ts"))
+            {
                 diags.push(error_at(
                     None,
-                    format!("{sub_ctx}: `src` must be a `js/<name>.js` program path"),
+                    format!("{sub_ctx}: `src` must be a `js/<name>.js` or `js/<name>.ts` program path"),
                 ));
                 return None;
             }
@@ -1521,7 +1526,8 @@ pub fn parse_store_entry(content: &str) -> (Option<StoreEntry>, Vec<Diag>) {
 /// Resolve a `task` action's `template` to a path under the sandbox:
 /// bare names map to `tasks/<name>.js`; explicit paths are used as-is.
 pub fn template_to_path(template: &str) -> String {
-    if template.ends_with(".js") {
+    let lower = template.to_ascii_lowercase();
+    if lower.ends_with(".js") || lower.ends_with(".ts") {
         template.to_string()
     } else {
         format!("tasks/{template}.js")
@@ -1845,7 +1851,7 @@ mod tests {
         );
         assert_eq!(parsed, vec![Action::Js { src: "js/night-check.js".into() }]);
 
-        // Wrong shape: not js/, not .js, traversal, or missing entirely.
+        // Wrong shape: not js/, not .js/.ts, traversal, or missing entirely.
         for bad in [
             "success: { \"type\": \"js\", \"src\": \"routines/daily.js\" }",
             "success: { \"type\": \"js\", \"src\": \"js/check.xml\" }",
@@ -1854,10 +1860,15 @@ mod tests {
             assert!(
                 errs(&actions_from(bad))
                     .iter()
-                    .any(|m| m.contains("`src` must be a `js/<name>.js` program path")),
+                    .any(|m| m.contains("`src` must be a `js/<name>.js` or `js/<name>.ts` program path")),
                 "{bad}"
             );
         }
+        // A .ts program is legal alongside .js.
+        assert!(errs(&actions_from(
+            "success: { \"type\": \"js\", \"src\": \"js/night-check.ts\" }"
+        ))
+        .is_empty());
         assert!(
             errs(&actions_from("success: { \"type\": \"js\" }"))
                 .iter()

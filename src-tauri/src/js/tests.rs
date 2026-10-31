@@ -86,6 +86,51 @@ fn register_occurrence(data_dir: &PathBuf, run_id: &str) {
         .unwrap();
 }
 
+/// TypeScript variants: the container carries a `.ts` extension (the
+/// worker strips types through tsr before boa sees the body) and the spec
+/// names the .ts entry path.
+fn container_ts_of(run_id: &str) -> String {
+    format!("{}.ts", run_id.replace(':', "_"))
+}
+
+fn spec_ts(run_id: &str, body: &str, body_first_line: usize) -> StartSpec {
+    StartSpec {
+        kind: RunKind::Routine,
+        run_id: run_id.to_string(),
+        title: "Test routine".into(),
+        body: body.to_string(),
+        entry_path: format!("/{}", container_ts_of(run_id)),
+        vars: [("streak".to_string(), json!(3))].into_iter().collect(),
+        mode: RunMode::Headless,
+        body_first_line,
+    }
+}
+
+/// Register the pending occurrence + `.ts` container so the engine settle
+/// callback finds the run.
+fn register_occurrence_ts(data_dir: &PathBuf, run_id: &str) {
+    let agent_dir = data_dir.join("agent_data");
+    let state_dir = data_dir.join("state");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join(container_ts_of(run_id)), "/*---
+title: T
+---*/
+").unwrap();
+    let sched = crate::schedule::test_open(&state_dir.join("schedule.db"));
+    let now = crate::debug_time::now();
+    sched
+        .execute(
+            "INSERT INTO occurrences (id, kind, container, due, window_end, status, created)              VALUES (?1, 'routine', ?2, ?3, ?4, 'pending', ?3)",
+            rusqlite::params![
+                run_id,
+                container_ts_of(run_id),
+                crate::economy::ts_at(now - chrono::Duration::hours(1)),
+                crate::economy::ts_at(now + chrono::Duration::hours(12)),
+            ],
+        )
+        .unwrap();
+}
+
 /// Run a body headlessly and settle. The occurrence is registered so the
 /// engine settle callback finds it (mirrors a real scheduled run).
 fn run_to_settle(
@@ -174,6 +219,169 @@ fn unknown_tm_module_is_a_load_error() {
         }
         other => panic!("expected failure, got {other:?}"),
     }
+}
+
+// ── TypeScript bodies (.ts): check + emit-strip, boa runs the emit ─────────
+
+/// THE integration bar for `.ts` bodies: type annotations and interfaces
+/// survive validation, the emit deletes them, and boa evaluates the
+/// emitted output end to end (worker → parse → load → evaluate → settle).
+#[test]
+fn typescript_body_is_stripped_and_runs_under_boa() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let data_dir = tmp.path().to_path_buf();
+    register_occurrence_ts(&data_dir, "routine:tsrun:1");
+    let body = r#"import { wait } from "tm:ui";
+import { vars } from "tm:data";
+
+interface Step {
+  seconds: number;
+}
+
+type Phase = "breathing" | "done";
+
+const steps: Step[] = [{ seconds: 0.01 }, { seconds: 0.01 }];
+let phase: Phase = "breathing";
+for (const step of steps) {
+  await wait(step.seconds);
+}
+phase = "done";
+if (vars.streak !== 3) {
+  throw new Error(`streak was ${vars.streak}`);
+}
+await wait(phase === "done" ? 0 : 1);
+"#;
+    let handle = rt
+        .start(spec_ts("routine:tsrun:1", body, 1))
+        .expect("start");
+    let info = handle.join().expect("settled");
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+/// A type error refuses the emit: the run fails at start with the tsr
+/// diagnostics — the validator's verdict, enforced at run time too.
+#[test]
+fn typescript_type_error_fails_the_run_with_ts_diagnostics() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let data_dir = tmp.path().to_path_buf();
+    register_occurrence_ts(&data_dir, "routine:tstype:1");
+    let body = r#"import { wait } from "tm:ui";
+const n: number = "x";
+await wait(n);
+"#;
+    let handle = rt
+        .start(spec_ts("routine:tstype:1", body, 1))
+        .expect("start");
+    let info = handle.join().expect("settled");
+    match info.outcome {
+        super::SettleOutcome::Failure(reason) => {
+            assert!(reason.contains("TS2322"), "reason names the TS code: {reason}");
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+}
+
+/// Lowering features (an enum) are validator errors — and the run path
+/// refuses them the same way (erasable syntax only: strip, never lower).
+#[test]
+fn typescript_enum_is_refused_by_erasable_syntax_only() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let data_dir = tmp.path().to_path_buf();
+    register_occurrence_ts(&data_dir, "routine:tsenum:1");
+    let body = r#"import { wait } from "tm:ui";
+enum M { A, B }
+await wait(0.01);
+"#;
+    let handle = rt.start(spec_ts("routine:tsenum:1", body, 1)).expect("start");
+    let info = handle.join().expect("settled");
+    match info.outcome {
+        super::SettleOutcome::Failure(reason) => {
+            assert!(reason.contains("TS1294"), "reason names TS1294: {reason}");
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+}
+
+/// A `.ts` body's runtime error surfaces the author's line: the thrown
+/// message carries the position through the emit's source map.
+#[test]
+fn typescript_syntax_error_fails_the_run() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let data_dir = tmp.path().to_path_buf();
+    register_occurrence_ts(&data_dir, "routine:tssyn:1");
+    let body = r#"import { wait } from "tm:ui";
+const x = ;
+"#;
+    let handle = rt.start(spec_ts("routine:tssyn:1", body, 1)).expect("start");
+    let info = handle.join().expect("settled");
+    match info.outcome {
+        super::SettleOutcome::Failure(reason) => {
+            assert!(
+                reason.contains("TS") && (reason.contains("line 2") || reason.contains("1005") || reason.contains("1109")),
+                "reason names the syntax error: {reason}"
+            );
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+}
+
+/// A `.ts` sibling import: the loader resolves `./util` to `util.ts`,
+/// strips it through the same pass, and the imported function runs.
+#[test]
+fn typescript_sibling_import_runs_end_to_end() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let data_dir = tmp.path().to_path_buf();
+    let agent_dir = data_dir.join("agent_data");
+    register_occurrence_ts(&data_dir, "routine:tssib:1");
+    std::fs::write(
+        agent_dir.join("util.ts"),
+        r#"export function twice(n: number): number {
+  return n * 2;
+}
+"#,
+    )
+    .unwrap();
+    let body = r#"import { wait } from "tm:ui";
+import { twice } from "./util";
+if (twice(2) !== 4) throw new Error("twice broke");
+await wait(0.01);
+"#;
+    let handle = rt.start(spec_ts("routine:tssib:1", body, 1)).expect("start");
+    let info = handle.join().expect("settled");
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+/// The full `./util.ts` round trip: the emit rewrites the specifier to
+/// `./util.js` (rewriteRelativeImportExtensions) and the loader falls
+/// back to `util.ts` when no `util.js` exists.
+#[test]
+fn typescript_explicit_ts_sibling_import_round_trips() {
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let data_dir = tmp.path().to_path_buf();
+    let agent_dir = data_dir.join("agent_data");
+    register_occurrence_ts(&data_dir, "routine:tsrtr:1");
+    std::fs::write(
+        agent_dir.join("util.ts"),
+        r#"export function twice(n: number): number {
+  return n * 2;
+}
+"#,
+    )
+    .unwrap();
+    let body = r#"import { wait } from "tm:ui";
+import { twice } from "./util.ts";
+if (twice(21) !== 42) throw new Error("twice broke");
+await wait(0.01);
+"#;
+    let handle = rt.start(spec_ts("routine:tsrtr:1", body, 1)).expect("start");
+    let info = handle.join().expect("settled");
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
 }
 
 // ── wait ────────────────────────────────────────────────────────────────────

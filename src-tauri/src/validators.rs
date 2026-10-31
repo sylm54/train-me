@@ -564,6 +564,107 @@ fn diag_problem(d: crate::format::Diag) -> Problem {
     }
 }
 
+/// Whether a container path may carry a script body: `.js` (executed
+/// verbatim) or `.ts` (TypeScript — typechecked against `tm.d.ts` and
+/// type-stripped by the runtime, `js/ts.rs`).
+fn is_body_file(rel_path: &str) -> bool {
+    let ext = rel_path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    ext == "js" || ext == "ts"
+}
+
+/// Typecheck a `.ts` body through the embedded tsr compiler (one pass:
+/// syntactic + semantic diagnostics, then the type-strip emit) and report
+/// the diagnostics with file-absolute positions. When the body checks
+/// clean, the emitted output is additionally parsed by boa (module goal)
+/// — the runtime executes exactly those bytes, so "boa accepts the emit"
+/// is validated here too, not assumed.
+fn check_ts_body(
+    body: &str,
+    rel_path: &str,
+    body_first_line: usize,
+    agent_dir: &Path,
+    report: &mut FileReport,
+) {
+    let check = crate::js::ts::check_and_emit(body, &format!("/{rel_path}"), agent_dir);
+    let last = body_first_line + body.lines().count().saturating_sub(1);
+    for d in &check.diags {
+        let (message, fix) = match d.line {
+            l if l > 0 => {
+                let file_line =
+                    (body_first_line + l - 1).clamp(body_first_line, last.max(body_first_line));
+                let col = if d.col > 0 {
+                    format!(", column {col}", col = d.col)
+                } else {
+                    String::new()
+                };
+                (
+                    format!("line {file_line}{col}: [TS{}] {}", d.code, d.message),
+                    ts_fix_hint(d.code),
+                )
+            }
+            _ => (format!("[TS{}] {}", d.code, d.message), ts_fix_hint(d.code)),
+        };
+        report.push(Problem {
+            severity: if d.is_error {
+                "error".to_string()
+            } else {
+                "warning".to_string()
+            },
+            message,
+            fix,
+        });
+    }
+
+    // Belt and suspenders: boa parses exactly the emitted bytes as the
+    // run's entry module — prove it here rather than at run start. Lines
+    // remap through the emit's source map back into the body.
+    let Some(emit) = &check.emitted else { return };
+    use boa_ast::scope::Scope;
+    use boa_interner::Interner;
+    use boa_parser::{Parser, Source};
+    let mut parser = Parser::new(Source::from_bytes(emit.js.as_bytes()));
+    let mut interner = Interner::new();
+    let scope = Scope::new_global();
+    if let Err(e) = parser.parse_module(&scope, &mut interner) {
+        let pos = boa_error_position(&e);
+        let mapped = pos.and_then(|(l, c)| {
+            emit.map
+                .as_ref()
+                .and_then(|m| m.original_position(l as usize, c as usize))
+                .map(|(sl, sc)| (body_first_line + sl - 1, sc))
+        });
+        match mapped {
+            Some((file_line, col)) => report.push(err(format!(
+                "TypeScript emit is not executable by the runtime at line {file_line}, column {col}: {e}"
+            ))),
+            None => report.push(err(format!(
+                "TypeScript emit is not executable by the runtime: {e}"
+            ))),
+        }
+    }
+}
+
+/// Affordances for the two TS error classes authors actually hit first.
+fn ts_fix_hint(code: i32) -> Option<String> {
+    match code {
+        // `erasableSyntaxOnly`: the runtime strips types, it does not
+        // lower them — the syntax the emit would have to generate is out.
+        1294 => Some(
+            "the runtime strips types but never lowers code: enums, namespaces, and class \
+             parameter properties are not available — use plain constants/objects and explicit \
+             fields"
+                .to_string(),
+        ),
+        // Module resolution against the sandbox + tm.d.ts.
+        2307 => Some(
+            "bodies import the `tm:*` modules (see docs/internal/tm.d.ts) and their own \
+             sandbox-relative files — npm packages are not available"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 /// Parse `body` as a JavaScript module and report the first syntax error
 /// with its file-absolute 1-based line/column (`body_first_line` is the
 /// body's first line in the enclosing file, so boa's source-relative
@@ -727,8 +828,8 @@ fn check_action_refs(
 /// syntax (boa, parse-only), and the action reference graph.
 fn validate_routine_v2(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileReport> {
     let mut report = FileReport::new(rel_path);
-    if !rel_path.to_ascii_lowercase().ends_with(".js") {
-        report.push(err("routine files must use the .js extension"));
+    if !is_body_file(rel_path) {
+        report.push(err("routine files must use the .js or .ts extension"));
         return vec![report];
     }
 
@@ -737,9 +838,7 @@ fn validate_routine_v2(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<F
         report.push(diag_problem(d));
     }
 
-    if let crate::format::JsFrontmatter::Block { fm, body } = crate::format::split_js_frontmatter(content) {
-        check_js_syntax(&body, crate::format::js_body_first_line(&fm), &mut report);
-    }
+    check_body(rel_path, content, agent_dir, &mut report);
 
     let mut extra = Vec::new();
     if let Some(r) = &routine {
@@ -762,8 +861,8 @@ fn validate_routine_v2(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<F
 /// are logged or run directly, never assigned ([`check_v2_refs`]).
 fn validate_task(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileReport> {
     let mut report = FileReport::new(rel_path);
-    if !rel_path.to_ascii_lowercase().ends_with(".js") {
-        report.push(err("task files must use the .js extension"));
+    if !is_body_file(rel_path) {
+        report.push(err("task files must use the .js or .ts extension"));
         return vec![report];
     }
 
@@ -772,9 +871,7 @@ fn validate_task(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileRep
         report.push(diag_problem(d));
     }
 
-    if let crate::format::JsFrontmatter::Block { fm, body } = crate::format::split_js_frontmatter(content) {
-        check_js_syntax(&body, crate::format::js_body_first_line(&fm), &mut report);
-    }
+    check_body(rel_path, content, agent_dir, &mut report);
 
     let mut extra = Vec::new();
     if let Some(t) = &task {
@@ -816,11 +913,12 @@ fn validate_store_entry(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<
 
 /// `screens/*.js` — stay-mounted UI contexts. Front-matter grammar
 /// (`title` and nothing else, `parse_screen`) plus the body's JS syntax
-/// (boa, parse-only). No action refs: screens have no actions.
-fn validate_screen(rel_path: &str, content: &str) -> Vec<FileReport> {
+/// (boa, parse-only) or its TypeScript check (`.ts`). No action refs:
+/// screens have no actions.
+fn validate_screen(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileReport> {
     let mut report = FileReport::new(rel_path);
-    if !rel_path.to_ascii_lowercase().ends_with(".js") {
-        report.push(err("screen files must use the .js extension"));
+    if !is_body_file(rel_path) {
+        report.push(err("screen files must use the .js or .ts extension"));
         return vec![report];
     }
 
@@ -829,15 +927,30 @@ fn validate_screen(rel_path: &str, content: &str) -> Vec<FileReport> {
         report.push(diag_problem(d));
     }
 
-    if let crate::format::JsFrontmatter::Block { fm, body } = crate::format::split_js_frontmatter(content) {
-        check_js_syntax(&body, crate::format::js_body_first_line(&fm), &mut report);
-    }
+    check_body(rel_path, content, agent_dir, &mut report);
 
     if screen.is_none() {
         report.push(err("screen could not be parsed — fix the errors above"));
     }
 
     vec![report]
+}
+
+/// Dispatch a container body to its checker: `.ts` bodies typecheck
+/// through the embedded tsr compiler ([`check_ts_body`]), `.js` bodies
+/// boa-parse ([`check_js_syntax`]). No-op when the file has no
+/// front-matter block (no body to check).
+fn check_body(rel_path: &str, content: &str, agent_dir: &Path, report: &mut FileReport) {
+    if let crate::format::JsFrontmatter::Block { fm, body } =
+        crate::format::split_js_frontmatter(content)
+    {
+        let first = crate::format::js_body_first_line(&fm);
+        if crate::js::ts::is_ts_path(rel_path) {
+            check_ts_body(&body, rel_path, first, agent_dir, report);
+        } else {
+            check_js_syntax(&body, first, report);
+        }
+    }
 }
 
 // ============================================================================
@@ -1084,10 +1197,11 @@ fn validate_data_files_inner(path: Option<String>, state: &AppState) -> Validate
     // below uses this to tell standalone scripts apart from reachable ones.
     let mut reachable_xml: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // routines/*.js (parsed + validated by format.rs). Recursive so files
-    // in nested dirs (e.g. `routines/_tmp/test.js`) are validated too.
+    // routines/*.js|ts (parsed + validated by format.rs). Recursive so
+    // files in nested dirs (e.g. `routines/_tmp/test.js`) are validated
+    // too.
     for (rel, full) in list_dir_files_recursive("routines", &agent_dir) {
-        if !rel.to_ascii_lowercase().ends_with(".js") || !in_scope_of(&rel) {
+        if !is_body_file(&rel) || !in_scope_of(&rel) {
             continue;
         }
         let content = std::fs::read_to_string(&full).unwrap_or_default();
@@ -1099,9 +1213,9 @@ fn validate_data_files_inner(path: Option<String>, state: &AppState) -> Validate
         }
     }
 
-    // tasks/*.js, recursive.
+    // tasks/*.js|ts, recursive.
     for (rel, full) in list_dir_files_recursive("tasks", &agent_dir) {
-        if !rel.to_ascii_lowercase().ends_with(".js") || !in_scope_of(&rel) {
+        if !is_body_file(&rel) || !in_scope_of(&rel) {
             continue;
         }
         let content = std::fs::read_to_string(&full).unwrap_or_default();
@@ -1113,14 +1227,14 @@ fn validate_data_files_inner(path: Option<String>, state: &AppState) -> Validate
         }
     }
 
-    // screens/*.js, recursive — stay-mounted UI contexts (front-matter
-    // grammar + JS syntax; no action refs to chase).
+    // screens/*.js|ts, recursive — stay-mounted UI contexts (front-matter
+    // grammar + JS syntax / TS typecheck; no action refs to chase).
     for (rel, full) in list_dir_files_recursive("screens", &agent_dir) {
-        if !rel.to_ascii_lowercase().ends_with(".js") || !in_scope_of(&rel) {
+        if !is_body_file(&rel) || !in_scope_of(&rel) {
             continue;
         }
         let content = std::fs::read_to_string(&full).unwrap_or_default();
-        for r in validate_screen(&rel, &content) {
+        for r in validate_screen(&rel, &content, &agent_dir) {
             collect(&mut files, &mut errors, &mut warnings, r);
         }
     }
@@ -1523,17 +1637,114 @@ mod tests {
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
     }
 
+    // ── TypeScript bodies (.ts) — checked through the embedded tsr ──────
+
+    #[test]
+    fn typescript_routine_type_error_reports_file_absolute_line() {
+        let content = "/*---\ntitle: TS\n---*/\n\
+                       import { wait } from \"tm:ui\";\n\
+                       const n: number = \"x\";\n\
+                       await wait(n);\n";
+        let reports = validate_routine_v2("routines/ts.ts", content, Path::new(""));
+        assert_eq!(reports.len(), 1);
+        // The body starts at file line 4; the type error is on body line 2
+        // → file line 5, same formula as the boa syntax check.
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.severity == "error"
+                    && p.message.contains("line 5")
+                    && p.message.contains("TS2322")),
+            "{:?}",
+            reports[0].problems
+        );
+        assert_eq!(reports[0].status, "error");
+    }
+
+    #[test]
+    fn typescript_routine_clean_passes() {
+        let content = "/*---\ntitle: TS\n---*/\n\
+                       import { wait } from \"tm:ui\";\n\
+                       interface Step { seconds: number }\n\
+                       const s: Step = { seconds: 0.01 };\n\
+                       await wait(s.seconds);\n";
+        let reports = validate_routine_v2("routines/ts.ts", content, Path::new(""));
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+    }
+
+    #[test]
+    fn typescript_lowering_features_are_validator_errors_with_a_fix() {
+        let content = "/*---\ntitle: TS\n---*/\nenum M { A }\n";
+        let reports = validate_routine_v2("routines/ts.ts", content, Path::new(""));
+        let problem = reports[0]
+            .problems
+            .iter()
+            .find(|p| p.message.contains("TS1294"))
+            .unwrap_or_else(|| panic!("erasable-syntax rejection: {:?}", reports[0].problems));
+        assert_eq!(problem.severity, "error");
+        assert!(
+            problem
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("strips types but never lowers")),
+            "the erasure affordance is attached: {problem:?}"
+        );
+    }
+
+    #[test]
+    fn typescript_console_is_rejected_no_dom() {
+        let content = "/*---\ntitle: TS\n---*/\nconsole.log(\"hi\");\n";
+        let reports = validate_routine_v2("routines/ts.ts", content, Path::new(""));
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.message.contains("TS2584")),
+            "no DOM lib — console is a type error: {:?}",
+            reports[0].problems
+        );
+    }
+
+    #[test]
+    fn javascript_routines_still_validate_as_before() {
+        // The .js path is untouched: a syntax error still reports through
+        // boa with the same wording.
+        let content = "/*---\ntitle: JS\n---*/\nconst a = ;\n";
+        let reports = validate_routine_v2("routines/js.js", content, Path::new(""));
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.message.contains("invalid JavaScript at line 4")),
+            "{:?}",
+            reports[0].problems
+        );
+    }
+
+    #[test]
+    fn typescript_screen_with_union_types() {
+        let dir = agent_dir_with(&[]);
+        let content = "/*---\ntitle: TS screen\n---*/\n\
+                       import { wait } from \"tm:ui\";\n\
+                       type Mode = \"loop\" | \"once\";\n\
+                       const mode: Mode = \"loop\";\n\
+                       while (true) { await wait(mode === \"loop\" ? 60 : 1); }\n";
+        let reports = validate_screen("screens/panel.ts", content, dir.path());
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+    }
+
     #[test]
     fn v3_screen_grammar_and_js_syntax() {
         // Happy path: title-only front matter + a valid module body.
         let content = "/*---\ntitle: Dashboard\n---*/\nwhile (true) { await wait(60); }\n";
-        let reports = validate_screen("screens/dashboard.js", content);
+        let reports = validate_screen("screens/dashboard.js", content, Path::new(""));
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
 
         // The routine grammar on a screen is an error (parse_screen).
         let content = "/*---\ntitle: X\nsuccess: 1\n---*/\n";
-        let reports = validate_screen("screens/bad.js", content);
+        let reports = validate_screen("screens/bad.js", content, Path::new(""));
         assert!(
             reports[0]
                 .problems
@@ -1546,7 +1757,7 @@ mod tests {
         // A JS syntax error lands on the file-absolute line (body starts
         // at file line 3 here — `body_first_line + L - 1`).
         let content = "/*---\ntitle: X\n---*/\nconst a = ;\n";
-        let reports = validate_screen("screens/syntax.js", content);
+        let reports = validate_screen("screens/syntax.js", content, Path::new(""));
         assert!(
             reports[0]
                 .problems
@@ -1557,12 +1768,12 @@ mod tests {
         );
 
         // Wrong extension refuses.
-        let reports = validate_screen("screens/x.md", "whatever");
+        let reports = validate_screen("screens/x.md", "whatever", Path::new(""));
         assert!(
             reports[0]
                 .problems
                 .iter()
-                .any(|p| p.message.contains(".js extension")),
+                .any(|p| p.message.contains(".js or .ts extension")),
             "{:?}",
             reports[0].problems
         );
@@ -1581,7 +1792,7 @@ mod tests {
         assert!(
             problems_for(&reports[0])
                 .iter()
-                .any(|m| m.contains(".js extension"))
+                .any(|m| m.contains(".js or .ts extension"))
         );
 
         // Old `---` front matter is not the v3 marker.
@@ -1665,7 +1876,7 @@ mod tests {
         let reports = validate_task("tasks/t.md", "/*---\ntitle: T\n---*/\nx\n", dir.path());
         assert!(problems_for(&reports[0])
             .iter()
-            .any(|m| m.contains(".js extension")));
+            .any(|m| m.contains(".js or .ts extension")));
     }
 
     #[test]

@@ -180,6 +180,24 @@ boa_interner = "0.22.0"
 # instead of relying on boa's internals keeping it.
 futures-lite = "2.6"
 
+# TypeScript front end for `.ts` feature bodies (routines/tasks/screens/
+# programs): tsr 0.4.0, the Rust port of the TypeScript 7 native compiler.
+# `tsr_embed`'s default `checker` feature gives the embedding Session —
+# syntactic + semantic diagnostics AND the in-memory emit (type stripping)
+# whose output boa executes verbatim (src-tauri/src/js/ts.rs). Erasure-only
+# options (`erasable_syntax_only`, ESNext target/module, no JSX — `.ts`
+# never parses JSX) keep the emit a pure strip, and `tsr_bundled` carries
+# the pinned standard libraries. Exact-pinned (=`0.4.0`) so a patch release
+# can never change what bodies typecheck as or emit.
+tsr_embed = "=0.4.0"
+tsr_arena = "=0.4.0"
+tsr_ast = "=0.4.0"
+tsr_core = "=0.4.0"
+tsr_tsoptions = "=0.4.0"
+tsr_vfs = "=0.4.0"
+tsr_bundled = "=0.4.0"
+tsr_jsstring = "=0.4.0"
+
 # Desktop-only `env_logger` backend for the `log` facade (see `init_logger` in
 # lib.rs). On Android we use `android_logger` instead, so this is gated to
 # non-Android targets to keep it out of the mobile build.
