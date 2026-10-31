@@ -52,7 +52,9 @@ declare module "tm:ui" {
    * Show a widget on the stage (appends a block to the vertical flow, in
    * creation order). Rejects on invalid props (the error names the prop).
    * `id` is the widget's address — `hide(id)` or `w.remove()` takes it
-   * down. Headless: resolves to a stub handle (see below).
+   * down. Overlay composition (e.g. a full-bleed background behind
+   * content) is the `stack` widget. Headless: resolves to a stub handle
+   * (see below).
    */
   export function show(id: string, props: WidgetProps): Promise<WidgetHandle>;
 
@@ -136,7 +138,11 @@ export type WidgetProps =
   | MediaProps
   | BeatmeterProps
   | VoiceProps
-  | LockProps;
+  | LockProps
+  | StackProps
+  | ProgressProps
+  | StatProps
+  | ChartProps;
 
 interface CommonProps {
   /** Optional heading rendered with the widget. */
@@ -216,6 +222,11 @@ export interface MediaProps extends CommonProps {
   bpm?: number;
   /** Comma-separated tag filter for live sources. */
   niche?: string;
+  /**
+   * Block height (px) for direct flow use; absent, the widget fills its
+   * frame (in a stack `fill` slot that is the whole slot).
+   */
+  h?: number;
 }
 
 export interface BeatmeterProps extends CommonProps {
@@ -254,6 +265,77 @@ export interface VoiceProps extends CommonProps {
 export interface LockProps {
   type: "lock";
   state: "locked" | "unlocked";
+}
+
+/**
+ * Overlay composition: the stage is a vertical flow, and `stack` is the
+ * one widget that overlays — absolutely-positioned children inside its
+ * box, in child order (later = on top). Stack height is max(`minH`, the
+ * tallest non-fill child); a stack of only `fill` children needs `minH`.
+ * Stacks nest arbitrarily.
+ *
+ * VISUAL COMPOSITION ONLY: children get no script surface (no `w.done`,
+ * no events, no state) and a child `id` is a React key, not a stage
+ * address. Talk to widgets by showing them at the top level.
+ */
+export interface StackProps {
+  type: "stack";
+  /** Child specs, in z order. */
+  children: {
+    /**
+     * A string anchor — `"fill"` stretches the child to the stack's box,
+     * the others anchor it to an edge/corner — or an `{ align, inset,
+     * pad }` object (align both axes, default center; inset = px padding
+     * from the stack edge; pad = px sizing shrink inside the place).
+     * Default `"center"`.
+     */
+    place?:
+      | "fill" | "center" | "top" | "bottom" | "left" | "right"
+      | "topLeft" | "topRight" | "bottomLeft" | "bottomRight"
+      | {
+          align?: "start" | "center" | "end";
+          inset?: number | { t?: number; r?: number; b?: number; l?: number };
+          pad?: number | { t?: number; r?: number; b?: number; l?: number };
+        };
+    /** The child widget's props (same per-type shapes as `show`). */
+    widget: { type: string; id?: string } & Record<string, unknown>;
+  }[];
+  /** px lower bound for the stack's height; default 0. */
+  minH?: number;
+  /** Default edge spacing (px) for string anchors; default 0. */
+  gap?: number;
+}
+
+/** A determinate bar. No done (until removed → `null`); no events. */
+export interface ProgressProps {
+  type: "progress";
+  /** 0..1. */
+  value: number;
+  label?: string;
+  /** Default `"info"`. */
+  tone?: "info" | "warn" | "danger" | "success";
+  /** Animated stripes. Default false. */
+  striped?: boolean;
+}
+
+/** A label/value table card. Completes on mount like `text` (`true`). */
+export interface StatProps {
+  type: "stat";
+  rows: { label: string; value: string | number; hint?: string }[];
+  title?: string;
+}
+
+/** A tiny inline chart. No done (until removed → `null`); no events. */
+export interface ChartProps {
+  type: "chart";
+  kind: "sparkline" | "bars";
+  data: number[];
+  /** Scale bounds; default: the data's own range. */
+  min?: number;
+  max?: number;
+  label?: string;
+  /** Default `"info"`. */
+  tone?: "info" | "warn" | "danger" | "success";
 }
 
 // ── tm:audio — prerendered TTS scripts ──────────────────────────────────────

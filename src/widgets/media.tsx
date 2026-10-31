@@ -1,6 +1,7 @@
 /**
- * `media` — the stage's background slideshow (the old `<visual>` tag, now a
- * widget).
+ * `media` — a slideshow block for the flow Stage (the old `<visual>` tag,
+ * now a widget). A normal block: give it `h` (px) or let it fill its
+ * frame; full-bleed behind other content is a `stack` with a `fill` child.
  *
  * Two ways to source slides:
  *
@@ -63,6 +64,10 @@ export interface MediaWidgetProps {
   files?: string[];
   /** `url` prop: raw http(s) slide URLs. */
   urls?: string[];
+  /** Block height (px) for direct flow use; absent = fill the frame
+   * (floored at `min-h-60` as a flow block, the whole slot in a stack
+   * `fill`). */
+  h?: number;
 }
 
 /**
@@ -178,13 +183,26 @@ export function MediaWidget({
     };
   }, [mode, props.files, props.urls]);
 
+  // The slideshow needs a positioned, sized frame (VisualStage is
+  // `absolute inset-0`): `h` fixes it; otherwise the widget fills its
+  // frame — as a flow block that floors at `min-h-60`, in a stack `fill`
+  // slot it stretches to the whole slot.
   return (
-    <VisualStage
-      config={config}
-      slides={slides}
-      error={error}
-      playing
-      onSlideIndex={(index) => control.emit("tick", index)}
-    />
+    <div
+      className={
+        props.h !== undefined
+          ? "relative w-full overflow-hidden rounded-xl border border-[var(--color-border)]"
+          : "relative h-full min-h-60 w-full overflow-hidden rounded-xl border border-[var(--color-border)]"
+      }
+      style={props.h !== undefined ? { height: props.h } : undefined}
+    >
+      <VisualStage
+        config={config}
+        slides={slides}
+        error={error}
+        playing
+        onSlideIndex={(index) => control.emit("tick", index)}
+      />
+    </div>
   );
 }

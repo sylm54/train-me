@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { AudioPlayerOverlay } from "@/components/AudioPlayerOverlay";
+import { ChastityStatusChip } from "@/components/ChastityStatusChip";
 import { DayTimeline } from "@/components/DayTimeline";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { parseSchedule } from "@/lib/cron";
@@ -315,6 +316,8 @@ export function TodayView({ onRequestSession }: Props) {
             <span className="text-lg font-bold tabular-nums">{summary.balance}</span>
             <span className="text-xs text-muted-foreground">points</span>
           </div>
+          {/* Chastity status — the app-level surface (chip + popover). */}
+          <ChastityStatusChip />
           {summary.exemptions.map((ex, i) => (
             <div
               key={i}

@@ -1,71 +1,29 @@
 /**
  * The Stage — the session's widget surface.
  *
- * A dumb renderer now: it subscribes to the run's `RunRenderer` store
- * (fed by `tm-widget-op` events / `tm_attach_run`) and renders the
- * validated records in creation order. Widget components report back
- * through the `tm_widget_*` invokes (their `WidgetControl`), and a
- * crashing widget is still caught per-item so one bad card can never
- * blank the session.
+ * A dumb renderer: it subscribes to the run's `RunRenderer` store (fed by
+ * `tm-widget-op` events / `tm_attach_run`) and renders the validated
+ * records in creation order. Widget components report back through the
+ * `tm_widget_*` invokes (their `WidgetControl`), and a crashing widget is
+ * still caught per-item so one bad card can never blank the session.
  *
- * Placement keeps the 6×6 grid the existing widget types were authored
- * against (`area` presets/rects + `z`); the flow-layout Stage lands with
- * the layout work area.
+ * Layout is a vertical FLOW of self-sizing blocks in this scroll host:
+ * `show()` appends a block (full width, content height, creation order),
+ * `hide`/`w.remove` takes it down. There are no placement props — overlay
+ * composition is the `stack` widget's job.
  */
 
 import {
   Component,
   useMemo,
   useSyncExternalStore,
-  type CSSProperties,
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { cn } from "@/lib/utils";
 import { getRunAudio } from "@/lib/runtime/scriptHandle";
 import { getRunRenderer, type RunRenderer, type WidgetRecord } from "@/lib/runtime/runRenderer";
-import {
-  getWidgetType,
-  type Area,
-  type AreaPreset,
-  type AreaRect,
-  type WidgetControl,
-} from "@/widgets/registry";
-
-/** Preset rectangles on the 6×6 grid (col/row are 1-based lines). */
-const AREA_PRESET_RECTS: Record<AreaPreset, Required<AreaRect>> = {
-  full: { col: 1, row: 1, cols: 6, rows: 6 },
-  top: { col: 1, row: 1, cols: 6, rows: 2 },
-  bottom: { col: 1, row: 5, cols: 6, rows: 2 },
-  center: { col: 2, row: 3, cols: 4, rows: 2 },
-  left: { col: 1, row: 1, cols: 2, rows: 6 },
-  right: { col: 5, row: 1, cols: 2, rows: 6 },
-};
-
-const GRID_TRACKS: CSSProperties = {
-  gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
-  gridTemplateRows: "repeat(6, minmax(0, 1fr))",
-  // Explicit placements beyond row 6 still get usable tracks.
-  gridAutoRows: "minmax(0, 1fr)",
-};
-
-function placementStyle(record: WidgetRecord): CSSProperties {
-  const area: Area =
-    typeof record.props.area === "string" ||
-    (typeof record.props.area === "object" && record.props.area !== null)
-      ? (record.props.area as Area)
-      : "center";
-  const rect: Required<AreaRect> =
-    typeof area === "string"
-      ? AREA_PRESET_RECTS[area]
-      : { cols: 1, rows: 1, ...area };
-  const z = typeof record.props.z === "number" ? record.props.z : 0;
-  return {
-    gridColumn: `${rect.col} / span ${rect.cols}`,
-    gridRow: `${rect.row} / span ${rect.rows}`,
-    zIndex: z,
-  };
-}
+import { getWidgetType, type WidgetControl } from "@/widgets/registry";
 
 interface StageProps {
   /** The run to render (`null` before it starts). */
@@ -84,15 +42,15 @@ export function Stage({ runId, className }: StageProps) {
   const records = renderer?.getAll() ?? [];
 
   return (
-    <div className={cn("relative min-h-0 min-w-0", className)}>
+    <div className={cn("relative min-h-0 min-w-0 overflow-y-auto", className)}>
       {records.length === 0 || !renderer ? (
-        <div className="absolute inset-0 grid place-items-center rounded-xl border border-dashed border-[var(--color-border)]">
+        <div className="grid h-full place-items-center rounded-xl border border-dashed border-[var(--color-border)]">
           <span className="text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
             Stage
           </span>
         </div>
       ) : (
-        <div className="grid h-full" style={GRID_TRACKS}>
+        <div className="mx-auto flex w-full max-w-2xl flex-col items-stretch gap-4">
           {records.map((record) => (
             <WidgetFrame key={record.id} record={record} renderer={renderer} />
           ))}
@@ -145,13 +103,15 @@ function WidgetFrame({
   const Widget = widgetType?.component;
 
   return (
-    <div className="relative min-h-0 min-w-0" style={placementStyle(record)}>
+    // The block: full flow width, content height (`relative` so widgets
+    // like `media` can fill it with an absolutely-positioned stage).
+    <div className="relative min-w-0">
       {Widget ? (
         <WidgetErrorBoundary id={record.id}>
           <Widget props={record.props as never} control={control} />
         </WidgetErrorBoundary>
       ) : (
-        <div className="grid h-full place-items-center rounded-xl border border-[var(--color-danger)] p-3 text-xs text-[var(--color-danger)]">
+        <div className="rounded-xl border border-[var(--color-danger)] p-3 text-xs text-[var(--color-danger)]">
           unknown widget type "{record.type}"
         </div>
       )}
@@ -173,7 +133,7 @@ class WidgetErrorBoundary extends Component<
   render() {
     if (this.state.error) {
       return (
-        <div className="grid h-full place-items-center overflow-y-auto rounded-xl border border-[var(--color-danger)] p-3 text-xs text-[var(--color-danger)]">
+        <div className="overflow-y-auto rounded-xl border border-[var(--color-danger)] p-3 text-xs text-[var(--color-danger)]">
           widget "{this.props.id}" crashed: {this.state.error.message}
         </div>
       );

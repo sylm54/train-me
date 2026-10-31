@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use bashkit::{async_trait, Builtin, BuiltinContext, ExecResult};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 // ============================================================================
 // State shape (on-disk JSON)
@@ -184,6 +184,27 @@ fn state_path(state: &crate::AppState) -> PathBuf {
     state.state_dir.join("chastity.json")
 }
 
+/// The UI-facing status payload (`chastity-changed` events): lock state +
+/// when it was locked. The hidden code never rides events — only the
+/// `chastity_unlock` command's direct return shows it, to the caller.
+#[derive(Serialize, Clone)]
+struct ChastityStatus {
+    locked: bool,
+    locked_at: Option<String>,
+}
+
+fn status_of(st: &ChastityState) -> ChastityStatus {
+    ChastityStatus {
+        locked: st.locked,
+        locked_at: st.locked_at.clone(),
+    }
+}
+
+/// Tell the UI the lock state moved (the app-level chip/card listens).
+fn emit_changed(app: &AppHandle, st: &ChastityState) {
+    let _ = app.emit("chastity-changed", status_of(st));
+}
+
 /// Return the full chastity state, including the hidden string. The UI is
 /// trusted; the agent never sees this directly.
 #[tauri::command]
@@ -196,6 +217,7 @@ pub fn get_chastity_state(state: State<'_, crate::AppState>) -> Result<ChastityS
 #[tauri::command]
 pub fn chastity_lock(
     secret: String,
+    app: AppHandle,
     state: State<'_, crate::AppState>,
 ) -> Result<ChastityState, String> {
     let mut st = ChastityState::load(&state_path(&state));
@@ -204,6 +226,7 @@ pub fn chastity_lock(
     st.revealed = false;
     st.locked_at = Some(now_rfc3339());
     st.save(&state_path(&state))?;
+    emit_changed(&app, &st);
     Ok(st)
 }
 
@@ -215,7 +238,7 @@ pub fn chastity_lock(
 /// unlock gates while already unlocked auto-fulfill instead of re-showing
 /// it. Idempotent: calling it while unlocked just (re-)reveals the code.
 #[tauri::command]
-pub fn chastity_unlock(state: State<'_, crate::AppState>) -> Result<ChastityState, String> {
+pub fn chastity_unlock(app: AppHandle, state: State<'_, crate::AppState>) -> Result<ChastityState, String> {
     let st = ChastityState::load(&state_path(&state));
     let next = ChastityState {
         locked: false,
@@ -224,6 +247,7 @@ pub fn chastity_unlock(state: State<'_, crate::AppState>) -> Result<ChastityStat
         locked_at: st.locked_at,
     };
     next.save(&state_path(&state))?;
+    emit_changed(&app, &next);
     Ok(next)
 }
 

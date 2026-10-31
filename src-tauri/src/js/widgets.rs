@@ -1,129 +1,38 @@
 //! Widget prop validators — the Rust port of the old webview-side
 //! validators (`src/widgets/registry.tsx` + the per-type validators in
-//! `src/widgets/*.tsx`), minus nothing: every existing type moved verbatim
-//! (error strings included) so author-facing errors read exactly as they
-//! did under the iframe runtime.
-//!
-//! Validation is the runtime's job now: `show`/`w.set` validate here
+//! `src/widgets/*.tsx`), moved here when the runtime did, and the single
+//! source of truth for the widget grammar: `show`/`w.set` validate here
 //! (worker thread) before a record ever exists, and the webview renders
-//! records whose props are already the validated, normalized shape.
+//! records whose props are already the validated, normalized shape. The
+//! webview registry keeps only components + defensive defaults.
 //!
-//! Framework props every widget accepts (validated here, consumed by the
-//! webview Stage):
-//!
-//!   area  "full" | preset | { col, row, cols?, rows? }   (default per type)
-//!   z     integer stack order, negatives behind           (default per type)
+//! Layout model: the Stage is a vertical flow of self-sizing blocks —
+//! there are NO framework placement props (`area`/`z` are gone; overlay
+//! composition is the `stack` widget's job). Every prop below is per-type.
 //!
 //! Audio handles passed as prop values (the beatmeter's `sync`) arrive as
 //! `{ "__audioRef": "<id>" }` markers (the worker's props conversion swaps
 //! live handle objects for markers — a promise-carrying object can never
-//! cross the JSON boundary). [`unwrap_audio_refs`] turns them back into
+//! cross the JSON boundary). [`unwrap_audio_ref`] turns them back into
 //! the bare id string before per-type validation, so validators see
-//! `sync: "3"` exactly as they did before.
+//! `sync: "3"` exactly as scripts intend.
 
 use serde_json::{Map, Value};
-
-// ── Framework prop types ────────────────────────────────────────────────────
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Area {
-    Full,
-    Top,
-    Bottom,
-    Center,
-    Left,
-    Right,
-    Rect { col: i64, row: i64, cols: i64, rows: i64 },
-}
-
-impl Area {
-    fn from_prop(op: &str, id: &str, raw: &Value) -> Result<Area, String> {
-        let preset = |s: &str| -> Option<Area> {
-            match s {
-                "full" => Some(Area::Full),
-                "top" => Some(Area::Top),
-                "bottom" => Some(Area::Bottom),
-                "center" => Some(Area::Center),
-                "left" => Some(Area::Left),
-                "right" => Some(Area::Right),
-                _ => None,
-            }
-        };
-        let where_ = format!("widget \"{id}\"");
-        match raw {
-            Value::String(s) => preset(s).ok_or_else(|| {
-                format!(
-                    "{op}: {where_}: props.area \"{s}\" must be a preset \
-                     (full/top/bottom/center/left/right) or {{ col, row, cols, rows }}"
-                )
-            }),
-            Value::Object(rect) => {
-                let pos_int = |key: &str| -> Result<i64, String> {
-                    match rect.get(key) {
-                        Some(Value::Number(n)) if n.is_i64() && n.as_i64().unwrap() >= 1 => {
-                            Ok(n.as_i64().unwrap())
-                        }
-                        _ => Err(format!(
-                            "{op}: {where_}: props.area.{key} must be a positive integer"
-                        )),
-                    }
-                };
-                let span = |key: &str| -> Result<i64, String> {
-                    match rect.get(key) {
-                        None => Ok(1),
-                        Some(Value::Number(n)) if n.is_i64() && n.as_i64().unwrap() >= 1 => {
-                            Ok(n.as_i64().unwrap())
-                        }
-                        _ => Err(format!(
-                            "{op}: {where_}: props.area.{key} must be a positive integer"
-                        )),
-                    }
-                };
-                Ok(Area::Rect {
-                    col: pos_int("col")?,
-                    row: pos_int("row")?,
-                    cols: span("cols")?,
-                    rows: span("rows")?,
-                })
-            }
-            _ => Err(format!(
-                "{op}: {where_}: props.area must be a preset \
-                 (full/top/bottom/center/left/right) or {{ col, row, cols, rows }}"
-            )),
-        }
-    }
-}
-
-/// A widget type's framework-prop defaults (`layout` in the old registry).
-fn layout_defaults(type_: &str) -> (Option<Area>, i64) {
-    match type_ {
-        // A background layer: full-bleed behind everything.
-        "media" => (Some(Area::Full), -1),
-        // A thin scrolling strip along the bottom edge of the grid.
-        "beatmeter" => (
-            Some(Area::Rect { col: 1, row: 6, cols: 6, rows: 1 }),
-            0,
-        ),
-        _ => (None, 0),
-    }
-}
 
 pub fn registered_widget_types() -> &'static [&'static str] {
     &[
         "text", "checklist", "buttons", "slider", "input", "tierlist", "timer", "media",
-        "beatmeter", "voice", "lock",
+        "beatmeter", "voice", "lock", "stack", "progress", "stat", "chart",
     ]
 }
 
-/// The validated record props: per-type props plus the resolved framework
-/// keys, plus the script-visible initial state snapshot.
+/// The validated record props plus the script-visible initial state
+/// snapshot.
 pub struct ValidatedProps {
     pub type_: String,
-    /// Per-type props (framework keys stripped) + `type` itself, so
-    /// `w.set` patches can round-trip through validation unchanged.
+    /// Validated per-type props + `type` itself, so `w.set` patches can
+    /// round-trip through validation unchanged.
     pub props: Map<String, Value>,
-    pub area: Area,
-    pub z: i64,
     pub initial_state: Map<String, Value>,
 }
 
@@ -155,24 +64,10 @@ pub fn validate_widget_props(
         ));
     }
 
-    let mut area = layout_defaults(&type_).0.unwrap_or(Area::Center);
-    if let Some(raw_area) = map.get("area") {
-        if !raw_area.is_null() {
-            area = Area::from_prop(op, id, raw_area)?;
-        }
-    }
-    let mut z = layout_defaults(&type_).1;
-    if let Some(raw_z) = map.get("z") {
-        match raw_z {
-            Value::Number(n) if n.is_i64() => z = n.as_i64().unwrap(),
-            _ => return Err(format!("{op}: {where_}: props.z must be an integer")),
-        }
-    }
-
-    // Per-type props: framework keys stripped, audio-ref markers unwrapped.
+    // Per-type props: `type` stripped, audio-ref markers unwrapped.
     let mut rest = Map::new();
     for (k, v) in map {
-        if k == "type" || k == "area" || k == "z" {
+        if k == "type" {
             continue;
         }
         rest.insert(k.clone(), unwrap_audio_ref(v));
@@ -186,7 +81,7 @@ pub fn validate_widget_props(
     for (k, v) in props {
         out.insert(k, v);
     }
-    Ok(ValidatedProps { type_, props: out, area, z, initial_state })
+    Ok(ValidatedProps { type_, props: out, initial_state })
 }
 
 /// `{"__audioRef": "3"}` → `"3"` (one level deep — handles only ever
@@ -511,6 +406,129 @@ fn validate_per_type(type_: &str, p: &Map<String, Value>) -> Result<(Map<String,
             out.insert("state".into(), Value::String(state.into()));
             Ok((out, Map::new()))
         }
+        "stack" => {
+            let children = match p.get("children") {
+                Some(Value::Array(items)) => items,
+                _ => return Err("props.children must be an array of { place, widget } specs".into()),
+            };
+            let children = validate_stack_children(children)?;
+            let min_h = match want_finite_f64(p, "minH")? {
+                None => 0.0,
+                Some(v) if v >= 0.0 => v,
+                Some(_) => return Err("props.minH must be a non-negative number of pixels".into()),
+            };
+            let gap = match want_finite_f64(p, "gap")? {
+                None => 0.0,
+                Some(v) if v >= 0.0 => v,
+                Some(_) => return Err("props.gap must be a non-negative number of pixels".into()),
+            };
+            let mut out = Map::new();
+            out.insert("children".into(), Value::Array(children));
+            out.insert("minH".into(), json_num(min_h));
+            out.insert("gap".into(), json_num(gap));
+            Ok((out, Map::new()))
+        }
+        "progress" => {
+            let value = want_finite_f64(p, "value")?
+                .ok_or("props.value must be a number between 0 and 1")?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!("props.value ({value}) must be between 0 and 1"));
+            }
+            let label = want_string(p, "label")?;
+            let tone = want_tone(p, "tone")?;
+            let striped = want_bool(p, "striped")?.unwrap_or(false);
+            let mut out = Map::new();
+            out.insert("value".into(), json_num(value));
+            out.insert("tone".into(), Value::String(tone));
+            out.insert("striped".into(), Value::Bool(striped));
+            if let Some(v) = label { out.insert("label".into(), Value::String(v)); }
+            let mut state = Map::new();
+            state.insert("value".into(), json_num(value));
+            Ok((out, state))
+        }
+        "stat" => {
+            let rows = match p.get("rows") {
+                Some(Value::Array(items)) if !items.is_empty() => items,
+                Some(Value::Array(_)) => {
+                    return Err("props.rows must be a non-empty array of { label, value } rows".into())
+                }
+                _ => return Err("props.rows must be a non-empty array of { label, value } rows".into()),
+            };
+            let mut out_rows = Vec::with_capacity(rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                let Value::Object(map) = row else {
+                    return Err(format!("props.rows[{i}] must be a {{ label, value, hint? }} object"));
+                };
+                let label = match map.get("label") {
+                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                    _ => return Err(format!("props.rows[{i}].label must be a non-empty string")),
+                };
+                let value = match map.get("value") {
+                    Some(Value::String(s)) => Value::String(s.clone()),
+                    Some(Value::Number(_)) => map.get("value").unwrap().clone(),
+                    _ => return Err(format!(
+                        "props.rows[{i}].value must be a string or number"
+                    )),
+                };
+                let mut out = Map::new();
+                out.insert("label".into(), Value::String(label));
+                out.insert("value".into(), value);
+                if let Some(Value::String(h)) = map.get("hint") {
+                    if !h.is_empty() {
+                        out.insert("hint".into(), Value::String(h.clone()));
+                    }
+                } else if map.get("hint").map(|h| !h.is_null()).unwrap_or(false) {
+                    return Err(format!("props.rows[{i}].hint must be a string"));
+                }
+                if let Some(k) = map.keys().find(|k| k.as_str() != "label" && k.as_str() != "value" && k.as_str() != "hint") {
+                    return Err(format!("props.rows[{i}].{k} is not a row key (label/value/hint)"));
+                }
+                out_rows.push(Value::Object(out));
+            }
+            let title = want_string(p, "title")?;
+            let mut out = Map::new();
+            out.insert("rows".into(), Value::Array(out_rows));
+            if let Some(t) = title { out.insert("title".into(), Value::String(t)); }
+            Ok((out, Map::new()))
+        }
+        "chart" => {
+            let kind = match p.get("kind").and_then(Value::as_str) {
+                Some("sparkline") | Some("bars") => p.get("kind").unwrap().as_str().unwrap().to_string(),
+                _ => return Err("props.kind must be \"sparkline\" or \"bars\"".into()),
+            };
+            let data = match p.get("data") {
+                Some(Value::Array(items)) if !items.is_empty() => {
+                    let mut nums = Vec::with_capacity(items.len());
+                    for (i, item) in items.iter().enumerate() {
+                        let n = item.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                            format!("props.data[{i}] must be a finite number")
+                        })?;
+                        nums.push(json_num(n));
+                    }
+                    nums
+                }
+                _ => return Err("props.data must be a non-empty array of numbers".into()),
+            };
+            let min = want_finite_f64(p, "min")?;
+            let max = want_finite_f64(p, "max")?;
+            if let (Some(min), Some(max)) = (min, max) {
+                if max < min {
+                    return Err(format!("props.max ({max}) must be >= props.min ({min})"));
+                }
+            }
+            let label = want_string(p, "label")?;
+            let tone = want_tone(p, "tone")?;
+            let mut out = Map::new();
+            out.insert("kind".into(), Value::String(kind));
+            out.insert("data".into(), Value::Array(data));
+            out.insert("tone".into(), Value::String(tone));
+            if let Some(v) = min { out.insert("min".into(), json_num(v)); }
+            if let Some(v) = max { out.insert("max".into(), json_num(v)); }
+            if let Some(v) = label { out.insert("label".into(), Value::String(v)); }
+            let mut state = Map::new();
+            state.insert("data".into(), out.get("data").unwrap().clone());
+            Ok((out, state))
+        }
         other => Err(format!("unknown widget type \"{other}\"")),
     }
 }
@@ -743,6 +761,15 @@ fn validate_media_props(p: &Map<String, Value>) -> Result<Map<String, Value>, St
         Some(v) => string_list(v, "lines")?,
     };
 
+    // Block height (px) for direct flow use — absent = the component's
+    // fluid default (fills its frame; in a stack `fill` slot that is the
+    // whole slot).
+    let h = match want_finite_f64(p, "h")? {
+        None => None,
+        Some(v) if v > 0.0 => Some(v),
+        Some(_) => return Err("props.h must be a positive number of pixels".into()),
+    };
+
     let mut out = Map::new();
     out.insert("source".into(), Value::String(source));
     let attr_or_empty = |key: &str| -> Result<Value, String> {
@@ -764,7 +791,173 @@ fn validate_media_props(p: &Map<String, Value>) -> Result<Map<String, Value>, St
     out.insert("lines".into(), Value::Array(lines.into_iter().map(Value::String).collect()));
     if let Some(f) = files { out.insert("files".into(), Value::Array(f.into_iter().map(Value::String).collect())); }
     if let Some(u) = urls { out.insert("urls".into(), Value::Array(u.into_iter().map(Value::String).collect())); }
+    if let Some(h) = h { out.insert("h".into(), json_num(h)); }
     Ok(out)
+}
+
+// ── stack / progress / stat / chart ─────────────────────────────────────────
+
+/// The `stack` child-placement vocabulary (`place`), validated and
+/// normalized: a string anchor, or `{ align, inset, pad }` with the inset/
+/// pad boxes normalized to full `{ t, r, b, l }` numbers.
+const PLACES: &[&str] = &[
+    "fill", "center", "top", "bottom", "left", "right",
+    "topLeft", "topRight", "bottomLeft", "bottomRight",
+];
+
+/// Validate + normalize one edge-box value: a number or `{ t?, r?, b?, l? }`
+/// → `{ t, r, b, l }` (non-negative numbers, default 0).
+fn edge_box(value: &Value, what: &str) -> Result<Value, String> {
+    let box_err = || {
+        format!(
+            "{what} must be a non-negative number or an object {{ t?, r?, b?, l? }} of them"
+        )
+    };
+    let side = |key: &str| -> Result<f64, String> {
+        match value.get(key) {
+            None | Some(Value::Null) => Ok(0.0),
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(box_err),
+            Some(_) => Err(box_err()),
+        }
+    };
+    match value {
+        Value::Number(n) => {
+            let v = n.as_f64().filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(box_err)?;
+            Ok(serde_json::json!({ "t": v, "r": v, "b": v, "l": v }))
+        }
+        Value::Object(_) => Ok(serde_json::json!({
+            "t": side("t")?, "r": side("r")?, "b": side("b")?, "l": side("l")?,
+        })),
+        _ => Err(box_err()),
+    }
+}
+
+/// Validate + normalize a stack child's `place`. Absent → `"center"`.
+fn validate_place(raw: Option<&Value>) -> Result<Value, String> {
+    const WHAT: &str = "props.children[].place";
+    let Some(raw) = raw else {
+        return Ok(Value::String("center".into()));
+    };
+    match raw {
+        Value::String(s) => {
+            if PLACES.contains(&s.as_str()) {
+                Ok(Value::String(s.clone()))
+            } else {
+                Err(format!(
+                    "{WHAT} \"{s}\" must be one of: {} — or an {{ align, inset, pad }} object",
+                    PLACES.join(", ")
+                ))
+            }
+        }
+        Value::Object(map) => {
+            let align = match map.get("align") {
+                None | Some(Value::Null) => "center",
+                Some(Value::String(s)) if matches!(s.as_str(), "start" | "center" | "end") => {
+                    s.as_str()
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{WHAT}.align must be \"start\", \"center\", or \"end\""
+                    ))
+                }
+            };
+            let inset = match map.get("inset") {
+                None | Some(Value::Null) => serde_json::json!({ "t": 0.0, "r": 0.0, "b": 0.0, "l": 0.0 }),
+                Some(v) => edge_box(v, &format!("{WHAT}.inset"))?,
+            };
+            let pad = match map.get("pad") {
+                None | Some(Value::Null) => serde_json::json!({ "t": 0.0, "r": 0.0, "b": 0.0, "l": 0.0 }),
+                Some(v) => edge_box(v, &format!("{WHAT}.pad"))?,
+            };
+            let allowed = ["align", "inset", "pad"];
+            if let Some(k) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+                return Err(format!("{WHAT}.{k} is not a placement key (align/inset/pad)"));
+            }
+            Ok(serde_json::json!({ "align": align, "inset": inset, "pad": pad }))
+        }
+        _ => Err(format!(
+            "{WHAT} must be one of: {} — or an {{ align, inset, pad }} object",
+            PLACES.join(", ")
+        )),
+    }
+}
+
+/// Validate the `stack` children list: each entry `{ place?, widget }`,
+/// the widget validated through the shared per-type validator (stacks
+/// nest arbitrarily). Returns the normalized children array.
+fn validate_stack_children(children: &[Value]) -> Result<Vec<Value>, String> {
+    const WHAT: &str = "props.children";
+    let mut out = Vec::with_capacity(children.len());
+    for (i, child) in children.iter().enumerate() {
+        let at = |msg: String| format!("{WHAT}[{i}]: {msg}");
+        let Value::Object(map) = child else {
+            return Err(at("must be a { place, widget } object".into()));
+        };
+        if let Some(k) = map.keys().find(|k| k.as_str() != "place" && k.as_str() != "widget") {
+            return Err(at(format!("{k} is not a child key (place/widget)")));
+        }
+        let place = validate_place(map.get("place")).map_err(at)?;
+        let widget = match map.get("widget") {
+            Some(Value::Object(w)) => w,
+            _ => return Err(at("props.children[].widget must be a widget props object".into())),
+        };
+        let type_ = match widget.get("type") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            _ => {
+                return Err(at(
+                    "props.children[].widget.type must be a widget type".into(),
+                ))
+            }
+        };
+        if !registered_widget_types().contains(&type_.as_str()) {
+            return Err(at(format!(
+                "props.children[].widget.type: unknown widget type \"{type_}\""
+            )));
+        }
+        let mut rest = Map::new();
+        for (k, v) in widget {
+            if k == "type" {
+                continue;
+            }
+            rest.insert(k.clone(), unwrap_audio_ref(v));
+        }
+        // A child `id` is a React key for the webview, not a stage address
+        // (stack children have no script surface) — carry it verbatim.
+        let key = match widget.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => return Err(at("props.children[].widget.id must be a non-empty string".into())),
+        };
+        let (props, _) = validate_per_type(&type_, &rest)
+            .map_err(|e| at(format!("widget ({type_}): {e}")))?;
+        let mut wprops = Map::new();
+        wprops.insert("type".into(), Value::String(type_));
+        if let Some(key) = key {
+            wprops.insert("id".into(), Value::String(key));
+        }
+        for (k, v) in props {
+            wprops.insert(k, v);
+        }
+        out.push(serde_json::json!({ "place": place, "widget": Value::Object(wprops) }));
+    }
+    Ok(out)
+}
+
+/// `progress`/`chart` shared tone vocabulary.
+const TONES: &[&str] = &["info", "warn", "danger", "success"];
+
+fn want_tone(map: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok("info".to_string()),
+        Some(Value::String(s)) if TONES.contains(&s.as_str()) => Ok(s.clone()),
+        Some(other) => Err(format!(
+            "props.{key} must be one of: {} (got {other})",
+            TONES.join(", ")
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -776,23 +969,30 @@ mod tests {
     fn text_validates_and_defaults() {
         let v = validate_widget_props("show", "a", &json!({"type": "text", "text": "hi"})).unwrap();
         assert_eq!(v.props.get("text").unwrap(), "hi");
-        assert_eq!(v.area, Area::Center);
-        assert_eq!(v.z, 0);
+        assert_eq!(v.props.get("type").unwrap(), "text");
     }
 
     #[test]
-    fn media_layout_default_and_validation() {
+    fn media_validates_and_h_block_height() {
         let v = validate_widget_props(
             "show",
             "bg",
             &json!({"type": "media", "niche": "A, b,b", "every": "4..8"}),
         )
         .unwrap();
-        assert_eq!(v.area, Area::Full);
-        assert_eq!(v.z, -1);
         assert_eq!(v.props.get("niches"), Some(&json!(["a", "b"])));
         assert_eq!(v.props.get("everyMin"), Some(&json!(4.0)));
         assert_eq!(v.props.get("everyMax"), Some(&json!(8.0)));
+        assert_eq!(v.props.get("h"), None);
+
+        let v = validate_widget_props(
+            "show",
+            "bg",
+            &json!({"type": "media", "url": "https://x/y.mp4", "h": 240}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("h"), Some(&json!(240.0)));
+        assert!(validate_widget_props("show", "bg", &json!({"type": "media", "file": "a.jpg", "h": -1})).is_err());
     }
 
     #[test]
@@ -810,7 +1010,6 @@ mod tests {
     fn unknown_type_and_bad_props_error() {
         assert!(validate_widget_props("show", "a", &json!({"type": "nope"})).is_err());
         assert!(validate_widget_props("show", "a", &json!({"type": "text"})).is_err());
-        assert!(validate_widget_props("show", "a", &json!({"type": "text", "text": "x", "area": "diagonal"})).is_err());
         assert!(validate_widget_props("show", "a", &json!({"type": "slider", "min": 5, "max": 1})).is_err());
     }
 
@@ -824,5 +1023,150 @@ mod tests {
         .unwrap();
         assert_eq!(v.props.get("initial"), Some(&json!(3.0)));
         assert_eq!(v.initial_state.get("value"), Some(&json!(3.0)));
+    }
+
+    // ── stack ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn stack_validates_children_and_normalizes_places() {
+        let v = validate_widget_props(
+            "show",
+            "hero",
+            &json!({
+                "type": "stack",
+                "minH": 220,
+                "gap": 12,
+                "children": [
+                    { "place": "fill", "widget": { "type": "media", "url": "https://x/y.mp4" } },
+                    { "place": "bottom", "widget": { "type": "text", "text": "hi" } },
+                    {
+                        "place": { "align": "end", "inset": 16, "pad": { "t": 4 } },
+                        "widget": { "type": "progress", "value": 0.5 }
+                    },
+                    { "widget": { "type": "timer", "duration": 60, "mode": "up" } }
+                ],
+            }),
+        )
+        .unwrap();
+        let children = v.props.get("children").unwrap().as_array().unwrap();
+        assert_eq!(children.len(), 4);
+        assert_eq!(children[0]["place"], json!("fill"));
+        assert_eq!(children[1]["place"], json!("bottom"));
+        assert_eq!(children[2]["place"], json!({
+            "align": "end",
+            "inset": { "t": 16.0, "r": 16.0, "b": 16.0, "l": 16.0 },
+            "pad": { "t": 4.0, "r": 0.0, "b": 0.0, "l": 0.0 },
+        }));
+        // Absent place defaults to center.
+        assert_eq!(children[3]["place"], json!("center"));
+        // Child props are validated + normalized (media's `every` defaults).
+        assert_eq!(children[0]["widget"]["type"], json!("media"));
+        assert_eq!(children[3]["widget"]["duration"], json!(60.0));
+        assert_eq!(v.props.get("minH"), Some(&json!(220.0)));
+        assert_eq!(v.props.get("gap"), Some(&json!(12.0)));
+    }
+
+    #[test]
+    fn stack_nests_and_rejects_bad_children() {
+        // A stack child may itself be a stack.
+        let v = validate_widget_props(
+            "show",
+            "outer",
+            &json!({
+                "type": "stack",
+                "children": [
+                    { "place": "fill", "widget": {
+                        "type": "stack", "minH": 80,
+                        "children": [{ "widget": { "type": "text", "text": "in" } }] } }
+                ],
+            }),
+        )
+        .unwrap();
+        let inner = &v.props.get("children").unwrap().as_array().unwrap()[0];
+        assert_eq!(inner["widget"]["type"], json!("stack"));
+        assert_eq!(inner["widget"]["minH"], json!(80.0));
+
+        assert!(validate_widget_props(
+            "show", "s",
+            &json!({"type": "stack", "children": [{ "place": "diagonal", "widget": { "type": "text", "text": "x" } }]}),
+        ).is_err());
+        assert!(validate_widget_props(
+            "show", "s",
+            &json!({"type": "stack", "children": [{ "widget": { "type": "nope" } }]}),
+        ).is_err());
+        assert!(validate_widget_props(
+            "show", "s",
+            &json!({"type": "stack", "children": [{ "widget": { "type": "text" } }]}),
+        ).is_err());
+        assert!(validate_widget_props(
+            "show", "s",
+            &json!({"type": "stack", "children": [{ "place": "top", "other": 1, "widget": { "type": "text", "text": "x" } }]}),
+        ).is_err());
+        assert!(validate_widget_props(
+            "show", "s",
+            &json!({"type": "stack", "children": [{"widget": {"type": "text", "text": "x"}}], "minH": -5}),
+        ).is_err());
+        assert!(validate_widget_props("show", "s", &json!({"type": "stack"})).is_err());
+    }
+
+    // ── progress / stat / chart ─────────────────────────────────────────
+
+    #[test]
+    fn progress_validates_range_tone_striped() {
+        let v = validate_widget_props(
+            "show", "p",
+            &json!({"type": "progress", "value": 0.25, "label": "Effort", "tone": "danger", "striped": true}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("value"), Some(&json!(0.25)));
+        assert_eq!(v.props.get("tone"), Some(&json!("danger")));
+        assert_eq!(v.props.get("striped"), Some(&json!(true)));
+        assert_eq!(v.initial_state.get("value"), Some(&json!(0.25)));
+        // Defaults.
+        let v = validate_widget_props("show", "p", &json!({"type": "progress", "value": 1})).unwrap();
+        assert_eq!(v.props.get("tone"), Some(&json!("info")));
+        assert_eq!(v.props.get("striped"), Some(&json!(false)));
+        // Out of range, bad tone, non-number.
+        assert!(validate_widget_props("show", "p", &json!({"type": "progress", "value": 1.5})).is_err());
+        assert!(validate_widget_props("show", "p", &json!({"type": "progress", "value": "high"})).is_err());
+        assert!(validate_widget_props("show", "p", &json!({"type": "progress", "value": 0, "tone": "pink"})).is_err());
+    }
+
+    #[test]
+    fn stat_validates_rows() {
+        let v = validate_widget_props(
+            "show", "s",
+            &json!({"type": "stat", "title": "Today", "rows": [
+                { "label": "Edges", "value": 3 },
+                { "label": "Time", "value": "40m", "hint": "goal 60m" },
+            ]}),
+        )
+        .unwrap();
+        let rows = v.props.get("rows").unwrap().as_array().unwrap();
+        assert_eq!(rows[0]["label"], json!("Edges"));
+        assert_eq!(rows[0]["value"], json!(3));
+        assert_eq!(rows[1]["hint"], json!("goal 60m"));
+        assert!(validate_widget_props("show", "s", &json!({"type": "stat", "rows": []})).is_err());
+        assert!(validate_widget_props("show", "s", &json!({"type": "stat", "rows": [{"label": "", "value": 1}]})).is_err());
+        assert!(validate_widget_props("show", "s", &json!({"type": "stat", "rows": [{"label": "x"}]})).is_err());
+        assert!(validate_widget_props("show", "s", &json!({"type": "stat", "rows": [{"label": "x", "value": [1]}]})).is_err());
+        assert!(validate_widget_props("show", "s", &json!({"type": "stat", "rows": [{"label": "x", "value": 1, "nope": 2}]})).is_err());
+    }
+
+    #[test]
+    fn chart_validates_kind_data_range() {
+        let v = validate_widget_props(
+            "show", "c",
+            &json!({"type": "chart", "kind": "bars", "data": [3, 0, 5], "label": "Week", "tone": "success", "max": 5}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("kind"), Some(&json!("bars")));
+        assert_eq!(v.props.get("data"), Some(&json!([3.0, 0.0, 5.0])));
+        assert_eq!(v.props.get("max"), Some(&json!(5.0)));
+        assert_eq!(v.initial_state.get("data"), Some(&json!([3.0, 0.0, 5.0])));
+        assert!(validate_widget_props("show", "c", &json!({"type": "chart", "kind": "pie", "data": [1]})).is_err());
+        assert!(validate_widget_props("show", "c", &json!({"type": "chart", "kind": "bars", "data": []})).is_err());
+        assert!(validate_widget_props("show", "c", &json!({"type": "chart", "kind": "bars", "data": [1, null]})).is_err());
+        assert!(validate_widget_props("show", "c", &json!({"type": "chart", "kind": "sparkline", "data": [1], "min": 5, "max": 2})).is_err());
     }
 }

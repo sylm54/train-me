@@ -19,11 +19,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /** The Stage-visible widget record (validated Rust-side; field names
- * match the old webview `WidgetRecord`). */
+ * match the runtime's `WidgetRecord`). */
 export interface WidgetRecord {
   id: string;
   type: string;
-  /** Validated per-type props + framework `area`/`z`. */
+  /** Validated per-type props. */
   props: Record<string, unknown>;
   /** Script-visible state snapshot (`w.state`, fed by `tm_widget_state`). */
   state: Record<string, unknown>;

@@ -183,8 +183,9 @@ export function ScriptSessionView({ request, navigate }: Props) {
     <div className="flex-1 flex flex-col overflow-hidden">
       <RunHeader runId={phase.runId} title={phase.title} onGiveUp={() => void giveUp()} />
 
-      {/* The stage: widgets the script shows render here, live. */}
-      <Stage runId={phase.runId} className="mx-auto w-full flex-1 min-h-48 px-4 pb-6" />
+      {/* The stage: widgets the script shows render here, live — a
+          vertical flow of self-sizing blocks this scroll host lists. */}
+      <Stage runId={phase.runId} className="mx-auto w-full flex-1 min-h-0 px-4 pb-6" />
 
       {/* Session audio chrome: one row per preparing/audible script. */}
       <AudioStrip runId={phase.runId} />

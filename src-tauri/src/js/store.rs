@@ -32,7 +32,7 @@ use boa_engine::{Context, JsValue};
 use serde_json::{Map, Value};
 
 use super::audio::MAX_QUEUED_EVENTS;
-use super::widgets::{validate_widget_props, Area, ValidatedProps};
+use super::widgets::validate_widget_props;
 
 /// One widget event as queued for `once` (payload is JSON-safe).
 #[derive(Clone, Debug)]
@@ -47,7 +47,7 @@ pub struct WidgetEvent {
 pub struct WidgetRecord {
     pub id: String,
     pub type_: String,
-    /// Validated per-type props plus the framework `area` / `z`.
+    /// Validated per-type props (the record renders straight from these).
     pub props: Map<String, Value>,
     /// Script-visible state snapshot (what `w.state` reads).
     pub state: Map<String, Value>,
@@ -123,11 +123,10 @@ impl WidgetStore {
             ));
         }
         let validated = validate_widget_props("show", id, raw_props)?;
-        let props = with_framework_props(&validated);
         let record = WidgetRecord {
             id: id.to_string(),
             type_: validated.type_,
-            props,
+            props: validated.props,
             state: validated.initial_state,
             visible: true,
         };
@@ -204,7 +203,7 @@ impl WidgetStore {
             merged.insert(k.clone(), v.clone());
         }
         let validated = validate_widget_props("set", id, &Value::Object(merged))?;
-        entry.record.props = with_framework_props(&validated);
+        entry.record.props = validated.props;
         Ok(entry.record.clone())
     }
 
@@ -324,24 +323,4 @@ impl Entry {
             call_resolve(&resolvers, value, ctx);
         }
     }
-}
-
-/// Resolved framework props folded back into the record's props map (the
-/// webview Stage still reads `area`/`z` from there).
-fn with_framework_props(validated: &ValidatedProps) -> Map<String, Value> {
-    let mut props = validated.props.clone();
-    let area = match &validated.area {
-        Area::Full => serde_json::json!("full"),
-        Area::Top => serde_json::json!("top"),
-        Area::Bottom => serde_json::json!("bottom"),
-        Area::Center => serde_json::json!("center"),
-        Area::Left => serde_json::json!("left"),
-        Area::Right => serde_json::json!("right"),
-        Area::Rect { col, row, cols, rows } => {
-            serde_json::json!({ "col": col, "row": row, "cols": cols, "rows": rows })
-        }
-    };
-    props.insert("area".into(), area);
-    props.insert("z".into(), serde_json::json!(validated.z));
-    props
 }

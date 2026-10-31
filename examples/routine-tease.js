@@ -27,7 +27,8 @@ show("bg", {
   count: 12,
   every: "4..8",
   effect: "zoom,vignette",
-  z: -1,
+  h: 320, // a normal flow block now — full-bleed behind content is a
+          // `stack` with a `fill` media child
 });
 
 // The beat meter follows the script's nominal position via `sync`, and
