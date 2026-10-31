@@ -589,8 +589,13 @@ fn ensure_manifest(env: &RuntimeEnv, src: &str) -> Result<PreparedScript, String
         })
         .unwrap_or(false);
 
-    let src_static: &'static str = Box::leak(src.to_string().into_boxed_str());
     if !fresh {
+        // Leaked only when actually rendering — the progress callback
+        // outlives this call and is the sole consumer. Fresh-manifest
+        // playback (every `prepare`/`play` on an up-to-date script)
+        // must not allocate, or stay-mounted screens that loop audio
+        // leak a path string per call.
+        let src_static: &'static str = Box::leak(src.to_string().into_boxed_str());
         if env.app.is_none() {
             // Headless with no webview/engine contract: prerendered
             // manifests still play (the nominal clock needs no audio);

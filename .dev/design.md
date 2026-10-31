@@ -12,7 +12,12 @@ design pass and re-verified after **work areas A+B landed** (commits
 `f1fe277` — boa runtime replaces the iframe bridge — and `361da27` —
 test-clock serialization). Areas A and B are recorded below as *as-built*
 (they are the foundation later phases build on); areas C–K are the
-forward contract. boa API facts were verified against the vendored 0.22.0
+forward contract. A final cold review found one load-bearing break and
+several gaps in the landed wiring; the code-side fixes (audio-end
+reporting, the render-branch-only leak, the SAB/Atomics global removal)
+landed with this pass and are recorded as errata in §4.4 and §0 — the
+forward-looking items (audio-sink rule, settle-race guard) are scheduled
+in phase 3. boa API facts were verified against the vendored 0.22.0
 sources under
 `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`
 (`JobExecutor` at `boa_engine-0.22.0/src/job.rs:795`, `ModuleLoader` at
@@ -38,7 +43,7 @@ during the design pass; later phases do not need to re-derive them.
 - `JsValue::from_json(&serde_json::Value, context)` and `JsValue::to_json(context)` (`src/value/conversions/serde_json.rs:40`, `:115`) — the JSON boundary for op args/results (JSON-typed only — bytes go the side-channel, below).
 - `Source::from_bytes(bytes)` and `Source::from_reader(reader, path: Option<&Path>)` (`boa_parser-0.22.0/src/source/mod.rs:39`, `:115`) — the entry module gets its file path via `from_reader`.
 - boa features (`boa_engine-0.22.0/Cargo.toml`): default = `float16, xsum, temporal`. We take `default-features = false` plus `annex-b` (legacy regex/html-comment syntax authors may use); Temporal is dropped to save compile time. Relax later if a body needs it.
-- No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add). Core *does* enqueue `TimeoutJob`s from `Atomics.waitAsync` with a timeout (`src/builtins/atomics/futex.rs:562`, enqueued at `:594`) — dropping the `TimeoutJob`/`IntervalJob` executor arms is panic-safe but means such promises silently never settle. No *host fn* ever creates a timer job. A body **can** create one itself: `SharedArrayBuffer` and `Atomics` are unconditionally registered builtins in a default boa context (`src/builtins/mod.rs:260`, global binding at `:398` — verified), so `Atomics.waitAsync(sab, i, v, timeout)` is callable from any body. Accepted consequence (do not paper over this in code comments): that promise never settles and the run parks until teardown or give-up. Of the two, only **give-up is fully worker-independent** — `give_up_blocking` runs `fail_run_inner` from the manager side (`js/mod.rs:218`), so the engine outcome is recorded even with a stuck worker. Plain teardown is not: the worker must consume the `Teardown` message to abandon (`js/worker.rs:283-288`) and deregisters the run from its own exit closure (`js/mod.rs:163-168`) — a worker parked in a synchronous loop does neither, so its thread and registry entry persist until process exit (the §2.2 sync-loop limitation: one leaked thread, bounded damage).
+- No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add). Core *does* enqueue `TimeoutJob`s from `Atomics.waitAsync` with a timeout (`src/builtins/atomics/futex.rs:562`, enqueued at `:594`) — no *host fn* ever creates a timer job, but a body could: `SharedArrayBuffer` and `Atomics` are unconditionally registered builtins in a default boa context (`src/builtins/mod.rs:260`, global binding at `:398`), so `Atomics.waitAsync(sab, i, v, timeout)` is otherwise plain callable JS, and dropping the `TimeoutJob`/`IntervalJob` executor arms would leave such a promise silently never settling. **Closed this pass, at the source:** the worker overwrites both globals with `undefined` right after `Context` build (`js/worker.rs`, `register_global_property` — legal because global built-ins are spec-configurable), turning the only reachable construction into a loud `TypeError` at the call site; regression-tested in `js/tests.rs` (`shared_array_buffer_and_atomics_are_removed_from_bodies`). The executor's drop arms stay as defense-in-depth for any future engine-internal source. (The give-up/teardown asymmetry that governed this hazard remains true for any *other* stuck-worker cause, mainly synchronous loops: only give-up is worker-independent — `give_up_blocking` runs `fail_run_inner` from the manager side (`js/mod.rs:218`) — while plain teardown needs the worker to consume the message (`js/worker.rs:283-288`) and deregister from its own exit closure (`js/mod.rs:163-168`); a sync-looped worker does neither and its thread persists until process exit, the §2.2 limitation.)
 - Byte arrays cross the engine boundary as real buffers: `JsArrayBuffer::from_byte_block(AlignedVec<u8>, ctx)` and `JsArrayBuffer::to_vec()` (`src/object/builtins/jsarraybuffer.rs:103`, `:285`), `JsUint8Array::from_array_buffer(buffer, ctx)` / `from_iter` (`src/object/builtins/jstypedarray.rs:1020`, `:1074`) — the `tm:fs` bytes API does not go through JSON (`JsValue::to_json` is JSON-typed only).
 - `Job::FinalizationRegistryCleanupJob(NativeAsyncJob)` exists (`src/job.rs:757`; variant docs `:730-755`): the job **suspends awaiting an engine signal** — routing it into the async queue and `block_on`-ing it parks the run thread forever, and boa's docs recommend running it separately from other jobs and excluding it from `run_jobs` exit conditions (`SimpleJobExecutor` keeps a dedicated `finalization_registry_jobs` queue, `src/job.rs:873`). The host hook is spec-optional ("Implementations may omit FinalizationRegistry callbacks for any reason", `src/job.rs:746`).
 - Module loading itself rides the custom executor: `SourceTextModule` enqueues its load continuation as an async job (`src/module/source.rs:611`), and dynamic `import()` calls the loader through the same machinery (`src/vm/opcode/call/mod.rs:352`) — draining `run_jobs` settles `Module::load` and `import()` expressions alike.
@@ -115,7 +120,7 @@ This area is implemented; the record below is what later phases build on.
 | --- | --- |
 | `src-tauri/src/js/mod.rs` | Public surface: `Runtime` (manager, run registry, idempotent `start` for re-opened runs), `StartSpec`, `RunHandle`, `teardown`/`give_up_blocking`, and all `tm_*` Tauri commands. |
 | `src-tauri/src/js/worker.rs` | Per-run OS thread (`js-<run_id>`): builds the `Context`, `Module::parse` → `load` (settled by draining `run_jobs`) → `link` → `evaluate`, owns the message loop, pending-op promise map, first-wins `fail`, settle callback into the engine, and `remap_error_lines` (boa line → file line). |
-| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`). **No cross-thread waker** (`executor.rs:26-31`): the `Context` is only ever touched from the run's own worker thread, jobs are enqueued only while the worker is executing engine code or resolving a message, so the queues are quiescent by the time the worker parks on its message channel. `TimeoutJob`/`IntervalJob` dropped by explicit arm — no host fn creates them; a body *can* (via `Atomics.waitAsync` — see §0), and the accepted trade-off is that such a promise silently never settles while the run parks until teardown/give-up; `Job::FinalizationRegistryCleanupJob` dropped **by explicit match arm, not an accidental `_ =>` catch-all** (the enum is `#[non_exhaustive]`) — the job suspends awaiting an engine signal, so queueing-and-`block_on`-ing it would park the run thread forever (`src/job.rs:757`, docs `:730-755`), and the host hook is spec-optional: `FinalizationRegistry` cleanup callbacks simply never fire. `run_jobs` drains `PromiseJob`/`AsyncJob`/`GenericJob` to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures — module loads and dynamic imports settle this way, §0). |
+| `src-tauri/src/js/executor.rs` | `TmJobExecutor` implementing `JobExecutor` (`src/job.rs:795`): internal `RefCell` queues for `PromiseJob`/`AsyncJob`/`GenericJob` (modeled on `SimpleJobExecutor`, `src/job.rs:873`). **No cross-thread waker** (`executor.rs:26-31`): the `Context` is only ever touched from the run's own worker thread, jobs are enqueued only while the worker is executing engine code or resolving a message, so the queues are quiescent by the time the worker parks on its message channel. `TimeoutJob`/`IntervalJob` dropped by explicit arm — no host fn creates them, and the body-reachable source is closed at the root: the worker overwrites `SharedArrayBuffer`/`Atomics` with `undefined` after `Context` build, so `Atomics.waitAsync` throws at the call site instead of enqueueing a job (§0; the arms remain as defense-in-depth); `Job::FinalizationRegistryCleanupJob` dropped **by explicit match arm, not an accidental `_ =>` catch-all** (the enum is `#[non_exhaustive]`) — the job suspends awaiting an engine signal, so queueing-and-`block_on`-ing it would park the run thread forever (`src/job.rs:757`, docs `:730-755`), and the host hook is spec-optional: `FinalizationRegistry` cleanup callbacks simply never fire. `run_jobs` drains `PromiseJob`/`AsyncJob`/`GenericJob` to completion; `NativeAsyncJob` futures are polled inline with `futures_lite::future::block_on` (engine-internal futures — module loads and dynamic imports settle this way, §0). |
 | `src-tauri/src/js/loader.rs` | `TmModuleLoader`: resolves `tm:*` specifiers to per-run synthetic modules (§3.1) and every other specifier to files under the agent sandbox root; per-run module cache so one `(referrer, specifier)` pair yields the same `Module` across imports within a run. |
 | `src-tauri/src/js/ops.rs` | The tokio side: `RuntimeEnv`, `RunMode`/`RunKind`/`RunShared`, `OpRequest`/`OpKind` dispatcher (one spawned task per op — concurrent), `WorkerMsg` enum, debug-time-aware sliced `wait`, manifest pipeline + headless nominal audio clock, `Snapshot` for late attach. `OpKind` today: `Wait`, `Log`, `Notify`, `WidgetSave`, `AudioPrepare`, `AudioPlay`, `AudioControl`. `tm:fs`/`tm:db`/full `tm:data` (§3.3) and `tm:agent` (§9.3) add ops here. |
 | `src-tauri/src/js/store.rs` | Rust port of the old webview widget store: widget records, event queues, done/once waiters, removal-settles-null, state snapshots, `Snapshot` replies. |
@@ -123,7 +128,7 @@ This area is implemented; the record below is what later phases build on.
 | `src-tauri/src/js/modules/mod.rs` | `synthetic_module(core, EXPORTS, build)` — the shared builder for `tm:` modules (`Module::synthetic` + `SyntheticModuleInitializer::from_copy_closure_with_captures` over a `Trace`-safe `CoreCapture`). **This is the extension point for the phase 5/9 module files (`fs.rs`, `db.rs`, `agent.rs`).** |
 | `src-tauri/src/js/modules/{ui,audio,data}.rs` | The landed `tm:` surfaces (§3): `ui` = wait/show/hide/notify/fail/log/attached + the widget-handle native object; `audio` = prepare/play + `AudioHandle`; `data` = vars/runId (full `tm:data` lands in phase 5). |
 | `src-tauri/src/js/audio.rs` | Worker-side audio handle state cache + the prepared-script tree; nominal-position math ported from `src/lib/runtime/scriptTree.ts` for headless mark/zone/timeUntil. |
-| `src-tauri/src/js/tests.rs` | Runtime-core tests — 19 `#[test]` fns here plus 5 widget-validator tests in `js/widgets.rs`: 24 in the whole `js::` module (`cargo test --manifest-path src-tauri/Cargo.toml js::`): TLA modules, wait ordering + debug-time skip, headless stubs, per-run imports, nominal-clock audio, concurrency, teardown, examples parse. |
+| `src-tauri/src/js/tests.rs` | Runtime-core tests — 20 `#[test]` fns here plus 5 widget-validator tests in `js/widgets.rs`: 25 in the whole `js::` module (`cargo test --manifest-path src-tauri/Cargo.toml js::`): TLA modules, wait ordering + debug-time skip, headless stubs, per-run imports, nominal-clock audio, concurrency, teardown, examples parse, SAB/Atomics removal. |
 
 `src-tauri/build.rs` declares the Common-Controls v6 manifest dependency for
 test binaries (js tests root the Tauri command machinery, whose comctl32
@@ -143,6 +148,27 @@ context (pending promises are GC'd, the body never resumes). Known
 limitation, accepted and documented for authors: a **synchronous** infinite
 loop cannot be interrupted; with per-run threads the damage is one parked
 thread and the engine-side give-up still fails the run.
+
+**Known race in the landed code, to close in phase 3 (engine guard):**
+give-up racing a concurrent natural settle can double-fire engine
+actions. `settled_emitted` (`js/mod.rs:213`) dedupes only the *event*. If
+the worker breaks `Success` just after a message drain that found no
+`Teardown` while `give_up_blocking` has sent `Teardown` (`js/mod.rs:215`)
+and is running `fail_run_inner` (`:218`), then `finish_run_inner`
+(worker thread) and `fail_run_inner` (manager thread) both execute.
+`finish_run_inner`'s writes are status-guarded
+(`schedule.rs:1462-1466` task, `:1495` occurrence — `marked == 0`
+early-return skips the actions), but `fail_run_inner`'s are not:
+`schedule.rs:1551` (`UPDATE task_instances SET status = 'failed' WHERE
+iid = ?1`) and `:1574` (occurrences, same shape) are unconditional,
+each followed by failure actions — in the finish-commits-first order,
+success *and* failure actions both fire and a completed run is flipped
+to failed. The window is exactly a give-up click landing as the body
+completes. Phase 3 gives `fail_run_inner` the same status-guarded
+transitions (`UPDATE … WHERE … AND status IN (…)`; skip the actions
+when 0 rows changed) so both paths are idempotent at the DB level and
+first-committer wins; phase 4's `engine_settle` `RunKind` switch must
+route every kind through the guarded paths, never beside them.
 
 ### 2.3 Host functions returning `JsPromise` — as built
 
@@ -204,7 +230,8 @@ functions (`src/module/mod.rs:306`, `src/module/synthetic.rs:201`). As
 built, `tm:ui`, `tm:audio`, and `tm:data` (vars/runId only) exist;
 `tm:fs`, `tm:db`, the full `tm:data`, and `tm:agent` are phase 5/9 work
 (§3.3, §9.3) — unknown `tm:` specifiers are load errors today
-(`js/modules/mod.rs:5`). `tm.d.ts` (§10) is the authoring contract.
+(`js/loader.rs:65-70`, the `other` arm). `tm.d.ts` (§10) is the
+authoring contract.
 
 **Op-bridge bytes side-channel — landed with areas A/B (phase 5 uses it,
 does not build it).** The envelope already carries bytes end-to-end:
@@ -317,13 +344,16 @@ cb) → unsubscribe`, `await w.once(event)` (`null` when removed), `w.remove()`,
   referencing that id. `close` drops it.
 - **Pool lifetime is tied to the run, not to `close()`** — a body that
   never calls `close` must not leak DELETE-mode connections and their
-  file handles past the run. Both settle and teardown end in the worker
-  thread exiting; that thread's exit closure (`js/mod.rs:163-168`) already
-  self-deregisters the run from the manager — phase 5 extends it (and
-  `give_up_blocking`, which also drives the worker to exit) to call a
-  dispatcher-side `drop_run_dbs(run_id)` that drops the run's whole pool
-  (`Mutex<HashMap<run_id, HashMap<handle_id, Connection>>>` on the
-  dispatcher). An in-flight query task holds its connection for the
+  file handles past the run. The pool lives dispatcher-side
+  (`Mutex<HashMap<run_id, HashMap<handle_id, Connection>>>`), and
+  `drop_run_dbs(run_id)` is called from **both** run-end paths:
+  the worker thread's exit closure (`js/mod.rs:163-168` — natural
+  settle and consumed-teardown) *and* directly inside
+  `give_up_blocking` itself. The second call site is load-bearing: a
+  worker parked in a synchronous loop never consumes `Teardown` and so
+  never exits (§0/§2.2) — routing give-up's cleanup through the worker
+  would leak DELETE-mode connections past run end exactly when the run
+  misbehaved most. An in-flight query task holds its connection for the
   task's duration; that connection closes when the task finishes
   (bounded by op duration) — acceptable, and no connection outlives the
   run by more than one op.
@@ -486,6 +516,25 @@ navigation via `tm_teardown_run`.
   receipt of `ended`/`node`; `position`/`duration`/`playing` getters read
   the worker-side cache. `timeUntil` computes from the ported nominal math
   (`js/audio.rs`) against the cached position.
+- **Erratum, found by cold review and fixed this pass:** the landed
+  manager never reported *natural* audio end — `finishEntry` destroyed
+  the player and dropped the chrome row without invoking anything (only
+  `started`/`error`/`node`/`position` were reported), so on attached runs
+  `await handle.end` parked forever, the run never settled without user
+  give-up, and the worker cache stayed `Phase::Playing` with frozen
+  getters. The suite missed it because every end-settling test is
+  headless (nominal clock / stop / error paths — `js/tests.rs`).
+  `finishEntry` now invokes `tm_audio_event {event: "ended", position}`;
+  the worker's `end_settled` guard makes the error-path follow-up a
+  no-op, and a Rust-initiated `stop` echoing `ended` back is likewise
+  absorbed. Residual gap, stated plainly: **no automated test covers
+  attached natural end** (it needs a live webview) — verified this pass
+  by typecheck (`bunx tsc --noEmit`, exit 0) and code-path reading only;
+  phase 3's audio-manager rewrite should add a seam for it. Same pass,
+  same area: `ensure_manifest`'s `Box::leak` of the src string was
+  unconditional (leaking on every fresh-manifest prepare/play); it now
+  leaks only in the render branch — fresh playback allocates nothing
+  (stay-mounted screens loop audio; `js/ops.rs:592` region).
 - **Headless audio** (no webview): **prerendered-only — headless never
   renders.** `prepare`/`play` go through the same `ensure_manifest`
   freshness gate as attached runs (`ensure_manifest`, `js/ops.rs:561`);
@@ -503,6 +552,27 @@ navigation via `tm_teardown_run`.
   instead. **Phase J consequence:** cold-path auto-started runs must not
   depend on rendering audio that was never rendered before; the body
   sees the op error above.
+- **Attached-but-unviewed runs — hole in the landed wiring, closed by
+  a phase-3 rule that phases D and J depend on.** Today `RunAudio`
+  exists only under `ScriptSessionView` (`ScriptSessionView.tsx:266`;
+  `stage.tsx:141` observes into it), and `play`'s promise resolves only
+  when that mounted manager reports `started` (pending-start registry,
+  `js/mod.rs:264-275`). Nothing harmful can happen now because
+  navigation tears an unsettled run down (`ScriptSessionView.tsx:107-110`
+  → `tm_teardown_run`). But §8's backgrounded attached auto-starts and
+  §6's action-fired programs (chrome pill until opened) create attached
+  runs with no mounted audio manager: nothing reports `started`, the
+  play promise parks, and the pending-start entry leaks process-globally
+  (only a `started` report removes it, `js/mod.rs:395-411`). Phase 3
+  adds a **per-run audio-sink registration**: the audio manager invokes
+  `tm_audio_attach(run_id)` on mount and `tm_audio_detach` on unmount;
+  `AudioPlay` takes the real-webview path only when a sink is
+  registered — otherwise it resolves immediately on the **nominal
+  clock, exactly like headless** (a handle that started nominal stays
+  nominal for its lifetime; plays issued after a sink attaches go
+  real). Teardown and `give_up_blocking` also purge the run's
+  pending-start entries. Phase 4 (programs) and phase J (auto-start)
+  are blocked on this rule landing first.
 
 ### 4.5 Voice save round-trip — as built
 
@@ -691,7 +761,9 @@ navigation.
   `tm-run-started` (the frontend opens the session surface, precedent:
   `v2-autoplay`, `schedule.rs:275`); backgrounded attached runs render
   invisibly (interactive widgets sit until the timeframe lapses them —
-  today's occurrence-window semantics, unchanged); cold runs execute
+  today's occurrence-window semantics, unchanged; audio in such runs
+  takes the nominal-clock path while no audio sink is mounted — §4.4's
+  phase-3 rule, which this phase depends on); cold runs execute
   headlessly. On-demand routines stay user-started. This is a deliberate
   behavior change (scheduled routines now execute on schedule) — called
   out in FORMAT.md.
@@ -802,12 +874,13 @@ type Decision = {
 
   Implementation: one non-streaming completion, temperature 0, tight
   system prompt demanding strict JSON of that shape; parse + clamp +
-  validate (label ∈ labels, etc.). **Local fallback** when no model/key or
-  any error: deterministic — keyword-overlap scoring of labels/question
-  against `context` tokens; ties → first option, `confidence: 0`;
-  `yesno` → `yes: false, confidence: 0`; `probability` → `p: 0.5`. The
-  fallback result is always marked `source: "local"` so bodies can distrust
-  it. Full mid-session `agent.ask` stays out of scope.
+  validate (label ∈ labels, etc.). **Local fallback when no model/key or
+  any error: deterministic constants, no scoring machinery** (cut from
+  an earlier draft's keyword-overlap scorer — a fallback's only honest
+  signal is its source): classify/route → first label/option;
+  `yesno` → `yes: false`; `probability` → `p: 0.5`; always
+  `confidence: 0` and `source: "local"` so bodies can distrust it.
+  Full mid-session `agent.ask` stays out of scope.
 
 ---
 
@@ -892,12 +965,13 @@ doubt).
 1. **A — runtime core (headless-first). — LANDED (`f1fe277`)** Cargo
    deps; `js/` skeleton (mod/worker/executor/loader/ops); `tm:ui`
    (wait/show/hide/headless rules/log/notify/fail) + `tm:data`
-   (vars/runId); runtime-core tests — 19 `#[test]` fns in `js/tests.rs`
-   plus 5 widget-validator tests in `js/widgets.rs` (24 in the `js::`
+   (vars/runId); runtime-core tests — 20 `#[test]` fns in `js/tests.rs`
+   plus 5 widget-validator tests in `js/widgets.rs` (25 in the `js::`
    module: TLA modules, wait ordering incl. the debug-time skip, headless
    stub handles, first-wins `fail`, per-run file imports, error-line
-   remap). The debug-clock test serialization with schedule tests landed
-   as `361da27`.
+   remap, SAB/Atomics removal — the last added with the §0 hazard
+   closure). The debug-clock test serialization with schedule tests
+   landed as `361da27`.
 2. **B — sessions move onto it. — LANDED (`f1fe277`)** Full widget-handle
    surface; `js/store.rs` + `js/widgets.rs` (all validators ported);
    event/commands protocol (§4.1–4.2 incl. the as-built additions);
@@ -908,17 +982,25 @@ doubt).
    `check_js_syntax` switched to module-goal with the §2.4 offset in the
    same commit; `bridge.ts`, `routineRuntime.ts`, the iframe path, and the
    webview `WidgetStore` deleted; examples rewritten to `tm:` imports.
-3. **C — flow layout + widgets.** Flow Stage; `stack` (+child placement
-   props); `progress`/`stat`/`chart`; delete `area`/`z` everywhere
-   (`stage.tsx:35-50`, `js/widgets.rs:14`/`:98`/`:125-189`,
-   `registry.tsx` area types); media/beatmeter adaptation; ordered
-   audio emit point **then** the audio-manager `seq` guard (§4.1 — the
-   guard is only sound after every `tm-audio-op` emit is worker-routed).
-   Rust validators for the new types (`js/widgets.rs`).
+3. **C — flow layout + widgets (+ runtime correctness).** Flow Stage;
+   `stack` (+child placement props); `progress`/`stat`/`chart`; delete
+   `area`/`z` everywhere (`stage.tsx:35-50`, `js/widgets.rs:14`/`:98`/
+   `:125-189`, `registry.tsx` area types); media/beatmeter adaptation.
+   Correctness cluster, in order: (a) ordered audio emit point (§4.1 —
+   worker-route every `tm-audio-op` emit) **then** the audio-manager
+   `seq` guard; (b) per-run audio-sink registration + nominal-clock
+   fallback for attached-but-unviewed runs + pending-start purge on
+   teardown/give-up (§4.4 — phases 4 and J are blocked on this); (c)
+   the `fail_run_inner` status-guard closing the give-up/settle
+   double-fire race (§2.2); (d) an attached-natural-end test seam if
+   the audio-manager rewrite offers one (§4.4 erratum). Rust validators
+   for the new types (`js/widgets.rs`).
 4. **D — programs + `js` action.** Grammar (`parse_program`, `Action::Js`
    on `format.rs:552`), `run_program`, Today Programs section, run pill +
    generic run view, `Action::Js` (fire-and-forget); `RunKind::Program` +
-   the `engine_settle` switch arm (`js/worker.rs:318`).
+   the `engine_settle` switch arm (`js/worker.rs:318`) — routed through
+   the phase-3 guarded engine paths (§2.2). Blocked on phase 3(b):
+   programs run attached-but-unviewed until opened (§4.4).
 5. **E — `tm:fs` + `tm:db` + full `tm:data`.** File APIs on the landed
    bytes side-channel (§3 — envelope already exists; add a
    `writeBytes`/`readBytes` round-trip test, binary-identical; and the

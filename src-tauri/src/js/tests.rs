@@ -489,6 +489,25 @@ await s.mark("mid"); // resolves null immediately once ended
 }
 
 #[test]
+fn shared_array_buffer_and_atomics_are_removed_from_bodies() {
+    // The worker overwrites both globals with undefined after Context
+    // build, so `Atomics.waitAsync` (the one engine-internal TimeoutJob
+    // source) fails loudly at the call site instead of enqueuing a job
+    // the executor drops — a promise that would silently never settle.
+    let (tmp, _agent, _state) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let body = r#"
+if (typeof SharedArrayBuffer !== "undefined") throw new Error("SharedArrayBuffer visible");
+if (typeof Atomics !== "undefined") throw new Error("Atomics visible");
+let threw = false;
+try { Atomics.waitAsync(); } catch (e) { threw = true; }
+if (!threw) throw new Error("Atomics.waitAsync reachable without Atomics");
+"#;
+    let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:sab:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
 fn audio_missing_script_fails_with_clear_message() {
     let (tmp, _agent, _state) = env(&[]);
     let rt = Runtime::new_headless(tmp.path().to_path_buf());

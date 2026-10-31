@@ -315,6 +315,16 @@ export class RunAudio {
   private finishEntry(entry: AudioEntry): void {
     if (entry.phase === "ended") return;
     entry.phase = "ended";
+    // Report the terminal state so Rust settles `end` and refreshes the
+    // handle cache — natural end has no other reporter. The error path
+    // reports "error" first and falls through to here; the worker's
+    // `end_settled` guard makes the follow-up "ended" a no-op there.
+    void invoke("tm_audio_event", {
+      runId: this.runId,
+      handle: entry.id,
+      event: "ended",
+      position: entry.position,
+    }).catch(() => undefined);
     entry.player?.destroy();
     entry.player = null;
     this.emitPosition(entry);

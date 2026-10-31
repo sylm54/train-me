@@ -175,6 +175,25 @@ fn run_worker_inner(spec: WorkerSpec) -> Result<SettleInfo, String> {
         .build()
         .map_err(|e| format!("engine init failed: {e}"))?;
 
+    // Close the `Atomics.waitAsync` hazard at the source: both are
+    // unconditionally registered builtins in a default boa context, and
+    // `Atomics.waitAsync` with a timeout on a SharedArrayBuffer is the
+    // one engine-internal path that enqueues a `TimeoutJob` — which
+    // `TmJobExecutor` drops by explicit arm, leaving a promise that
+    // silently never settles. Overwriting the two globals with
+    // `undefined` (they are spec-configurable, so redefinition is legal)
+    // turns that into a loud TypeError at the call site. The executor's
+    // drop arm stays as defense-in-depth for any future engine-internal
+    // source; a failure here must not kill an otherwise-fine run, so the
+    // result is ignored.
+    for name in ["SharedArrayBuffer", "Atomics"] {
+        let _ = ctx.register_global_property(
+            JsString::from(name),
+            JsValue::undefined(),
+            boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE,
+        );
+    }
+
     // A run context came up; renderers may attach (attached runs only).
     spec.shared.emit(
         "tm-run-started",
