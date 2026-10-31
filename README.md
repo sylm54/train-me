@@ -10,12 +10,14 @@ bunx tm-framework lint      # validate everything; exit 1 on errors
 bunx tm-framework package   # build dist/<id>.zip + dist/index.json
 ```
 
-- **lint** — manifest/config/onboarding schemas, the full v3 feature
-  grammar (routines/tasks as `.js` orchestration scripts: comment
-  front-matter + syntax-checked JS bodies; habits, store), the audio-only
+- **lint** — manifest/config/onboarding schemas, the full feature
+  grammar (routines/tasks/screens/programs as `.js` orchestration
+  scripts: comment front-matter + module bodies — `.ts` bodies are
+  typechecked and stripped by the app; store entries), the audio-only
   TTS tag set (`clip`/`zone`/`mark`; removed tags are errors), referenced
   XML scripts with `<include>` cycle detection, `<clip>` sources,
-  task-template references, prompt embed/include/link resolution, token
+  task-template references (goal templates can't be assigned), `js`
+  action program references, prompt embed/include/link resolution, token
   estimates.
 - **package** — zips the framework (flat root: `manifest.json`,
   `onboarding.json`, `base/` + parts) and writes the update-channel

@@ -1,17 +1,18 @@
 /**
  * Format grammar validator — TypeScript port of the essential checks from
  * train-me's canonical Rust parsers (`src-tauri/src/format.rs`, spec:
- * FORMAT.md v3; the app-side report lives in `src-tauri/src/validators.rs`).
+ * FORMAT.md; the app-side report lives in `src-tauri/src/validators.rs`).
  * The app's `validate_files` remains authoritative; this port exists so
  * framework CI can catch the same classes of errors before packaging. Keep
  * in sync when the grammar changes.
  *
- * Format v3: routines/tasks are script files (`.js` with a comment
- * front-matter block — opens with `/*---`, closes with `---` + a
- * block-comment end — and a raw JS body, syntax-checked here but never
- * executed; or `.ts`, TypeScript, whose bodies the APP typechecks and
- * strips — this CLI only parses their grammar). Habits (`.md`) and store
- * entries (`.json`) are unchanged.
+ * Feature files are script files (`.js`, or `.ts` TypeScript) with a
+ * comment front-matter block — opens with `/*---`, closes with `---` + a
+ * block-comment end — and a raw ES-module body. Containers:
+ * `routines/`, `tasks/` (optionally goal templates via a `goal:` block),
+ * `js/` (programs), `screens/`, plus `store/*.json`. `.ts` bodies are
+ * typechecked and type-stripped by the APP (embedded tsr compiler
+ * against `docs/internal/tm.d.ts`) — this CLI only parses their grammar.
  */
 
 export interface Diag {
@@ -20,17 +21,7 @@ export interface Diag {
   line?: number;
 }
 
-// ── markdown front-matter (habits) ────────────────────────────────────────
-
-export function splitFrontmatter(content: string): { fm: string | null; body: string } {
-  const first = content.split("\n")[0] ?? "";
-  if (first.trim() !== "---") return { fm: null, body: content };
-  const m = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n?([\s\S]*)$/);
-  if (!m) return { fm: null, body: content };
-  return { fm: m[1], body: m[2] };
-}
-
-// ── comment front-matter (routines & tasks, mirrors split_js_frontmatter) ─
+// ── comment front-matter (mirrors split_js_frontmatter) ───────────────────
 
 export type JsFrontmatter =
   | { kind: "missing" }
@@ -38,11 +29,11 @@ export type JsFrontmatter =
   | { kind: "block"; fm: string; body: string };
 
 /**
- * Split a `routines/*.js` / `tasks/*.js` file into its comment front-matter
- * block and its raw JS body. The first line must be exactly `/*---` (a
- * trailing `\r` from CRLF files is tolerated) and the block ends with the
- * first line that is exactly the closer (`---` + block-comment end). The
- * body is returned verbatim.
+ * Split a feature file into its comment front-matter block and its raw
+ * body. The first line must be exactly `/*---` (a trailing `\r` from CRLF
+ * files is tolerated) and the block ends with the first line that is
+ * exactly the closer (`---` + block-comment end). The body is returned
+ * verbatim.
  */
 export function splitJsFrontmatter(content: string): JsFrontmatter {
   const firstNl = content.indexOf("\n");
@@ -78,9 +69,9 @@ export function jsBodyFirstLine(fm: string): number {
 }
 
 /**
- * Every quoted string in a JS body that ends in `.xml` — single or double
- * quotes. Mirrors format.rs `script_srcs_in_body`: the body is arbitrary JS
- * and the scan deliberately over-approximates rather than parse it.
+ * Every quoted string in a body that ends in `.xml` — single or double
+ * quotes. Mirrors format.rs `script_srcs_in_body`: the body is arbitrary
+ * JS and the scan deliberately over-approximates rather than parse it.
  */
 export function scriptSrcsInBody(body: string): string[] {
   const out: string[] = [];
@@ -91,35 +82,20 @@ export function scriptSrcsInBody(body: string): string[] {
 }
 
 /**
- * Syntax-check a JS body by compiling it as an `AsyncFunction("tm", body)`
- * — the shape the runtime runs it in (async function body, so top-level
- * `await` works, module-only `import`/`export` is rejected). The function
- * is never called; compilation alone catches syntax errors. Errors are
- * reported with file-absolute 1-based line numbers where the runtime
- * exposes them (the implicit `async function anonymous(tm\n) {` prologue is
- * two lines, so body line L compiles at source line L+2).
+ * Syntax-check a body in MODULE goal — bodies are evaluated as ES modules
+ * by the runtime (top-level `await` and `import`/`export` are legal; a
+ * top-level `return` is not), so the check parses module-goal too, via
+ * Bun's transpiler. The output is discarded; parsing alone catches
+ * syntax errors. The app's boa validator reports exact file lines; this
+ * check is the coarse CI net (Bun's error carries no position).
  */
-export function checkJsSyntax(body: string, bodyFirstLine: number, diags: Diag[]): void {
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
-    ...args: string[]
-  ) => unknown;
+export function checkJsSyntax(body: string, _bodyFirstLine: number, diags: Diag[]): void {
+  const transpiler = new Bun.Transpiler({ loader: "js" });
   try {
-    new AsyncFunction("tm", body);
+    transpiler.transformSync(body);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    // JavaScriptCore puts the parse position in the stack ("at <parse> (:N)");
-    // other runtimes don't — fall back to a message without a line.
-    const m = /at <parse> \(:(\d+)\)/.exec(e instanceof Error ? (e.stack ?? "") : "");
-    if (m) {
-      const compiled = parseInt(m[1]!, 10);
-      // Map the compiled-source line back to the file, clamped into the body
-      // (an error on the prologue itself still lands on a body line).
-      const last = bodyFirstLine + (body.split("\n").length - 1);
-      const fileLine = Math.min(Math.max(bodyFirstLine + compiled - 3, bodyFirstLine), last);
-      diags.push({ severity: "error", line: fileLine, message: `invalid JavaScript: ${msg}` });
-    } else {
-      diags.push({ severity: "error", message: `invalid JavaScript: ${msg}` });
-    }
+    diags.push({ severity: "error", message: `invalid JavaScript (module goal): ${msg}` });
   }
 }
 
@@ -136,35 +112,89 @@ function parseScalar(t: string): FValue {
   return q ? q[2] : t;
 }
 
-/** Parse a kv block (front-matter or feature config) into a nested map. */
+/** Parse a kv block (front-matter) into a nested map — mirrors format.rs
+ * `parse_kv_block`/`parse_kv_lines`: blank/`#` lines never open or continue
+ * blocks; tabs error; `key:` with deeper lines opens a nested block (the
+ * goal grammar); deeper lines after a valued key are errors. */
 export function parseKv(
   text: string,
   firstLine: number,
   diags: Diag[],
 ): FMap {
-  const root: FMap = {};
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
+  // Materialize the meaningful lines with their indentation.
+  const lines: [number, number, string][] = [];
+  for (const [i, raw] of text.split("\n").entries()) {
     const lineNo = firstLine + i;
-    const line = (lines[i] ?? "").trim();
-    if (!line || line.startsWith("#")) continue;
-    const idx = line.indexOf(":");
-    if (idx === -1) {
-      diags.push({ severity: "error", line: lineNo, message: "expected `key: value`" });
+    const content = raw.trim();
+    if (!content || content.startsWith("#")) continue;
+    const indent = raw.length - raw.trimStart().length;
+    if (raw.slice(0, indent).includes("\t")) {
+      diags.push({
+        severity: "error",
+        line: lineNo,
+        message: "indent with spaces, not tabs (tabs would make block nesting ambiguous)",
+      });
       continue;
     }
-    const key = line.slice(0, idx).trim();
-    const raw = line.slice(idx + 1).trim();
+    lines.push([lineNo, indent, content]);
+  }
+  return parseKvLines(lines, diags);
+}
+
+/** Recursive core: parse one block, whose first line fixes the indent. */
+function parseKvLines(lines: [number, number, string][], diags: Diag[]): FMap {
+  const root: FMap = {};
+  const base = lines[0]?.[1] ?? 0;
+  let i = 0;
+  while (i < lines.length) {
+    const [lineNo, indent, content] = lines[i]!;
+    if (indent > base) {
+      diags.push({
+        severity: "error",
+        line: lineNo,
+        message:
+          "unexpected indentation — a nested block needs `key:` with no value on its parent line",
+      });
+      // Skip the stray line and anything at its (deeper) level.
+      i += 1;
+      while (i < lines.length && lines[i]![1] >= indent) i += 1;
+      continue;
+    }
+    const idx = content.indexOf(":");
+    if (idx === -1) {
+      diags.push({ severity: "error", line: lineNo, message: "expected `key: value`" });
+      i += 1;
+      continue;
+    }
+    const key = content.slice(0, idx).trim();
+    const raw = content.slice(idx + 1).trim();
     if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$/.test(key)) {
       diags.push({
         severity: "error",
         line: lineNo,
         message: `invalid key \`${key}\` — lowercase words, optionally dotted`,
       });
+      i += 1;
       continue;
     }
     if (!raw) {
+      // `key:` — a nested block when deeper lines follow, an error when
+      // nothing does.
+      const childStart = i + 1;
+      let childEnd = childStart;
+      while (childEnd < lines.length && lines[childEnd]![1] > indent) childEnd += 1;
+      if (childEnd > childStart) {
+        const child = parseKvLines(lines.slice(childStart, childEnd), diags);
+        if (root[key] !== undefined) {
+          diags.push({ severity: "error", line: lineNo, message: `\`${key}\` is set more than once` });
+        } else {
+          root[key] = child;
+        }
+        i = childEnd;
+        continue;
+      }
       diags.push({ severity: "error", line: lineNo, message: `\`${key}\` has an empty value` });
+      i += 1;
       continue;
     }
     let value: FValue;
@@ -173,6 +203,7 @@ export function parseKv(
         value = JSON.parse(raw) as FValue;
       } catch (e) {
         diags.push({ severity: "error", line: lineNo, message: `\`${key}\`: invalid JSON: ${e}` });
+        i += 1;
         continue;
       }
     } else {
@@ -195,13 +226,18 @@ export function parseKv(
       }
       cur = cur[seg] as FMap;
     }
-    if (!ok) continue;
+    if (!ok) {
+      i += 1;
+      continue;
+    }
     const last = segs[segs.length - 1]!;
     if (cur[last] !== undefined) {
       diags.push({ severity: "error", line: lineNo, message: `\`${key}\` is set more than once` });
+      i += 1;
       continue;
     }
     cur[last] = value;
+    i += 1;
   }
   return root;
 }
@@ -270,11 +306,13 @@ export function parseActions(
 export interface ActionRef {
   scripts: string[];
   templates: string[];
+  /** `js` action targets (`js/<name>.js|.ts` program paths). */
+  programs: string[];
   positivePoints: boolean;
 }
 
 function parseAction(v: FValue, ctx: string, diags: Diag[], depth: number): ActionRef | null {
-  const empty: ActionRef = { scripts: [], templates: [], positivePoints: false };
+  const empty: ActionRef = { scripts: [], templates: [], programs: [], positivePoints: false };
   if (typeof v !== "object" || Array.isArray(v)) {
     diags.push({ severity: "error", message: `${ctx} must be an action object with a \`type\`` });
     return null;
@@ -336,17 +374,43 @@ function parseAction(v: FValue, ctx: string, diags: Diag[], depth: number): Acti
       warnUnknown(m, ["type", "message"], sub, diags);
       return empty;
     }
+    case "js": {
+      const src = getStr(m, "src");
+      // Programs live at `js/<name>.js` or `js/<name>.ts` (subdirs fine) —
+      // anything else would blur the line against routines/tasks/scripts.
+      const lower = (src ?? "").toLowerCase();
+      if (!src || src.includes("..") || !src.startsWith("js/") ||
+          !(lower.endsWith(".js") || lower.endsWith(".ts"))) {
+        diags.push({
+          severity: "error",
+          message: `${sub}: \`src\` must be a \`js/<name>.js\` or \`js/<name>.ts\` program path`,
+        });
+        return null;
+      }
+      warnUnknown(m, ["type", "src"], sub, diags);
+      return { ...empty, programs: [src] };
+    }
     case "exemption": {
       const dur = getStr(m, "duration");
       if (!dur || parseDuration(dur) === null) {
         diags.push({ severity: "error", message: `${sub}: \`duration\` is required (e.g. \`24h\`)` });
         return null;
       }
-      const scope = m["scope"];
-      if (!["habits", "routines", "tasks", "all"].includes(String(scope))) {
+      const scope = String(m["scope"] ?? "");
+      // Habits folded into task templates (the goal grammar): their
+      // failure-side protections live under `tasks` now — say so instead
+      // of a bare rejection (mirrors format.rs).
+      if (scope === "habits") {
         diags.push({
           severity: "error",
-          message: `${sub}: \`scope\` must be habits, routines, tasks, or all`,
+          message: `${sub}: \`scope\` habits no longer exists — goal templates are tasks, so their day-end failures are covered by \`tasks\``,
+        });
+        return null;
+      }
+      if (!["routines", "tasks", "all"].includes(scope)) {
+        diags.push({
+          severity: "error",
+          message: `${sub}: \`scope\` must be routines, tasks, or all (got \`${scope}\`)`,
         });
         return null;
       }
@@ -381,6 +445,7 @@ function parseAction(v: FValue, ctx: string, diags: Diag[], depth: number): Acti
         if (inner) {
           ref.scripts.push(...inner.scripts);
           ref.templates.push(...inner.templates);
+          ref.programs.push(...inner.programs);
           ref.positivePoints ||= inner.positivePoints;
         }
       }
@@ -393,7 +458,7 @@ function parseAction(v: FValue, ctx: string, diags: Diag[], depth: number): Acti
     default:
       diags.push({
         severity: "error",
-        message: `${ctx}: unknown action type \`${type}\` — use points, task, script, notification, exemption, roulette, agent`,
+        message: `${ctx}: unknown action type \`${type}\` — use points, task, script, notification, exemption, roulette, agent, js`,
       });
       return null;
   }
@@ -402,17 +467,18 @@ function parseAction(v: FValue, ctx: string, diags: Diag[], depth: number): Acti
 // ── containers ─────────────────────────────────────────────────────────────
 
 export interface ParsedContainer {
-  /** .xml script references: quoted `.xml` strings in the JS body + script actions. */
+  /** `.xml` script references: quoted `.xml` strings in the body + script actions. */
   scripts: string[];
   templates: string[];
+  programs: string[];
 }
 
-/** A leftover `format:` key warns in v3 — the .js extension is the marker. */
+/** A leftover `format:` key warns — the extension marks the file type. */
 function checkNoFormatKey(m: FMap, diags: Diag[]): void {
   if (m["format"] !== undefined) {
     diags.push({
       severity: "warning",
-      message: "`format:` no longer exists — the .js extension marks the file type; remove the key",
+      message: "`format:` no longer exists — the .js/.ts extension marks the file type; remove the key",
     });
   }
 }
@@ -472,12 +538,64 @@ function validateTimeouts(m: FMap, diags: Diag[]): ActionRef[] {
   return refs;
 }
 
-/** Parse a `routines/*.js` file (comment front-matter + JS body). */
+/** The `goal:` block of a task template, validated (mirrors parse_goal). */
+export function parseGoal(
+  m: FMap,
+  diags: Diag[],
+): { hasGoal: true } | { hasGoal: false } | null {
+  const goal = m["goal"];
+  if (goal === undefined) return { hasGoal: false };
+  if (typeof goal !== "object" || Array.isArray(goal)) {
+    diags.push({
+      severity: "error",
+      message:
+        "`goal` must be a map (every/type + count or minutes), e.g.\ngoal:\n  every: day\n  type: min\n  count: 3",
+    });
+    return null;
+  }
+  const g = goal as FMap;
+  const every = g["every"];
+  if (every !== undefined && every !== "day") {
+    diags.push({ severity: "error", message: "`goal`: `every` must be `day` (the only recurrence unit for now)" });
+    return null;
+  }
+  const type = g["type"];
+  if (type !== "min" && type !== "max") {
+    diags.push({
+      severity: "error",
+      message: "`goal`: `type` is required and must be `min` (reach the target) or `max` (stay under it)",
+    });
+    return null;
+  }
+  const count = g["count"];
+  const minutes = g["minutes"];
+  if (count !== undefined && minutes !== undefined) {
+    diags.push({
+      severity: "error",
+      message: "`goal`: `count` and `minutes` are mutually exclusive — pick one unit",
+    });
+    return null;
+  }
+  for (const [k, v] of [["count", count], ["minutes", minutes]] as const) {
+    if (v !== undefined && (typeof v !== "number" || v < 0)) {
+      diags.push({ severity: "error", message: `\`goal\`: \`${k}\` must be ≥ 0` });
+      return null;
+    }
+  }
+  if (count === undefined && minutes === undefined) {
+    diags.push({ severity: "error", message: "`goal` needs `count` or `minutes` as the daily target" });
+    return null;
+  }
+  warnUnknown(g, ["every", "type", "count", "minutes"], "`goal`", diags);
+  return { hasGoal: true };
+}
+
+/** Parse a `routines/*.js|.ts` file (comment front-matter + module body). */
 export function validateRoutine(
   content: string,
   diags: Diag[],
-  /** `.ts` bodies are TypeScript — the app's embedded compiler checks
-   * them; this CLI has no tsr and only parses the grammar. */
+  /** `.ts` bodies are TypeScript — the app typechecks and strips them;
+   * this CLI only parses the grammar. */
   ext: ".js" | ".ts" = ".js",
 ): ParsedContainer | null {
   const split = splitJsFrontmatter(content);
@@ -523,63 +641,24 @@ export function validateRoutine(
   if (!body.trim()) diags.push({ severity: "warning", message: "routine body is empty" });
   if (ext === ".ts") {
     // TypeScript body: grammar-only here; the app typechecks it (strict,
-    // erasable syntax only) against tm.d.ts and strips types before run.
+    // erasable syntax only) against docs/internal/tm.d.ts and strips
+    // types before run.
   } else {
     checkJsSyntax(body, jsBodyFirstLine(fm), diags);
   }
   return {
     scripts: [...scriptSrcsInBody(body), ...success.flatMap((a) => a.scripts), ...failure.flatMap((a) => a.scripts)],
     templates: [...success.flatMap((a) => a.templates), ...failure.flatMap((a) => a.templates)],
+    programs: [...success.flatMap((a) => a.programs), ...failure.flatMap((a) => a.programs)],
   };
 }
 
-/** Parse a `habits/*.md` file (classic `---` front-matter; always v2). */
-export function validateHabit(content: string, diags: Diag[]): ParsedContainer | null {
-  const { fm } = splitFrontmatter(content);
-  if (fm === null) {
-    diags.push({ severity: "error", message: "habit has no front-matter" });
-    return null;
-  }
-  const m = parseKv(fm, 2, diags);
-  if (m["format"] !== undefined && m["format"] !== 2 && m["format"] !== "2") {
-    diags.push({ severity: "error", message: "`format` must be 2" });
-  }
-  if (!getStr(m, "title")) diags.push({ severity: "error", message: "habit: `title` is required" });
-  if (m["type"] !== "max" && m["type"] !== "min") {
-    diags.push({
-      severity: "error",
-      message: "habit `type` is required and must be `max` (stay under) or `min` (reach)",
-    });
-  }
-  const count = m["count"];
-  if (count !== undefined && (typeof count !== "number" || count < 0)) {
-    diags.push({ severity: "error", message: "habit `count` must be ≥ 0" });
-  }
-  const minutes = m["minutes"];
-  if (minutes !== undefined && (typeof minutes !== "number" || minutes < 0)) {
-    diags.push({ severity: "error", message: "habit `minutes` must be ≥ 0" });
-  }
-  if (minutes !== undefined && count !== undefined) {
-    diags.push({
-      severity: "error",
-      message: "habit `count` and `minutes` are mutually exclusive — pick one unit",
-    });
-  }
-  const success = parseActions(m["success"], "`success`", diags);
-  const failure = parseActions(m["failure"], "`failure`", diags);
-  warnUnknown(m, ["format", "title", "type", "count", "minutes", "success", "failure"], "habit", diags);
-  return {
-    scripts: [...success.flatMap((a) => a.scripts), ...failure.flatMap((a) => a.scripts)],
-    templates: [...success.flatMap((a) => a.templates), ...failure.flatMap((a) => a.templates)],
-  };
-}
-
-/** Parse a `tasks/*.js` file (same contract as routines). */
+/** Parse a `tasks/*.js|.ts` file (routines' contract + the `goal:` block). */
 export function validateTask(
   content: string,
   diags: Diag[],
   ext: ".js" | ".ts" = ".js",
-): ParsedContainer | null {
+): ParsedContainer & { hasGoal: boolean } | null {
   const split = splitJsFrontmatter(content);
   if (split.kind === "missing") {
     diags.push({
@@ -601,20 +680,24 @@ export function validateTask(
   if (!getStr(m, "title")) diags.push({ severity: "error", message: "task: `title` is required" });
   getDur(m, "timeframe", diags, "task");
   getDur(m, "max_timeout", diags, "task");
+  const goal = parseGoal(m, diags);
+  const hasGoal = goal?.hasGoal ?? false;
   const success = parseActions(m["success"], "`success`", diags);
   const failure = parseActions(m["failure"], "`failure`", diags);
   const timeoutRefs = validateTimeouts(m, diags);
   warnUnknown(
-    m, ["title", "description", "timeframe", "timeouts", "max_timeout", "success", "failure"],
+    m, ["title", "description", "timeframe", "timeouts", "max_timeout", "goal", "success", "failure"],
     "task", diags,
   );
   if (ext === ".ts") {
     // TypeScript body: grammar-only here; the app typechecks it (strict,
-    // erasable syntax only) against tm.d.ts and strips types before run.
+    // erasable syntax only) against docs/internal/tm.d.ts and strips
+    // types before run.
   } else {
     checkJsSyntax(body, jsBodyFirstLine(fm), diags);
   }
   return {
+    hasGoal,
     scripts: [
       ...scriptSrcsInBody(body),
       ...success.flatMap((a) => a.scripts),
@@ -626,7 +709,108 @@ export function validateTask(
       ...failure.flatMap((a) => a.templates),
       ...timeoutRefs.flatMap((a) => a.templates),
     ],
+    programs: [
+      ...success.flatMap((a) => a.programs),
+      ...failure.flatMap((a) => a.programs),
+    ],
   };
+}
+
+/**
+ * Whether a task file carries a `goal:` block (the reference checker
+ * rejects `task` actions pointing at goal templates — a file wears one
+ * hat). Grammar-level parse only; diagnostics land in `diags`.
+ */
+export function taskHasGoal(content: string, diags: Diag[]): boolean {
+  const split = splitJsFrontmatter(content);
+  if (split.kind !== "block") return false;
+  const m = parseKv(split.fm, 2, diags);
+  return parseGoal(m, diags)?.hasGoal ?? false;
+}
+
+/**
+ * Parse a `js/*.js|.ts` program: `title` and nothing else — programs
+ * have no scheduling and no actions, and the routine grammar speaking
+ * on one is an ERROR (the author expected this file to be scheduled).
+ *
+ * A file under `js/` WITHOUT front-matter is NOT flagged: the app's
+ * validator never walks `js/` (only `js`-action references are checked,
+ * for existence), and a plain module file there may be a helper imported
+ * by bodies — the module loader requires no front-matter. A file WITH a
+ * front-matter block IS grammar-checked, because a `js` action on it
+ * would run `parse_program` at start and reject the scheduling keys.
+ */
+export function validateProgram(content: string, diags: Diag[], ext: ".js" | ".ts" = ".js"): ParsedContainer | null {
+  const split = splitJsFrontmatter(content);
+  if (split.kind === "missing") {
+    return null; // not a program — possibly an imported helper module
+  }
+  if (split.kind === "unterminated") {
+    diags.push({
+      severity: "error",
+      message: "program front-matter is never closed — add a line that is exactly `---*/`",
+    });
+    return null;
+  }
+  const { fm, body } = split;
+  const m = parseKv(fm, 2, diags);
+  for (const key of ["schedule", "success", "failure", "timeframe", "cooldown", "limit"]) {
+    if (m[key] !== undefined) {
+      diags.push({
+        severity: "error",
+        message: `\`${key}\` does not exist on programs — programs have no scheduling and no actions; they run when an action starts them or the user runs them`,
+      });
+    }
+  }
+  if (!getStr(m, "title")) diags.push({ severity: "error", message: "program: `title` is required" });
+  warnUnknown(m, ["title"], "program", diags);
+  if (!body.trim()) diags.push({ severity: "warning", message: "program body is empty" });
+  if (ext === ".js") checkJsSyntax(body, jsBodyFirstLine(fm), diags);
+  return { scripts: scriptSrcsInBody(body), templates: [], programs: [] };
+}
+
+/**
+ * Parse a `screens/*.js|.ts` screen: `title` and NOTHING else — a screen
+ * has no scheduling, no occurrence, and no actions; ANY other key is an
+ * error (stricter than programs, which only warn on non-scheduling keys).
+ * Screens are stay-mounted UI surfaces: the body never resolves and is
+ * torn down on navigation.
+ */
+export function validateScreen(content: string, diags: Diag[], ext: ".js" | ".ts" = ".js"): ParsedContainer | null {
+  const split = splitJsFrontmatter(content);
+  if (split.kind === "missing") {
+    diags.push({
+      severity: "error",
+      message: "screen has no front-matter — the first line must be exactly `/*---`",
+    });
+    return null;
+  }
+  if (split.kind === "unterminated") {
+    diags.push({
+      severity: "error",
+      message: "screen front-matter is never closed — add a line that is exactly `---*/`",
+    });
+    return null;
+  }
+  const { fm, body } = split;
+  const m = parseKv(fm, 2, diags);
+  const scheduling = ["schedule", "success", "failure", "timeframe", "cooldown", "limit"];
+  for (const key of Object.keys(m)) {
+    if (scheduling.includes(key)) {
+      diags.push({
+        severity: "error",
+        message: `\`${key}\` does not exist on screens — a screen has no scheduling, no occurrence, and no actions; it stays mounted until the user navigates away`,
+      });
+    } else if (key !== "title") {
+      diags.push({
+        severity: "error",
+        message: `\`${key}\` does not exist on screens — screen front-matter is \`title\` and nothing else`,
+      });
+    }
+  }
+  if (!getStr(m, "title")) diags.push({ severity: "error", message: "screen: `title` is required" });
+  if (ext === ".js") checkJsSyntax(body, jsBodyFirstLine(fm), diags);
+  return { scripts: scriptSrcsInBody(body), templates: [], programs: [] };
 }
 
 export function validateStore(content: string, diags: Diag[]): ParsedContainer | null {
@@ -666,5 +850,6 @@ export function validateStore(content: string, diags: Diag[]): ParsedContainer |
   return {
     scripts: actions.flatMap((a) => a.scripts),
     templates: actions.flatMap((a) => a.templates),
+    programs: actions.flatMap((a) => a.programs),
   };
 }
