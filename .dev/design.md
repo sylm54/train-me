@@ -38,7 +38,7 @@ during the design pass; later phases do not need to re-derive them.
 - `JsValue::from_json(&serde_json::Value, context)` and `JsValue::to_json(context)` (`src/value/conversions/serde_json.rs:40`, `:115`) — the JSON boundary for op args/results (JSON-typed only — bytes go the side-channel, below).
 - `Source::from_bytes(bytes)` and `Source::from_reader(reader, path: Option<&Path>)` (`boa_parser-0.22.0/src/source/mod.rs:39`, `:115`) — the entry module gets its file path via `from_reader`.
 - boa features (`boa_engine-0.22.0/Cargo.toml`): default = `float16, xsum, temporal`. We take `default-features = false` plus `annex-b` (legacy regex/html-comment syntax authors may use); Temporal is dropped to save compile time. Relax later if a body needs it.
-- No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add). Core *does* enqueue `TimeoutJob`s from `Atomics.waitAsync` with a timeout (`src/builtins/atomics/futex.rs:562`, enqueued at `:594`) — dropping the `TimeoutJob`/`IntervalJob` executor arms is panic-safe but means such promises silently never settle. No *host fn* ever creates a timer job. A body **can** create one itself: `SharedArrayBuffer` and `Atomics` are unconditionally registered builtins in a default boa context (`src/builtins/mod.rs:260`, global binding at `:398` — verified), so `Atomics.waitAsync(sab, i, v, timeout)` is callable from any body. Accepted consequence (do not paper over this in code comments): that promise never settles and the run parks until teardown or give-up — both of which work without the worker's cooperation (`teardown`/`give_up_blocking` drop the run from the manager side).
+- No engine-side `setTimeout` in `boa_engine` core (that lives in `boa_wintertc`/`boa_runtime`, which we do **not** add). Core *does* enqueue `TimeoutJob`s from `Atomics.waitAsync` with a timeout (`src/builtins/atomics/futex.rs:562`, enqueued at `:594`) — dropping the `TimeoutJob`/`IntervalJob` executor arms is panic-safe but means such promises silently never settle. No *host fn* ever creates a timer job. A body **can** create one itself: `SharedArrayBuffer` and `Atomics` are unconditionally registered builtins in a default boa context (`src/builtins/mod.rs:260`, global binding at `:398` — verified), so `Atomics.waitAsync(sab, i, v, timeout)` is callable from any body. Accepted consequence (do not paper over this in code comments): that promise never settles and the run parks until teardown or give-up. Of the two, only **give-up is fully worker-independent** — `give_up_blocking` runs `fail_run_inner` from the manager side (`js/mod.rs:218`), so the engine outcome is recorded even with a stuck worker. Plain teardown is not: the worker must consume the `Teardown` message to abandon (`js/worker.rs:283-288`) and deregisters the run from its own exit closure (`js/mod.rs:163-168`) — a worker parked in a synchronous loop does neither, so its thread and registry entry persist until process exit (the §2.2 sync-loop limitation: one leaked thread, bounded damage).
 - Byte arrays cross the engine boundary as real buffers: `JsArrayBuffer::from_byte_block(AlignedVec<u8>, ctx)` and `JsArrayBuffer::to_vec()` (`src/object/builtins/jsarraybuffer.rs:103`, `:285`), `JsUint8Array::from_array_buffer(buffer, ctx)` / `from_iter` (`src/object/builtins/jstypedarray.rs:1020`, `:1074`) — the `tm:fs` bytes API does not go through JSON (`JsValue::to_json` is JSON-typed only).
 - `Job::FinalizationRegistryCleanupJob(NativeAsyncJob)` exists (`src/job.rs:757`; variant docs `:730-755`): the job **suspends awaiting an engine signal** — routing it into the async queue and `block_on`-ing it parks the run thread forever, and boa's docs recommend running it separately from other jobs and excluding it from `run_jobs` exit conditions (`SimpleJobExecutor` keeps a dedicated `finalization_registry_jobs` queue, `src/job.rs:873`). The host hook is spec-optional ("Implementations may omit FinalizationRegistry callbacks for any reason", `src/job.rs:746`).
 - Module loading itself rides the custom executor: `SourceTextModule` enqueues its load continuation as an async job (`src/module/source.rs:611`), and dynamic `import()` calls the loader through the same machinery (`src/vm/opcode/call/mod.rs:352`) — draining `run_jobs` settles `Module::load` and `import()` expressions alike.
@@ -208,7 +208,7 @@ built, `tm:ui`, `tm:audio`, and `tm:data` (vars/runId only) exist;
 
 **Op-bridge bytes side-channel — landed with areas A/B (phase 5 uses it,
 does not build it).** The envelope already carries bytes end-to-end:
-`OpValue::{Json, Bytes}` (`js/ops.rs:227`), `WorkerMsg::OpCompleted {
+`OpValue::{Json, Bytes}` (`js/ops.rs:228`), `WorkerMsg::OpCompleted {
 op_id, result: Result<OpValue, String> }` (`js/ops.rs:236`), and
 `OpRequest._bytes: Option<Vec<u8>>` (`js/ops.rs:288` — currently unused
 by the landed op set; `tm:fs`'s `writeBytes` is its first user).
@@ -401,20 +401,48 @@ added. Area E needs no new boa crates; rusqlite is already a dependency
 | `tm-run-settled` | `{ run_id, ok, reason?, lines, balance }` | run finished/failed/abandoned. As-built addition: `lines`/`balance` ride the settle event so the session view renders its outcome screen without a second invoke |
 | `v2-notify` | `{ title, body }` | `notify()` — reused as-is (NoticeToasts already fronts it) |
 
-Ordering, as built: `seq` is a monotonic per-run counter (widget + audio
-ops share it, `RunShared::seq`). Gapless delivery is a property of the
-channel, not a renderer recovery mechanism — one worker thread emits a
-run's ops serially through one `AppHandle`, so a subscribed renderer sees
-them in order. `seq`'s actual job is de-overlapping attach: the widget
-renderer takes the snapshot's `seq` and drops any live event with
+Ordering, as built — **two streams, only one of them ordered.** `seq` is
+a monotonic per-run counter (`RunShared::seq`; widget and audio ops share
+it). `tm-widget-op` ops are emitted from worker-thread host fns
+(`js/modules/ui.rs:120`, `:162`, `:313`, `:409`) — one emitting thread
+per run, so that stream is serially ordered. `tm-audio-op` ops are **not**:
+the dispatcher spawns one task per op (`spawn_dispatcher`,
+`js/ops.rs:323-332`), and the emits happen on those tasks/threads —
+`prepare` inside a `spawn_blocking` closure (`js/ops.rs:378`),
+`prepareDone` (`:394`), `play` (`:427`), control ops (`:472`). `emit_seq`
+takes the seq with `fetch_add` and emits as a separate step
+(`js/ops.rs:153-160`), so when two ops for one run run concurrently
+(`Promise.all([prepare(a), play(b)])`, or a play racing a chrome-strip
+control) seq-assignment order need not match delivery order, and nothing
+re-serializes cross-thread `AppHandle::emit` calls. Today this is
+benign-by-luck: the audio manager applies whatever arrives and never
+reads `seq` (`scriptHandle.ts:72` — payload-only), so nothing is dropped,
+worst case a transiently mis-ordered control op.
+
+`seq`'s safe job today is de-overlapping attach on the *widget* stream:
+the renderer takes the snapshot's `seq` and drops live events with
 `seq <= last` (`runRenderer.ts:145` — events racing the snapshot reply).
-A *forward* gap (3 → 7) is a runtime bug to fix at the emitter, not
-something renderers paper over — no resync path exists or is planned.
-Known asymmetry for phase 3 to close: the audio manager rebuilds handle
-state from the snapshot's audio rows but does not yet check `seq` on live
-`tm-audio-op` events (`scriptHandle.ts` — `seq` is payload-only,
-`:72`); phase 3 (which rewrites both renderers for the flow layout) adds
-the same `seq <= last` guard there.
+That guard is only sound because the widget stream has one emitting
+thread; a *forward* gap (3 → 7) is an emitter bug, not something
+renderers paper over — no resync path exists or is planned.
+
+**Phase 3 makes audio ordering real, then guards it — in that order:**
+
+1. **Single ordered emit point per run.** Route every `tm-audio-op`
+   emission through the worker: dispatcher tasks send a
+   `WorkerMsg::EmitAudioOp { payload }` instead of calling `emit_seq`;
+   the worker assigns the seq and emits on its own thread, in
+   message-processing order (the mpsc channel linearizes the sends).
+   Both streams then share one emitting thread per run — seq assignment
+   and `AppHandle::emit` happen in the same order, so delivery order
+   equals seq order. (`tm-run-started` is already worker-emitted
+   (`js/worker.rs:180`), as is natural settle (`emit_settled` in
+   `settle()`); the give-up settle emit (`js/mod.rs:506`) is
+   manager-side but terminal — give-up marks the run reported before
+   the worker can emit anything else (`js/mod.rs:213`).)
+2. **Then** add the `seq <= last` guard to the audio manager (which
+   phase 3 rewrites anyway) — dropping stale overlap is safe only once
+   (1) guarantees no live event can arrive behind a higher seq.
 
 ### 4.2 Webview → Rust (invoke commands, registered in `lib.rs`)
 
@@ -460,7 +488,8 @@ navigation via `tm_teardown_run`.
   (`js/audio.rs`) against the cached position.
 - **Headless audio** (no webview): **prerendered-only — headless never
   renders.** `prepare`/`play` go through the same `ensure_manifest`
-  freshness gate as attached runs (`js/ops.rs:558`); when the manifest is
+  freshness gate as attached runs (`ensure_manifest`, `js/ops.rs:561`);
+  when the manifest is
   stale and there is no app handle, the op *fails* with
   ``audio script `…` has no fresh render (headless run — no engine to
   render it)`` (`js/ops.rs:594-601`) — headless runs play only manifests
@@ -882,9 +911,10 @@ doubt).
 3. **C — flow layout + widgets.** Flow Stage; `stack` (+child placement
    props); `progress`/`stat`/`chart`; delete `area`/`z` everywhere
    (`stage.tsx:35-50`, `js/widgets.rs:14`/`:98`/`:125-189`,
-   `registry.tsx` area types); media/beatmeter adaptation; audio-manager
-   `seq` guard (§4.1). Rust validators
-   for the new types (`js/widgets.rs`).
+   `registry.tsx` area types); media/beatmeter adaptation; ordered
+   audio emit point **then** the audio-manager `seq` guard (§4.1 — the
+   guard is only sound after every `tm-audio-op` emit is worker-routed).
+   Rust validators for the new types (`js/widgets.rs`).
 4. **D — programs + `js` action.** Grammar (`parse_program`, `Action::Js`
    on `format.rs:552`), `run_program`, Today Programs section, run pill +
    generic run view, `Action::Js` (fire-and-forget); `RunKind::Program` +
