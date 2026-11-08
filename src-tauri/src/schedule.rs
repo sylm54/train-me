@@ -94,6 +94,40 @@ pub fn ensure_schema(path: &Path) -> Result<(), String> {
     }
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.execute_batch(SCHEMA_SQL).map_err(|e| e.to_string())?;
+    // CREATE TABLE IF NOT EXISTS never upgrades a table that already
+    // exists from an older build — add columns the current schema
+    // expects when a pre-existing database lacks them (e.g. databases
+    // from before the habits→goal-templates fold miss task_instances
+    // `started`/`resolved`, which made every task start fail with
+    // "task instance is no longer open").
+    ensure_columns(&conn, "occurrences", &[("started", "TEXT"), ("resolved", "TEXT")])?;
+    ensure_columns(
+        &conn,
+        "task_instances",
+        &[("started", "TEXT"), ("resolved", "TEXT")],
+    )?;
+    Ok(())
+}
+
+/// Add `columns` (name, type) to `table` when the existing database's
+/// version of the table lacks them. Cheap on every startup: one PRAGMA
+/// read when nothing is missing.
+fn ensure_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<(), String> {
+    let existing: Vec<String> = {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(Result::ok).collect()
+    };
+    for (name, ty) in columns {
+        if !existing.iter().any(|c| c == name) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {ty};"))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 

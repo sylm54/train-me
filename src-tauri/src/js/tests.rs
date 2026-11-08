@@ -1720,11 +1720,13 @@ fn run_id_stamps_are_per_run_and_reachable_in_vars_and_module() {
     let (tmp, _agent, _state, _clock) = env(&[]);
     let data_dir = tmp.path().to_path_buf();
     let rt = Runtime::new_headless(data_dir.clone());
-    // runId (the tm:data export) must equal the run id the runtime
-    // started (the stamp everything else keys on).
+    // runId (the tm:data export) is the FILENAME-SAFE spelling of the run
+    // id the runtime started: internal ids carry `:`/`/` (occurrence and
+    // instance keys), which are illegal in Windows file names and would
+    // break the documented `out/<runId>.json` pattern.
     let body = r#"
 import { runId } from "tm:data";
-if (runId !== "routine:stamp:1") throw new Error("runId mismatch: " + runId);
+if (runId !== "routine_stamp_1") throw new Error("runId mismatch: " + runId);
 "#;
     let info = run_to_settle(&rt, &data_dir, "routine:stamp:1", body);
     assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");

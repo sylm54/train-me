@@ -88,6 +88,15 @@ pub struct RunShared {
     pub settled_emitted: AtomicBool,
     /// Set on teardown — nominal audio drivers stop themselves.
     pub torn_down: AtomicBool,
+    /// Set when a newer run context replaced this one under the same
+    /// `run_id` (resume racing a mid-teardown worker): the dying worker
+    /// must not emit `tm-run-settled` — the id now belongs to the
+    /// replacement, and a stale "torn down" would settle its view.
+    pub superseded: AtomicBool,
+    /// Generation token, unique per `Runtime::start` call. Scopes the
+    /// `tm:db` pools (and any other per-`run_id` global registries) so a
+    /// replaced run's cleanup can never touch the replacement's state.
+    pub gen: u64,
     /// Mounted webview audio surfaces (Stage/AudioStrip register via
     /// `tm_audio_attach`): an attached run with zero surfaces plays on
     /// the nominal clock — nothing would consume its play ops or ever
@@ -110,6 +119,7 @@ impl RunShared {
         mode: RunMode,
         op_tx: tokio::sync::mpsc::UnboundedSender<OpRequest>,
         worker_tx: std::sync::mpsc::Sender<WorkerMsg>,
+        gen: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             run_id,
@@ -125,6 +135,8 @@ impl RunShared {
             fail_reason: parking_lot::Mutex::new(None),
             settled_emitted: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
+            superseded: AtomicBool::new(false),
+            gen,
             audio_sinks: std::sync::atomic::AtomicUsize::new(0),
             settle: std::sync::Mutex::new(None),
             settle_cv: std::sync::Condvar::new(),
@@ -793,14 +805,49 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
             .and_then(|r| r);
             match result {
                 Ok(conn) => {
-                    db_pools()
-                        .lock()
-                        .entry(run_id)
-                        .or_default()
-                        .insert(
-                            handle.clone(),
-                            std::sync::Arc::new(parking_lot::Mutex::new(conn)),
+                    let gen = req.run.gen;
+                    let mut stale = false;
+                    {
+                        let mut pools = db_pools().lock();
+                        match pools.get_mut(&run_id) {
+                            // This generation's pool: join it.
+                            Some(pool) if pool.gen == gen => {
+                                pool.conns.insert(
+                                    handle.clone(),
+                                    std::sync::Arc::new(parking_lot::Mutex::new(conn)),
+                                );
+                            }
+                            // A pool from another generation belongs to the
+                            // run that replaced this one — a stale open must
+                            // not join it. Drop the connection (closing it)
+                            // and report the run dead.
+                            Some(_) => {
+                                stale = true;
+                                drop(conn);
+                            }
+                            // First open of this generation.
+                            None => {
+                                pools.insert(
+                                    run_id.clone(),
+                                    RunDbPool {
+                                        gen,
+                                        conns: HashMap::from([(
+                                            handle.clone(),
+                                            std::sync::Arc::new(parking_lot::Mutex::new(conn)),
+                                        )]),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if stale {
+                        complete(
+                            &req.run,
+                            req.op_id,
+                            Err("run replaced — database closed with it".into()),
                         );
+                        return;
+                    }
                     send_worker(
                         &req.run,
                         WorkerMsg::DbOpened { op_id: req.op_id, handle },
@@ -819,7 +866,8 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
             let removed = db_pools()
                 .lock()
                 .get_mut(&req.run.run_id)
-                .and_then(|m| m.remove(&handle));
+                .filter(|pool| pool.gen == req.run.gen)
+                .and_then(|pool| pool.conns.remove(&handle));
             match removed {
                 Some(_) => complete(&req.run, req.op_id, Ok(OpValue::Json(Value::Null))),
                 None => complete(
@@ -972,16 +1020,18 @@ fn json_detail_string(v: Value) -> String {
 /// Connection. Pool lifetime is tied to the RUN, not to `close()` — a
 /// body that never calls `close` must not leak DELETE-mode connections
 /// past the run (§3.3).
-static DB_POOLS: std::sync::OnceLock<
-    parking_lot::Mutex<
-        HashMap<String, HashMap<String, std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>>>,
-    >,
-> = std::sync::OnceLock::new();
+static DB_POOLS: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, RunDbPool>>> =
+    std::sync::OnceLock::new();
 
-fn db_pools(
-) -> &'static parking_lot::Mutex<
-    HashMap<String, HashMap<String, std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>>>,
-> {
+/// One run's pooled connections, tagged with the generation of the run
+/// context that opened them. A replaced run (same `run_id`, new
+/// generation) must never see — or be seen by — the old pool (§3.3).
+struct RunDbPool {
+    gen: u64,
+    conns: HashMap<String, std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>>,
+}
+
+fn db_pools() -> &'static parking_lot::Mutex<HashMap<String, RunDbPool>> {
     DB_POOLS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
@@ -991,8 +1041,13 @@ fn db_pools(
 /// worker parked in a synchronous loop never consumes `Teardown`, so
 /// routing cleanup through the worker alone would leak connections
 /// exactly when the run misbehaved most, §3.3).
-pub fn drop_run_dbs(run_id: &str) {
-    db_pools().lock().remove(run_id);
+/// Generation-scoped: a replaced run's exit leaves the replacement's
+/// pool alone.
+pub fn drop_run_dbs(run_id: &str, gen: u64) {
+    let mut pools = db_pools().lock();
+    if pools.get(run_id).is_some_and(|p| p.gen == gen) {
+        pools.remove(run_id);
+    }
 }
 
 #[cfg(test)]
@@ -1075,7 +1130,8 @@ async fn db_query_op(
     let Some(conn) = db_pools()
         .lock()
         .get(&run_id)
-        .and_then(|m| m.get(&handle).cloned())
+        .filter(|pool| pool.gen == run.gen)
+        .and_then(|pool| pool.conns.get(&handle).cloned())
     else {
         return complete(
             run,

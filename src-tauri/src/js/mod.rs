@@ -79,6 +79,11 @@ struct RuntimeInner {
     env: RuntimeEnv,
     runs: Mutex<HashMap<String, LiveRun>>,
     op_tx: tokio::sync::mpsc::UnboundedSender<OpRequest>,
+    /// Monotonic generation token, stamped onto every `RunShared` so a
+    /// run replaced under the same `run_id` (resume racing a
+    /// mid-teardown worker) can be told apart everywhere its id is a
+    /// registry key (`tm:db` pools, pending starts).
+    next_gen: std::sync::atomic::AtomicU64,
 }
 
 /// `run_id → handle → (op, tree)` — attached plays resolve when the
@@ -109,6 +114,7 @@ impl Runtime {
                 env,
                 runs: Mutex::new(HashMap::new()),
                 op_tx,
+                next_gen: std::sync::atomic::AtomicU64::new(1),
             }),
         }
     }
@@ -121,16 +127,32 @@ impl Runtime {
 
     /// Start a run context. If the run id is already live (a session view
     /// re-opening an in-progress run), the existing handle is returned —
-    /// the caller re-attaches via `tm_attach_run`.
+    /// the caller re-attaches via `tm_attach_run`. A TORN-DOWN id is
+    /// never reattached: its worker is mid-exit, and reattaching would
+    /// resurrect a corpse (empty stage, then a stale "torn down" settle
+    /// killing the fresh view). The dying run is marked superseded and
+    /// replaced with a fresh worker; the exiting worker's cleanup is
+    /// identity-guarded and leaves the replacement alone.
     pub fn start(&self, spec: StartSpec) -> Result<RunHandle, String> {
+        let gen = self
+            .inner
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
-            let runs = self.inner.runs.lock();
+            let mut runs = self.inner.runs.lock();
             if let Some(live) = runs.get(&spec.run_id) {
-                return Ok(RunHandle {
-                    run_id: spec.run_id,
-                    worker_tx: live.worker_tx.clone(),
-                    shared: live.shared.clone(),
-                });
+                if !live.shared.torn_down.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(RunHandle {
+                        run_id: spec.run_id,
+                        worker_tx: live.worker_tx.clone(),
+                        shared: live.shared.clone(),
+                    });
+                }
+                // Teardown in flight, worker not exited yet: retire it.
+                live.shared
+                    .superseded
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                runs.remove(&spec.run_id);
             }
         }
 
@@ -144,6 +166,7 @@ impl Runtime {
             spec.mode,
             self.inner.op_tx.clone(),
             worker_tx.clone(),
+            gen,
         );
 
         let worker_spec = worker::WorkerSpec {
@@ -168,16 +191,34 @@ impl Runtime {
                 // Run-end cleanup BEFORE the settle report is published:
                 // a `join()`ing test (which wakes on the report) must
                 // never observe the run still registered or its `tm:db`
-                // pool still alive.
-                registry.runs.lock().remove(&run_id_cleanup);
-                // A play parked on a `started` report that can no longer
-                // arrive dies with the run, not with the process.
-                pending_starts().lock().remove(&run_id_cleanup);
+                // pool still alive. The registry removal is
+                // identity-guarded: a newer run may have replaced this
+                // one under the same id (resume racing this teardown) —
+                // the replacement's entry must survive.
+                let mut replaced = false;
+                {
+                    let mut runs = registry.runs.lock();
+                    match runs.get(&run_id_cleanup) {
+                        Some(current) if Arc::ptr_eq(&current.shared, &shared_cleanup) => {
+                            runs.remove(&run_id_cleanup);
+                        }
+                        Some(_) => replaced = true,
+                        None => {}
+                    }
+                }
+                if !replaced {
+                    // A play parked on a `started` report that can no
+                    // longer arrive dies with the run, not with the
+                    // process.
+                    pending_starts().lock().remove(&run_id_cleanup);
+                }
                 // The run's `tm:db` connections die with it (natural
                 // settle and consumed teardown; `give_up_blocking` calls
                 // `drop_run_dbs` itself — it cannot rely on this thread,
                 // which a stuck worker never reaches, §3.3).
-                ops::drop_run_dbs(&run_id_cleanup);
+                // Generation-scoped either way: a replaced run's exit
+                // leaves the replacement's pool alone.
+                ops::drop_run_dbs(&run_id_cleanup, shared_cleanup.gen);
                 if let Ok(info) = &result {
                     worker::publish_settle(&shared_cleanup, info.clone());
                 }
@@ -223,12 +264,13 @@ impl Runtime {
     /// path synchronously (blocking DB work on the caller's async
     /// runtime — commands call this from `spawn_blocking`).
     pub fn give_up_blocking(&self, run_id: &str, app: Option<&tauri::AppHandle>) -> Result<crate::schedule::RunOutcome, String> {
-        let (shared, agent_dir, state_dir) = {
+        let (shared, gen, agent_dir, state_dir) = {
             let runs = self.inner.runs.lock();
             let live = runs
                 .get(run_id)
                 .ok_or_else(|| format!("no live run `{run_id}`"))?;
-            (live.shared.clone(), live.shared.agent_dir.clone(), live.shared.state_dir.clone())
+            let shared = live.shared.clone();
+            (shared.clone(), shared.gen, live.shared.agent_dir.clone(), live.shared.state_dir.clone())
         };
         // Mark first so the worker's teardown exit never double-reports.
         shared.settled_emitted.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -239,8 +281,9 @@ impl Runtime {
         // a body parked in a synchronous loop never consumes `Teardown`
         // and never exits, so DELETE-mode connections (and their file
         // handles) would outlive the run exactly when it misbehaved
-        // most (§3.3).
-        ops::drop_run_dbs(run_id);
+        // most (§3.3). Generation-scoped: a replaced run leaves its
+        // replacement's pool alone.
+        ops::drop_run_dbs(run_id, gen);
         // Same purge as `teardown`: a parked pending start must not
         // outlive the run.
         pending_starts().lock().remove(run_id);

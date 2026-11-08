@@ -445,6 +445,12 @@ fn engine_settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
 /// screen without a second invoke (a documented superset of the design's
 /// `{ run_id, ok, reason? }` payload).
 fn emit_settled(spec: &WorkerSpec, info: &SettleInfo) -> bool {
+    if spec.shared.superseded.load(std::sync::atomic::Ordering::Relaxed) {
+        // A newer run replaced this one under the same id (resume racing
+        // this teardown): the id belongs to the replacement now, and a
+        // stale "torn down" here would settle its freshly-mounted view.
+        return false;
+    }
     if spec
         .shared
         .settled_emitted

@@ -115,28 +115,36 @@ export class RunRenderer {
           void this.handleWidgetRequest(e.payload);
         }),
       );
-      // Late attach: seed from the snapshot (it carries the next seq, so
-      // events that raced the snapshot apply after it, never before).
-      void (async () => {
-        try {
-          const snap = await invoke<{
-            seq: number;
-            records: { id: string; type: string; props: Record<string, unknown>; state: Record<string, unknown> }[];
-          }>("tm_attach_run", { runId: this.runId });
-          this.seq = snap.seq;
-          this.records.clear();
-          this.order = [];
-          for (const r of snap.records) {
-            this.records.set(r.id, { id: r.id, type: r.type, props: r.props, state: r.state });
-            this.order.push(r.id);
-          }
-          this.bump();
-        } catch {
-          // The run may have settled between mount and attach; the
-          // settle event handles the transition.
-        }
-      })();
+      // Late attach, TWO-PHASE: an op that raced the first snapshot is
+      // applied by the live listener, then WIPED when the snapshot (whose
+      // records were captured before the op) lands and re-seeds. The
+      // worker answers snapshots FIFO with the body's own emits and each
+      // snapshot's seq is taken after the previous reply, so anything
+      // that raced the first snapshot is guaranteed to be IN the second.
+      await this.attach();
+      await this.attach();
     })();
+  }
+
+  /** Fetch and apply one attach snapshot. */
+  private async attach(): Promise<void> {
+    try {
+      const snap = await invoke<{
+        seq: number;
+        records: { id: string; type: string; props: Record<string, unknown>; state: Record<string, unknown> }[];
+      }>("tm_attach_run", { runId: this.runId });
+      this.seq = snap.seq;
+      this.records.clear();
+      this.order = [];
+      for (const r of snap.records) {
+        this.records.set(r.id, { id: r.id, type: r.type, props: r.props, state: r.state });
+        this.order.push(r.id);
+      }
+      this.bump();
+    } catch {
+      // The run may have settled between mount and attach; the
+      // settle event handles the transition.
+    }
   }
 
   private wired = false;

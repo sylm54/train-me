@@ -55,7 +55,23 @@ pub fn build(
         let _ = vars_obj.set(JsString::from(key.as_str()), js, false, ctx);
     }
     let _ = vars_obj.set_integrity_level(IntegrityLevel::Frozen, ctx);
-    let run_id_js = js_str(run_id);
+    // The body-visible runId is the one-shot-output namespace (`out/<runId>.json`
+    // is the documented pattern), so it must be FILENAME-SAFE: internal run ids
+    // (occurrence/instance keys like `routines/x.js:ONDEMAND:…` or
+    // `task:tpl:…`) carry `:` and `/`, which are illegal in Windows file names
+    // and would make every `out/` write fail with os error 267. Internal
+    // registries keep using the raw id; this export is the sanitized spelling.
+    let safe_run_id: String = run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let run_id_js = js_str(&safe_run_id);
 
     let names: Vec<JsString> = EXPORTS.iter().map(|s| JsString::from(*s)).collect();
     Module::synthetic(
