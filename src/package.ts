@@ -1,7 +1,8 @@
 /**
  * Framework packager: builds the framework ZIP (flat root: manifest.json,
- * config.json, onboarding.json, base/ + parts) and the update-channel
- * index.json (version / url / sha256 [+ min_app_version]) beside it.
+ * base/ with the setup script and item types in agent_files/, + parts) and
+ * the update-channel index.json (version / url / sha256 [+ min_app_version])
+ * beside it.
  *
  * Mirrors the app's expectations exactly (`framework_updater.rs` reads the
  * index; `package_import.rs` reads the zip). Output goes to <root>/dist/
@@ -44,6 +45,19 @@ export function pack(rootArg: string, outDirArg?: string): number {
   if (!statSync(join(root, "base"), { throwIfNoEntry: false })?.isDirectory()) {
     console.error(`Missing ${join(root, "base")}. The layout requires a base/ folder.`);
     return 1;
+  }
+  // The pre-script setup files make the app refuse the package at staging
+  // (`config.json` part selection, `onboarding.json` questionnaire): the
+  // setup lives in `base/agent_files/onboarding.js` now. Fail here, before
+  // a ZIP exists that cannot be installed.
+  for (const legacy of ["config.json", "onboarding.json"]) {
+    if (existsSync(join(root, legacy))) {
+      console.error(
+        `${legacy} is the pre-script setup format — the app refuses to install a package carrying it. ` +
+          `Move the setup into base/agent_files/onboarding.js (see FRAMEWORKS.md) and delete the file.`,
+      );
+      return 1;
+    }
   }
 
   const zipName = `${manifest.id}.zip`;

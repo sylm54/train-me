@@ -1,7 +1,9 @@
 /**
- * Framework linter: validates manifest/config/onboarding, every feature
- * container in base + parts (routines/tasks/screens/programs as .js or
- * .ts script files, store entries), XML script reference/include trees,
+ * Framework linter: validates the manifest, the setup script
+ * (`base/agent_files/onboarding.js`) and the item types
+ * (`item_types.json`), every feature container in base + parts
+ * (routines/tasks/screens/programs as .js or .ts script files, store
+ * entries), XML script reference/include trees,
  * `<clip>` sources, prompt embed/link checks, and the docs surface
  * (frontmatter contract, app-owned internal/ namespace). Exit code 1
  * when any error is reported.
@@ -12,13 +14,14 @@ import { join, relative, resolve } from "path";
 import type { Diag, ParsedContainer } from "./validate";
 import {
   taskHasGoal,
+  validateItemTypes,
+  validateOnboardingScript,
   validateProgram,
   validateRoutine,
   validateScreen,
   validateStore,
   validateTask,
 } from "./validate";
-import { validateOnboarding } from "./onboarding";
 import { clipSrcsInContent, includeSrcIsGlob, validateXml, wildcardMatch } from "./xml";
 
 interface Report {
@@ -90,18 +93,25 @@ function parseDocFrontmatter(content: string): {
   return { description, inline, body };
 }
 
-/** Resolve config.json parts (ported from the app's install logic). */
-function selectedPartFolders(root: string): string[] {
-  const configPath = join(root, "config.json");
-  if (!existsSync(configPath)) return [];
-  const config = readJson(configPath) as { options?: unknown };
-  const parts = new Set<string>();
-  for (const group of (config.options ?? []) as Record<string, unknown>[]) {
-    for (const choice of (group.choices ?? []) as Record<string, unknown>[]) {
-      if (typeof choice.part === "string") parts.add(choice.part);
+/**
+ * Every part folder the package ships — top-level directories other than
+ * `base` holding a `prompts/` or `agent_files/` folder (what the setup
+ * script's `load` could copy). Ported from the app's `list_parts`.
+ */
+function partFolders(root: string): string[] {
+  const parts: string[] = [];
+  for (const entry of readdirSync(root)) {
+    if (entry.startsWith(".") || entry === "base") continue;
+    const dir = join(root, entry);
+    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    if (
+      statSync(join(dir, "prompts"), { throwIfNoEntry: false })?.isDirectory() ||
+      statSync(join(dir, "agent_files"), { throwIfNoEntry: false })?.isDirectory()
+    ) {
+      parts.push(entry);
     }
   }
-  return [...parts];
+  return parts.sort();
 }
 
 export function lint(rootArg: string): number {
@@ -129,86 +139,27 @@ export function lint(rootArg: string): number {
     reportFile("manifest.json", diags, out);
   }
 
-  // ── config.json (structure; part folders must exist) ──────────────
-  const configPath = join(root, "config.json");
-  if (existsSync(configPath)) {
-    const diags: Diag[] = [];
-    try {
-      const config = readJson(configPath) as { options?: unknown };
-      if (!Array.isArray(config.options)) {
-        diags.push({ severity: "error", message: `must declare an "options" array` });
-      } else {
-        const seenGroups = new Set<string>();
-        for (const group of config.options as Record<string, unknown>[]) {
-          for (const f of ["type", "id", "title", "choices"]) {
-            if (group[f] === undefined) {
-              diags.push({ severity: "error", message: `option group missing \`${f}\`` });
-            }
-          }
-          if (group.type !== "single" && group.type !== "multiple") {
-            diags.push({ severity: "error", message: `group type must be single or multiple` });
-          }
-          const gid = String(group.id ?? "");
-          if (seenGroups.has(gid)) {
-            diags.push({ severity: "error", message: `duplicate option group id "${gid}"` });
-          }
-          seenGroups.add(gid);
-          const ids = new Set<string>();
-          for (const choice of (group.choices ?? []) as Record<string, unknown>[]) {
-            for (const f of ["id", "label", "part"]) {
-              if (typeof choice[f] !== "string" || !choice[f]) {
-                diags.push({
-                  severity: "error",
-                  message: `choice in "${gid}" missing string field \`${f}\``,
-                });
-              }
-            }
-            ids.add(String(choice.id ?? ""));
-            const part = String(choice.part ?? "");
-            if (part && !statSync(join(root, part), { throwIfNoEntry: false })?.isDirectory()) {
-              diags.push({
-                severity: "error",
-                message: `references part "${part}" but ${part}/ does not exist`,
-              });
-            }
-          }
-          const def = group.default;
-          const badDefaults = Array.isArray(def)
-            ? def.filter((d) => !ids.has(String(d)))
-            : def !== undefined && !ids.has(String(def))
-              ? [def]
-              : [];
-          for (const d of badDefaults) {
-            diags.push({ severity: "error", message: `default "${d}" does not match any choice id` });
-          }
-        }
-      }
-    } catch (e) {
-      diags.push({ severity: "error", message: `invalid JSON: ${e}` });
-    }
-    reportFile("config.json", diags, out);
-  }
-
-  // ── onboarding.json ────────────────────────────────────────────────
-  const onboardingPath = join(root, "onboarding.json");
-  // The flow's output file is app-generated at runtime (onboarding
-  // answers), so its absence from the zip is legitimate — the prompt
-  // include check below exempts it.
-  let onboardingOutput: string | null = null;
-  if (existsSync(onboardingPath)) {
-    const diags: Diag[] = [];
-    try {
-      const res = validateOnboarding(
-        readJson(onboardingPath),
-        root,
-        selectedPartFolders(root),
-        diags,
+  // ── the pre-script setup files are refused ────────────────────────
+  // Part selection (`config.json`) and the questionnaire
+  // (`onboarding.json`) moved into the onboarding script; the app refuses
+  // a package carrying either at staging — without its config the package
+  // would silently come down to base only.
+  for (const legacy of ["config.json", "onboarding.json"]) {
+    if (existsSync(join(root, legacy))) {
+      reportFile(
+        legacy,
+        [
+          {
+            severity: "error",
+            message:
+              "built for an older app version — frameworks now ship an onboarding script " +
+              "(base/agent_files/onboarding.js); move the setup into it and delete this file " +
+              "(the app refuses to install the package while it is here)",
+          },
+        ],
+        out,
       );
-      onboardingOutput = res.output;
-    } catch (e) {
-      diags.push({ severity: "error", message: `invalid JSON: ${e}` });
     }
-    reportFile("onboarding.json", diags, out);
   }
 
   // ── base/ + parts: containers + scripts + prompts ─────────────────
@@ -217,21 +168,126 @@ export function lint(rootArg: string): number {
     console.error(`✖ base/ folder is missing (required)`);
     out.errors++;
   }
-  const parts = ["base", ...selectedPartFolders(root)];
+  const parts = ["base", ...partFolders(root)];
+  const partSet = new Set(parts);
   const allScripts = new Set<string>(); // agent-files-relative xml refs
   const allTemplates = new Set<string>();
   const allPrograms = new Set<string>(); // `js` action targets
 
-  // ── agent_files roots: references may resolve into any part that the
-  // config could select — so existence checks test every part.
+  // ── agent_files roots: references may resolve into any part the setup
+  // script could load — so existence checks test every part.
   const agentRoots = parts
     .map((p) => join(root, p, "agent_files"))
     .filter((d) => statSync(d, { throwIfNoEntry: false })?.isDirectory());
   const existsInAnyPart = (rel: string) => agentRoots.some((r) => existsSync(join(r, rel)));
 
+  // ── files bodies generate at runtime ────────────────────────────────
+  // A `{{embed}}`/`{{include}}` target that a body writes with a LITERAL
+  // path need not ship in the package: the setup script's `writePrompt`
+  // (the profile it generates), any body's `writeText`/`appendText`. A
+  // scan, not a parse — the same over-approximation the `.xml` discovery
+  // uses — so a dynamic path is never exempt (ship that file instead).
+  const generatedPrompts = new Set<string>();
+  const generatedSandbox = new Set<string>();
+  const stripDot = (p: string) =>
+    p.replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+/, "").trim();
+  const collectGenerated = (content: string, setup: boolean) => {
+    for (const m of content.matchAll(/\b(?:writeText|appendText)\(\s*["']([^"']+)["']/g)) {
+      generatedSandbox.add(stripDot(m[1]!));
+    }
+    if (setup) {
+      for (const m of content.matchAll(/\b(?:writePrompt|appendPrompt)\(\s*["']([^"']+)["']/g)) {
+        generatedPrompts.add(stripDot(m[1]!));
+      }
+    }
+  };
+  const setupScripts = new Set(
+    (["js", "ts"] as const).map((ext) => join(root, "base", "agent_files", `onboarding.${ext}`)),
+  );
+  for (const agentRoot of agentRoots) {
+    for (const f of walk(agentRoot)) {
+      if (setupScripts.has(f) || !/\.(js|ts)$/i.test(f)) continue;
+      try {
+        collectGenerated(readFileSync(f, "utf-8"), false);
+      } catch {
+        // unreadable now, reported where the container is validated
+      }
+    }
+  }
+
+  // ── base/agent_files: the setup script and the item types ─────────
+  // `onboarding.js` (`.js` before `.ts`) is the framework's setup script:
+  // the screen grammar (front matter + body), plus a static check that
+  // the parts it loads by name exist — the app's staging parses the
+  // script the same way and refuses the package when it is broken.
+  const baseAgent = join(baseDir, "agent_files");
+  if (statSync(baseAgent, { throwIfNoEntry: false })?.isDirectory()) {
+    const scripts = (["js", "ts"] as const)
+      .map((ext) => ({ ext, path: join(baseAgent, `onboarding.${ext}`) }))
+      .filter((s) => existsSync(s.path));
+    if (scripts.length > 1) {
+      reportFile(
+        "base/agent_files/onboarding.js",
+        [
+          {
+            severity: "warning",
+            message:
+              "both onboarding.js and onboarding.ts exist — the app runs the `.js` one; delete the other",
+          },
+        ],
+        out,
+      );
+    }
+    for (const { ext, path } of scripts.slice(0, 1)) {
+      const diags: Diag[] = [];
+      let content = "";
+      try {
+        content = readFileSync(path, "utf-8");
+        validateOnboardingScript(content, diags, ext);
+        collectGenerated(content, true);
+      } catch (e) {
+        diags.push({ severity: "error", message: `unexpected error: ${e}` });
+      }
+      // `load("part")` / `unload("part")` with a literal name should name a
+      // part the package ships. A scan, not a parse (the same
+      // over-approximation the `.xml` discovery uses): only literal
+      // arguments are looked at, and a call the script guards (`parts()`
+      // says so) is fine at run time — so this is a warning, once per part;
+      // the app's own error at run time lists what is available.
+      const missingParts = new Set<string>();
+      for (const m of content.matchAll(/\b(?:load|unload)\(\s*["']([^"']+)["']/g)) {
+        if (!partSet.has(m[1]!)) missingParts.add(m[1]!);
+      }
+      for (const part of missingParts) {
+        diags.push({
+          severity: "warning",
+          message:
+            `loads part \`${part}\`, but ${part}/ is not a part folder ` +
+            `(a top-level folder besides base/ holding prompts/ or agent_files/)`,
+        });
+      }
+      reportFile(`base/agent_files/onboarding.${ext}`, diags, out);
+    }
+
+    const typesPath = join(baseAgent, "item_types.json");
+    if (existsSync(typesPath)) {
+      const diags: Diag[] = [];
+      try {
+        validateItemTypes(readJson(typesPath), diags);
+      } catch (e) {
+        diags.push({ severity: "error", message: `invalid JSON: ${e}` });
+      }
+      reportFile("base/agent_files/item_types.json", diags, out);
+    }
+  }
+
   for (const part of parts) {
     const agentDir = join(root, part, "agent_files");
-    if (!statSync(agentDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    // A part may ship prompts alone. Its agent-files checks are skipped
+    // below, but its prompts are still linted — they used to be skipped
+    // with them.
+    const hasAgentFiles =
+      statSync(agentDir, { throwIfNoEntry: false })?.isDirectory() === true;
 
     // Containers: script files (`.js` verbatim, or `.ts` — TypeScript,
     // typechecked + stripped by the app's embedded compiler) under
@@ -291,7 +347,7 @@ export function lint(rootArg: string): number {
     // XML scripts: parse + semantic validation (port of tag_parser.rs),
     // plus `<clip src>` existence — clips resolve like includes (the
     // script's own directory first, then the agent root).
-    for (const f of walk(agentDir).sort()) {
+    for (const f of (hasAgentFiles ? walk(agentDir) : []).sort()) {
       if (!f.toLowerCase().endsWith(".xml")) continue;
       const diags: Diag[] = [];
       let content = "";
@@ -360,18 +416,27 @@ export function lint(rootArg: string): number {
         // Prompt directives — mirror the app's resolution exactly
         // (src/lib/prompts.ts): `{{embed}}`/`{{{embed}}}` resolve against
         // the prompt store (sibling prompts), `{{include}}` resolves
-        // against agent_data (the sandbox). USER.md is generated by the
-        // app at runtime (onboarding answers), so its absence from the
-        // zip is legitimate.
+        // against agent_data (the sandbox). A target a body generates at
+        // runtime (the setup script's `writePrompt`, a `writeText`) need
+        // not ship — see `generatedPrompts`/`generatedSandbox`; nor must
+        // the conventional USER.md.
+        const relInStore = relative(promptsDir, join(f, "..")).replaceAll("\\", "/");
         for (const m of content.matchAll(/\{{2,3}embed\s+['"]([^'"]+)['"]\s*\}{2,3}/g)) {
           const target = resolve(join(f, ".."), m[1]!);
-          if (!existsSync(target)) {
+          const asShipped = stripDot(
+            relInStore ? `${relInStore}/${m[1]!}` : m[1]!,
+          );
+          if (
+            !existsSync(target) &&
+            !generatedPrompts.has(asShipped) &&
+            !generatedPrompts.has(stripDot(m[1]!))
+          ) {
             diags.push({ severity: "error", message: `embed not found (prompt store): ${m[1]}` });
           }
         }
         for (const m of content.matchAll(/\{\{\s*include\s+['"]([^'"]+)['"]\s*\}\}/g)) {
-          const rel = m[1]!.replace(/^\.\//, "").replace(/^\/+/, "").trim();
-          if (rel === "USER.md" || (onboardingOutput && rel === onboardingOutput)) continue;
+          const rel = stripDot(m[1]!);
+          if (rel === "USER.md" || generatedSandbox.has(rel)) continue;
           if (!existsInAnyPart(rel)) {
             diags.push({
               severity: "error",
