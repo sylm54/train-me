@@ -32,12 +32,12 @@ mod format;
 mod framework_updater;
 mod helper;
 mod inventory;
+mod item_types;
 // The script runtime (boa) — feature bodies as ES modules on per-run
 // worker threads (see src-tauri/src/js/).
 pub mod js;
 mod manifest;
 mod model_downloader;
-mod onboarding;
 mod package_import;
 mod pocket_tts;
 mod package_manifest;
@@ -48,13 +48,14 @@ mod render_notify;
 mod render_service;
 mod schedule;
 mod settings;
+mod setup;
 mod tag_parser;
 mod validators;
 mod visual;
 
 /// Emitted whenever files that feed the system prompt change on disk
-/// (framework install rewriting the prompt store, onboarding answers
-/// rewriting `agent_data/USER.md`). The frontend rebuilds its cached
+/// (a framework install rewriting the prompt store, the onboarding
+/// script editing prompt files). The frontend rebuilds its cached
 /// system prompt — the `{{include}}` snapshot cache would otherwise serve
 /// stale content until an app restart.
 pub(crate) const PROMPT_INPUTS_CHANGED: &str = "prompt-inputs-changed";
@@ -76,7 +77,10 @@ pub(crate) const PROMPT_INPUTS_CHANGED: &str = "prompt-inputs-changed";
 /// `tracks_dir`    = `<app_data>/tracks`
 /// `staging_dir`   = `<app_data>/.tmp/staging` — persistent holding area for
 ///                    a framework extracted but not yet installed (so the
-///                    options step can survive a settings round-trip)
+///                    install step can survive a settings round-trip); once
+///                    installed the package moves to
+///                    `package_import::installed_pkg_dir`, where the
+///                    onboarding script's `tm:setup` reads parts from
 /// `bash`          = bashkit sandbox mounted over `agent_dir`
 /// `audio_base_url` = base URL of the in-process audio server
 ///                    (`http://127.0.0.1:<port>?t=<token>`), used by the
@@ -658,7 +662,7 @@ pub struct ResetReport {
 /// - `prompts/`   — cleared (no defaults re-seeded; re-import a framework)
 /// - `agent_data/` — scripts, conditioning, journal, routines, rules, …
 /// - `activity.db` — the activity log is emptied (autoincrement reset)
-/// - `inventory.db` — items + wishlist rows deleted (autoincrement left as-is)
+/// - `inventory.db` — item rows deleted (autoincrement left as-is)
 /// - `chastity.json` — lock state reset to defaults
 /// - `chats/`      — chat transcripts wiped (see `chats.rs`)
 /// - `tracks/`     — rendered TTS audio removed
@@ -680,15 +684,13 @@ async fn reset_app_data(state: State<'_, AppState>) -> Result<ResetReport, Strin
     //    "no framework" onboarding state.
     wipe_dir_contents(&state.data_dir.join("prompts"))?;
     package_manifest::clear_installed_framework(&state.data_dir);
-    // Resolve the flow before deleting onboarding.json — its include
-    // subfiles (e.g. an `onboarding/` dir) are listed there.
-    if let Some(flow) = onboarding::resolve_flow(&state.data_dir, None).ok().flatten() {
-        for rel in flow.includes {
-            let _ = std::fs::remove_file(state.data_dir.join(rel));
-        }
+    // The installed framework's kept package (the onboarding script's
+    // parts source), and what versions before the onboarding script left
+    // behind (its questionnaire + answers).
+    let _ = std::fs::remove_dir_all(package_import::installed_pkg_dir(&state.data_dir));
+    for legacy in ["onboarding.json", "onboarding_answers.json"] {
+        let _ = std::fs::remove_file(state.data_dir.join(legacy));
     }
-    let _ = std::fs::remove_file(state.data_dir.join("onboarding.json"));
-    let _ = std::fs::remove_file(state.data_dir.join("onboarding_answers.json"));
     report.prompts = true;
 
     // 3. Chastity — reset to the default (unlocked, no countdown) state.
@@ -701,14 +703,8 @@ async fn reset_app_data(state: State<'_, AppState>) -> Result<ResetReport, Strin
     chats::clear_all()?;
     report.chats = true;
 
-    // 4. Inventory — wipe via rusqlite. The DB is at state_dir/inventory.db.
-    {
-        let state_dir = state.state_dir.clone();
-        rusqlite::Connection::open(state_dir.join("inventory.db"))
-            .map_err(|e| e.to_string())?
-            .execute_batch("DELETE FROM items; DELETE FROM wishlist;")
-            .map_err(|e| e.to_string())?;
-    }
+    // 4. Inventory — wipe. The DB is at state_dir/inventory.db.
+    inventory::wipe(&state.state_dir.join("inventory.db"))?;
     report.inventory = true;
 
     // 4b. v2 engine — wipe the economy and schedule ledgers the same way.
@@ -1902,8 +1898,10 @@ pub fn run() {
             // The UI reads/writes it via rusqlite directly.
             //
             // inventory.db lives outside the sandbox (state_dir/) and is
-            // accessed only via rusqlite — the UI commands and the
-            // `inventory` bashkit builtin both use transient connections.
+            // accessed only via rusqlite — the UI commands, the script
+            // runtime's `tm:data.items()` and the `inventory` bashkit
+            // builtin all use transient connections. `ensure_schema` also
+            // migrates a pre-typed-items database in place.
             activity_db::ensure_schema(&agent_dir.join("activity.db"))
                 .expect("failed to init activity.db schema");
             inventory::ensure_schema(&state_dir.join("inventory.db"))
@@ -2054,7 +2052,8 @@ pub fn run() {
             // Onboarding: has a framework been imported?
             framework_installed,
             get_installed_framework,
-            // Framework staging + install (stage → options → install)
+            // Framework staging + install (stage → install → setup script)
+
             package_import::stage_framework_from_file,
             package_import::stage_framework_from_url,
             package_import::get_staged_framework,
@@ -2063,23 +2062,23 @@ pub fn run() {
             // Framework update channel (version check against an index URL)
             check_framework_update,
             fetch_framework_index,
+            // The framework's onboarding script (`onboarding.js`)
+            setup::start_setup_script,
+            setup::setup_script_available,
             // App-data reset (preserves model/ + API keys)
             reset_app_data,
             // Cron computation for routine scheduling
             // Feature-file validation (routines, rules, conditioning, journal, voice)
             validators::validate_data_files,
-            // Inventory (SQLite-backed)
+            // Inventory (typed items, SQLite-backed)
+            inventory::inventory_types,
             inventory::inventory_list_items,
             inventory::inventory_add_item,
             inventory::inventory_update_item,
             inventory::inventory_remove_item,
-            inventory::inventory_list_wishlist,
-            inventory::inventory_add_wishlist_item,
-            inventory::inventory_list_categories,
-            inventory::inventory_update_wishlist_item,
-            inventory::inventory_remove_wishlist_item,
-            inventory::inventory_export_csv,
-            inventory::inventory_import_csv,
+            inventory::inventory_sync_items,
+            inventory::inventory_export_json,
+            inventory::inventory_import_json,
             // Activity (SQLite-backed)
             activity_db::activity_list_entries,
             activity_db::activity_get_entry,
@@ -2163,11 +2162,6 @@ pub fn run() {
             debug_time::debug_time_state,
             debug_time::debug_set_time_offset,
             debug_time::debug_grant_points,
-            onboarding::onboarding_questions,
-            onboarding::onboarding_step,
-            onboarding::save_onboarding_answers,
-            onboarding::onboarding_export_answers,
-            onboarding::onboarding_import_answers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

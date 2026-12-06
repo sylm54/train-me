@@ -10,10 +10,18 @@
 //     import { play } from "tm:audio";
 //     import { readText, writeText } from "tm:fs";
 //     import { open } from "tm:db";
-//     import { vars, runId, points, occurrences, chastity, today } from "tm:data";
+//     import { vars, runId, points, occurrences, chastity, today, items } from "tm:data";
 //     import { wake, decide } from "tm:agent";
+//     import { framework, parts, load, writePrompt } from "tm:setup"; // onboarding script only
 //
 // There is NO ambient `tm` object — everything is an import.
+//
+// The run kinds: a routine/task/program/screen body, and the framework's
+// ONBOARDING SCRIPT (`onboarding.js` at the sandbox root — shipped as
+// `base/agent_files/onboarding.js`, started right after the framework's
+// base is installed and again from Settings). Same grammar as a screen
+// (front matter is `title` only), every module above, and `tm:setup`
+// besides — which no other run may import.
 //
 // Body files may be `.js` or `.ts`. A `.ts` body is TypeScript: it is
 // TYPECHECKED (strict) against this file in the validate_files pass and the
@@ -156,7 +164,34 @@ declare module "tm:ui" {
     | StackProps
     | ProgressProps
     | StatProps
-    | ChartProps;
+    | ChartProps
+    | MultiselectProps
+    | RatingProps
+    | RankingProps
+    | TierGridProps
+    | BoolGridProps
+    | ItemsProps;
+
+  /**
+   * The keys every QUESTION widget shares (`buttons`, `input`, `tierlist`,
+   * `multiselect`, `rating`, `ranking`, `tiergrid`, `boolgrid`, `items`):
+   *
+   *  - `prompt` — the question, above the answer.
+   *  - `hint` — a line under the prompt.
+   *  - `skip` — the label of a Skip button. Pressing it completes the
+   *    widget with `null`, so `await w.done` tells "skipped" from an
+   *    answer (`w.done` resolving `null` otherwise means "removed").
+   *  - `note` — the placeholder of a notes box under the answer. With it
+   *    the done value is `{ answer, note }` instead of the bare answer,
+   *    and a widget that completes on its own (`buttons`, `tierlist`,
+   *    `rating`) grows a Continue button instead.
+   */
+  interface QuestionProps {
+    prompt?: string;
+    hint?: string;
+    skip?: string;
+    note?: string;
+  }
 
   interface TextProps {
     type: "text";
@@ -177,13 +212,12 @@ declare module "tm:ui" {
     // event `change` — checked labels so far.
   }
 
-  interface ButtonsProps {
+  interface ButtonsProps extends QuestionProps {
     type: "buttons";
     /** The choices; `w.done` resolves with the picked label. */
     items: string[];
-    /** Prompt line above the buttons. */
-    prompt?: string;
-    // done: the picked label; event `pick` — the label.
+    // done: the picked label (or `{ answer, note }` with a `note` box);
+    // event `pick` — the label.
   }
 
   interface SliderProps {
@@ -199,7 +233,7 @@ declare module "tm:ui" {
     // event `change` — the current value.
   }
 
-  interface InputProps {
+  interface InputProps extends QuestionProps {
     type: "input";
     /** Submit button text (required). */
     submit: string;
@@ -207,18 +241,131 @@ declare module "tm:ui" {
     placeholder?: string;
     /** Multi-line textarea instead of a one-line field. */
     multiline?: boolean;
-    // done: the submitted string; event `change` — the draft text.
+    // done: the submitted string (or `{ answer, note }` with a `note`
+    // box); event `change` — the draft text. State `{ text }`.
   }
 
-  interface TierlistProps {
+  interface TierlistProps extends QuestionProps {
     type: "tierlist";
     /** ≥ 2 unique tier names (top → bottom). */
     tiers: string[];
     /** ≥ 2 unique items the user drags into tiers. */
     items: string[];
-    prompt?: string;
     // done: the placement — `{ [tier]: string[] }` (non-empty tiers) once
-    // every item is in a tier; event `change` — the placement so far.
+    // every item is in a tier (or `{ answer, note }` with a `note` box);
+    // event `change` — the placement so far. State `{ placement }`.
+  }
+
+  interface MultiselectProps extends QuestionProps {
+    type: "multiselect";
+    /** The options (≥ 1 unique labels). */
+    items: string[];
+    /** How many picks Continue requires; default 0. */
+    min?: number;
+    /** How many picks are allowed; default: every item. */
+    max?: number;
+    /** Preselected items (a subset of `items`, within `min`/`max`). */
+    initial?: string[];
+    /** Default `"Continue"`. */
+    submit?: string;
+    // done: the picked labels in `items` order (≥ min, ≤ max), `null` on
+    // Skip, `{ answer, note }` with a `note` box; event `change` — the
+    // picked labels. State `{ picked }`.
+  }
+
+  interface RatingProps extends QuestionProps {
+    type: "rating";
+    /** The scale's lower end — whole number, default 1. */
+    min?: number;
+    /** The upper end — default 10. At most 50 steps above `min`. */
+    max?: number;
+    /** Words under the ends of the scale. */
+    minLabel?: string;
+    maxLabel?: string;
+    /** Preselected value (between `min` and `max`). */
+    initial?: number;
+    // done: the chosen number — on the pick itself, or on Continue with a
+    // `note` box (`{ answer, note }`); `null` on Skip; event `change` —
+    // the value. State `{ value }` (null until picked).
+  }
+
+  interface RankingProps extends QuestionProps {
+    type: "ranking";
+    /** ≥ 2 unique items to put in order. */
+    items: string[];
+    /** The opening order — the items as given, or a permutation of them. */
+    initial?: string[];
+    /** Default `"Continue"`. */
+    submit?: string;
+    // done: the items in order, best first (or `{ answer, note }` with a
+    // `note` box); event `change` — the order. State `{ order }`.
+  }
+
+  interface TierGridProps extends QuestionProps {
+    type: "tiergrid";
+    /** ≥ 2 unique row tiers. */
+    rows: string[];
+    /** ≥ 2 unique column tiers. */
+    cols: string[];
+    /** ≥ 1 unique item; each goes into exactly one cell. */
+    items: string[];
+    /** What the rows / columns mean (axis captions). */
+    rowLabel?: string;
+    colLabel?: string;
+    // done: the placement — `{ [row]: { [col]: string[] } }` (non-empty
+    // cells and rows only) once every item is placed (or
+    // `{ answer, note }` with a `note` box); event `change` — the
+    // placement so far. State `{ placement }`.
+  }
+
+  interface BoolGridProps extends QuestionProps {
+    type: "boolgrid";
+    /** ≥ 1 row labels. */
+    rows: string[];
+    /** ≥ 1 column labels. */
+    cols: string[];
+    rowLabel?: string;
+    colLabel?: string;
+    /** The boxes that open ticked: `{ [row]: [column labels] }`. */
+    initial?: Record<string, string[]>;
+    /** Default `"Continue"`. */
+    submit?: string;
+    // done: `{ [row]: [ticked columns] }` (non-empty rows only, columns in
+    // `cols` order), `null` on Skip, `{ answer, note }` with a `note`
+    // box; event `change` — the same map. State `{ checked }`.
+  }
+
+  /**
+   * The inventory editor: the user lists what they own, each item typed
+   * by the framework's `item_types.json`. The widget opens on the whole
+   * inventory (stored items, editable) plus the `initial` drafts; the
+   * user adds, edits and removes, then saves.
+   */
+  interface ItemsProps extends QuestionProps {
+    type: "items";
+    /** Items the script hands over, prefilled as UNSAVED drafts (a
+     * backup it just read with `importFile`, a suggestion to confirm). */
+    initial?: {
+      /** Required — non-empty. */
+      name: string;
+      description?: string;
+      /** An item type id; absent = `other`. */
+      type?: string;
+      tags?: string[];
+      meta?: Record<string, import("tm:data").MetaValue>;
+    }[];
+    /** Default true — Save needs no item. `false` requires at least one. */
+    allowEmpty?: boolean;
+    /** Limit the type picker to these item type ids. */
+    types?: string[];
+    /** Accepted as another spelling of `prompt`. */
+    title?: string;
+    /** Default `"Save"`. */
+    submit?: string;
+    // done: the inventory as it stands after saving —
+    // `import("tm:data").Item[]` — or `null` on Skip (nothing written).
+    // Every edit emits `change` and mirrors `{ items, count }` into
+    // `w.state`.
   }
 
   interface TimerProps {
@@ -480,6 +627,30 @@ declare module "tm:fs" {
   export function copy(from: string, to: string): Promise<null>;
   export function exists(path: string): Promise<boolean>;
 
+  /**
+   * Hand a file OUT to the user through the app's dialogs — the same
+   * exchange the Inventory tab's Export / Import use. Needs the app UI
+   * (rejects headless). Desktop: a save dialog prefilled with `name` —
+   * cancelling REJECTS with "export cancelled" (never a silent no-op).
+   * Android: written to `Downloads/train-me/<name>` and offered through
+   * the share sheet; resolves with a warning note, or `null`.
+   */
+  export function exportFile(
+    name: string,
+    contents: string | Uint8Array,
+    opts?: { mime?: string },
+  ): Promise<string | null>;
+
+  /**
+   * Ask the user to pick a file and read it. `opts.filters` shapes the
+   * dialog's type filter. Resolves `null` when the user cancels — not an
+   * error. `text` is the file as UTF-8, or `null` when it is not valid
+   * UTF-8 (`bytes` always has it).
+   */
+  export function importFile(opts?: {
+    filters?: { name: string; extensions: string[] }[];
+  }): Promise<{ name: string; bytes: Uint8Array; text: string | null } | null>;
+
   interface FileEntry {
     /** Sandbox-relative path. */
     path: string;
@@ -585,6 +756,60 @@ declare module "tm:data" {
     goals: Record<string, unknown>[];
     tasks: Record<string, unknown>[];
   }>;
+
+  /**
+   * The user's inventory — every stored item, by id. Read-only here: an
+   * item is added or changed through the `items` widget (the user
+   * confirms every edit) or the Inventory tab.
+   */
+  export function items(): Promise<Item[]>;
+
+  /**
+   * The item types the framework declares in `item_types.json`
+   * (sandbox root), inheritance applied — a child type lists its own
+   * tags and fields plus its parent chain's. The implicit, free-form
+   * `other` type is always present (last).
+   */
+  export function itemTypes(): Promise<ItemType[]>;
+
+  type MetaValue = number | string | boolean;
+
+  interface Item {
+    id: number;
+    name: string;
+    description: string;
+    /** An `ItemType` id; `other` for an untyped item. */
+    type: string;
+    /** The type's tags this item carries (free-form on `other`). */
+    tags: string[];
+    /** One value per metadata field of the type (free-form on `other`). */
+    meta: Record<string, MetaValue>;
+    /** RFC 3339. */
+    created_at: string;
+    updated_at: string;
+  }
+
+  interface ItemType {
+    id: string;
+    name: string;
+    description: string;
+    /** The parent type's id, when it has one. */
+    parent?: string;
+    /** The tags an item of this type can carry. */
+    tags: string[];
+    /** The metadata fields an item of this type fills in, in order. */
+    metadata: {
+      id: string;
+      label: string;
+      type: "number" | "string" | "bool";
+      /** Display unit of a number (`cm`, `min`, …). */
+      unit?: string;
+      required?: boolean;
+      min?: number;
+      max?: number;
+      default?: MetaValue;
+    }[];
+  }
 }
 
 // ── tm:agent — wake + decide ────────────────────────────────────────────────
@@ -626,4 +851,92 @@ declare module "tm:agent" {
     /** `"local"` = deterministic fallback, not a model opinion. */
     source: "model" | "local";
   };
+}
+
+// ── tm:setup — the onboarding script's install access ───────────────────────
+
+/**
+ * Importable by the framework's ONBOARDING SCRIPT ONLY (`onboarding.js`):
+ * in any other run the import is a load error saying so.
+ *
+ * Two halves. **Parts** — `parts()` lists what the framework package
+ * ships beyond `base/`; `load(part, filter?)` merges one into the live
+ * install (`prompts/` → the prompt store, `agent_files/` → the sandbox
+ * root), the filter being a destination-relative glob
+ * (`rules/*.md`, `prompts/main_agent.md`, `hypnos/**`) that narrows the
+ * copy — so one part can be loaded slice by slice without splitting it
+ * into many; `unload` takes a load back out; `loaded()` is the current
+ * selection and opens on what an earlier setup left installed. The
+ * manifest's `preserve` globs are honoured exactly as at install, and
+ * every load/unload is recorded — a framework update re-applies the
+ * loaded parts before this script runs again.
+ *
+ * **Prompt files** — the `*Prompt` functions address the prompt store
+ * (the files the system prompt is composed from), jailed like `tm:fs`.
+ * That is how answers reach the agent: the script writes them into a
+ * prompt file the system prompt includes.
+ */
+declare module "tm:setup" {
+  /** The installed framework's identity (from its manifest). */
+  export const framework: {
+    id: string;
+    name: string;
+    version: string;
+    description: string;
+  };
+
+  /** Every part folder of the installed package, besides `base`. */
+  export function parts(): Promise<string[]>;
+
+  /** The parts currently loaded, in load order (`filter` null = whole). */
+  export function loaded(): Promise<{ part: string; filter: string | null }[]>;
+
+  /**
+   * Merge a part into the live install and record it. Idempotent: a part
+   * already loaded as asked is copied again. A whole-part load supersedes
+   * the part's earlier filtered loads. Rejects for a part the package
+   * does not ship (the error lists the available ones) or a bad filter.
+   */
+  export function load(
+    part: string,
+    filter?: string,
+  ): Promise<{ prompts: number; agentFiles: number; preserved: number }>;
+
+  /**
+   * Take what `load` put down back out: with a `filter`, just that
+   * slice; without, every load of the part. A file another provider still
+   * ships (base, or a part loaded later) is restored from it; a file
+   * nobody else provides is deleted; preserved files are never touched.
+   * Rejects when nothing matching is loaded.
+   */
+  export function unload(
+    part: string,
+    filter?: string,
+  ): Promise<{ prompts: number; agentFiles: number }>;
+
+  /** Prompt-store listing (paths relative to the store root). */
+  export function listPrompts(path?: string): Promise<import("tm:fs").FileEntry[]>;
+
+  export function readPrompt(path: string): Promise<string>;
+
+  /** Write (parents created). */
+  export function writePrompt(path: string, contents: string): Promise<null>;
+
+  /** Append to a prompt file (created when missing). */
+  export function appendPrompt(path: string, contents: string): Promise<null>;
+
+  /**
+   * Replace `oldString` with `newString`. Default: `oldString` must occur
+   * exactly once (an ambiguity rejects); `{ all: true }` replaces every
+   * occurrence.
+   */
+  export function editPrompt(
+    path: string,
+    oldString: string,
+    newString: string,
+    opts?: { all?: boolean },
+  ): Promise<{ path: string; replacements: number; bytes: number }>;
+
+  /** Delete a prompt file (or a folder of them). Errors when missing. */
+  export function removePrompt(path: string): Promise<null>;
 }

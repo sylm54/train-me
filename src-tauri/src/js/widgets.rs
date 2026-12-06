@@ -22,7 +22,8 @@ use serde_json::{Map, Value};
 pub fn registered_widget_types() -> &'static [&'static str] {
     &[
         "text", "checklist", "buttons", "slider", "input", "tierlist", "timer", "media",
-        "beatmeter", "voice", "lock", "stack", "progress", "stat", "chart",
+        "beatmeter", "voice", "lock", "stack", "progress", "stat", "chart", "multiselect",
+        "rating", "ranking", "tiergrid", "boolgrid", "items",
     ]
 }
 
@@ -174,6 +175,7 @@ fn validate_per_type(type_: &str, p: &Map<String, Value>) -> Result<(Map<String,
             let mut out = Map::new();
             out.insert("items".into(), Value::Array(items.iter().cloned().map(Value::String).collect()));
             if let Some(v) = prompt { out.insert("prompt".into(), Value::String(v)); }
+            question_extras(p, &mut out)?;
             let mut state = Map::new();
             state.insert("picked".into(), Value::Null);
             Ok((out, state))
@@ -213,40 +215,31 @@ fn validate_per_type(type_: &str, p: &Map<String, Value>) -> Result<(Map<String,
             let submit = p.get("submit").and_then(Value::as_str).filter(|s| !s.is_empty())
                 .ok_or("props.submit must be a non-empty string (button text)")?.to_string();
             let label = want_string(p, "label")?;
+            let prompt = want_string(p, "prompt")?;
             let placeholder = want_string(p, "placeholder")?;
             let multiline = want_bool(p, "multiline")?.unwrap_or(false);
             let mut out = Map::new();
             out.insert("submit".into(), Value::String(submit));
             out.insert("multiline".into(), Value::Bool(multiline));
             if let Some(v) = label { out.insert("label".into(), Value::String(v)); }
+            // `prompt` is the question shown above the field (the other
+            // question widgets' key); `label` stays as the small caption.
+            if let Some(v) = prompt { out.insert("prompt".into(), Value::String(v)); }
             if let Some(v) = placeholder { out.insert("placeholder".into(), Value::String(v)); }
+            question_extras(p, &mut out)?;
             let mut state = Map::new();
             state.insert("text".into(), Value::String(String::new()));
             Ok((out, state))
         }
         "tierlist" => {
-            let unique_array = |key: &str| -> Result<Vec<String>, String> {
-                let items = match p.get(key) {
-                    Some(Value::Array(items)) => items,
-                    _ => return Err(format!("props.{key} must be an array of at least two non-empty strings")),
-                };
-                if items.len() < 2 || !items.iter().all(|i| i.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)) {
-                    return Err(format!("props.{key} must be an array of at least two non-empty strings"));
-                }
-                let list: Vec<String> = items.iter().map(|i| i.as_str().unwrap().to_string()).collect();
-                let mut seen = std::collections::HashSet::new();
-                if !list.iter().all(|s| seen.insert(s.clone())) {
-                    return Err(format!("props.{key} entries must be unique"));
-                }
-                Ok(list)
-            };
-            let tiers = unique_array("tiers")?;
-            let items = unique_array("items")?;
+            let tiers = unique_labels(p, "tiers", 2)?;
+            let items = unique_labels(p, "items", 2)?;
             let prompt = want_string(p, "prompt")?;
             let mut out = Map::new();
             out.insert("tiers".into(), Value::Array(tiers.into_iter().map(Value::String).collect()));
             out.insert("items".into(), Value::Array(items.into_iter().map(Value::String).collect()));
             if let Some(v) = prompt { out.insert("prompt".into(), Value::String(v)); }
+            question_extras(p, &mut out)?;
             let mut state = Map::new();
             state.insert("placement".into(), Value::Object(Map::new()));
             Ok((out, state))
@@ -529,7 +522,343 @@ fn validate_per_type(type_: &str, p: &Map<String, Value>) -> Result<(Map<String,
             state.insert("data".into(), out.get("data").unwrap().clone());
             Ok((out, state))
         }
+        "multiselect" => {
+            let items = unique_labels(p, "items", 1)?;
+            let min = want_count(p, "min", items.len())?.unwrap_or(0);
+            let max = want_count(p, "max", items.len())?.unwrap_or(items.len());
+            if max < min {
+                return Err(format!("props.max ({max}) must be >= props.min ({min})"));
+            }
+            if min > items.len() {
+                return Err(format!(
+                    "props.min ({min}) is above the number of items ({})",
+                    items.len()
+                ));
+            }
+            let initial = labels_subset(p, "initial", &items)?;
+            if initial.len() < min || initial.len() > max {
+                return Err(format!(
+                    "props.initial selects {} items — it must select between min ({min}) and max ({max})",
+                    initial.len()
+                ));
+            }
+            let mut out = Map::new();
+            out.insert("items".into(), Value::Array(items.iter().cloned().map(Value::String).collect()));
+            out.insert("min".into(), Value::Number((min as u64).into()));
+            out.insert("max".into(), Value::Number((max as u64).into()));
+            out.insert(
+                "initial".into(),
+                Value::Array(initial.iter().cloned().map(Value::String).collect()),
+            );
+            out.insert("submit".into(), Value::String(submit_label(p, "Continue")?));
+            question_extras(p, &mut out)?;
+            let mut state = Map::new();
+            state.insert(
+                "picked".into(),
+                Value::Array(initial.iter().cloned().map(Value::String).collect()),
+            );
+            Ok((out, state))
+        }
+        "rating" => {
+            let min = want_int(p, "min")?.unwrap_or(1.0);
+            let max = want_int(p, "max")?.unwrap_or(10.0);
+            if max <= min {
+                return Err(format!("props.max ({max}) must be above props.min ({min})"));
+            }
+            if max - min > 50.0 {
+                return Err("props.min..props.max may span at most 50 steps".into());
+            }
+            let min_label = want_string(p, "minLabel")?;
+            let max_label = want_string(p, "maxLabel")?;
+            let initial = match want_int(p, "initial")? {
+                None => Value::Null,
+                Some(v) if v >= min && v <= max => json_num(v),
+                Some(v) => {
+                    return Err(format!(
+                        "props.initial ({v}) must be between min ({min}) and max ({max})"
+                    ))
+                }
+            };
+            let mut out = Map::new();
+            out.insert("min".into(), json_num(min));
+            out.insert("max".into(), json_num(max));
+            if let Some(v) = min_label { out.insert("minLabel".into(), Value::String(v)); }
+            if let Some(v) = max_label { out.insert("maxLabel".into(), Value::String(v)); }
+            if !initial.is_null() { out.insert("initial".into(), initial.clone()); }
+            question_extras(p, &mut out)?;
+            let mut state = Map::new();
+            state.insert("value".into(), initial);
+            Ok((out, state))
+        }
+        "ranking" => {
+            let items = unique_labels(p, "items", 2)?;
+            // The order the board opens in: the items as given, or the
+            // permutation `initial` names.
+            let initial = match p.get("initial") {
+                None | Some(Value::Null) => items.clone(),
+                Some(Value::Array(given)) => {
+                    let given: Vec<String> = given
+                        .iter()
+                        .map(|i| i.as_str().unwrap_or_default().to_string())
+                        .collect();
+                    let mut sorted_given = given.clone();
+                    let mut sorted_items = items.clone();
+                    sorted_given.sort();
+                    sorted_items.sort();
+                    if sorted_given != sorted_items {
+                        return Err(
+                            "props.initial must list every item of props.items exactly once".into(),
+                        );
+                    }
+                    given
+                }
+                Some(_) => return Err("props.initial must be an array of the items, best first".into()),
+            };
+            let mut out = Map::new();
+            out.insert("items".into(), Value::Array(items.iter().cloned().map(Value::String).collect()));
+            out.insert("initial".into(), Value::Array(initial.iter().cloned().map(Value::String).collect()));
+            out.insert("submit".into(), Value::String(submit_label(p, "Continue")?));
+            question_extras(p, &mut out)?;
+            let mut state = Map::new();
+            state.insert("order".into(), Value::Array(initial.iter().cloned().map(Value::String).collect()));
+            Ok((out, state))
+        }
+        "tiergrid" => {
+            let rows = unique_labels(p, "rows", 2)?;
+            let cols = unique_labels(p, "cols", 2)?;
+            let items = unique_labels(p, "items", 1)?;
+            let row_label = want_string(p, "rowLabel")?;
+            let col_label = want_string(p, "colLabel")?;
+            let mut out = Map::new();
+            out.insert("rows".into(), Value::Array(rows.into_iter().map(Value::String).collect()));
+            out.insert("cols".into(), Value::Array(cols.into_iter().map(Value::String).collect()));
+            out.insert("items".into(), Value::Array(items.into_iter().map(Value::String).collect()));
+            if let Some(v) = row_label { out.insert("rowLabel".into(), Value::String(v)); }
+            if let Some(v) = col_label { out.insert("colLabel".into(), Value::String(v)); }
+            question_extras(p, &mut out)?;
+            let mut state = Map::new();
+            state.insert("placement".into(), Value::Object(Map::new()));
+            Ok((out, state))
+        }
+        "boolgrid" => {
+            let rows = unique_labels(p, "rows", 1)?;
+            let cols = unique_labels(p, "cols", 1)?;
+            let row_label = want_string(p, "rowLabel")?;
+            let col_label = want_string(p, "colLabel")?;
+            // `initial`: `{ [row]: [col, …] }` — the boxes that open ticked.
+            let mut initial = Map::new();
+            match p.get("initial") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(given)) => {
+                    for (row, ticked) in given {
+                        if !rows.iter().any(|r| r == row) {
+                            return Err(format!(
+                                "props.initial keys must be rows (got \"{row}\")"
+                            ));
+                        }
+                        let Value::Array(ticked) = ticked else {
+                            return Err(format!(
+                                "props.initial.{row} must be an array of column labels"
+                            ));
+                        };
+                        let mut list = Vec::new();
+                        for col in ticked {
+                            match col.as_str().and_then(|c| cols.iter().find(|x| *x == c)) {
+                                Some(c) => list.push(Value::String(c.clone())),
+                                None => {
+                                    return Err(format!(
+                                        "props.initial.{row} names a column that is not in props.cols ({col})"
+                                    ))
+                                }
+                            }
+                        }
+                        initial.insert(row.clone(), Value::Array(list));
+                    }
+                }
+                Some(_) => {
+                    return Err(
+                        "props.initial must be an object { [row]: [column, …] }".into(),
+                    )
+                }
+            }
+            let mut out = Map::new();
+            out.insert("rows".into(), Value::Array(rows.into_iter().map(Value::String).collect()));
+            out.insert("cols".into(), Value::Array(cols.into_iter().map(Value::String).collect()));
+            if let Some(v) = row_label { out.insert("rowLabel".into(), Value::String(v)); }
+            if let Some(v) = col_label { out.insert("colLabel".into(), Value::String(v)); }
+            out.insert("initial".into(), Value::Object(initial.clone()));
+            out.insert("submit".into(), Value::String(submit_label(p, "Continue")?));
+            question_extras(p, &mut out)?;
+            let mut state = Map::new();
+            state.insert("checked".into(), Value::Object(initial));
+            Ok((out, state))
+        }
+        "items" => {
+            // The inventory editor: `initial` prefills unsaved items (an
+            // imported backup, a suggestion). Entries are checked loosely
+            // here — the inventory's own validation runs when they save.
+            let initial = match p.get("initial") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(given)) => {
+                    let mut out = Vec::new();
+                    for (i, entry) in given.iter().enumerate() {
+                        let Some(map) = entry.as_object() else {
+                            return Err(format!("props.initial[{i}] must be an item object"));
+                        };
+                        match map.get("name") {
+                            Some(Value::String(name)) if !name.trim().is_empty() => {}
+                            _ => {
+                                return Err(format!(
+                                    "props.initial[{i}].name must be a non-empty string"
+                                ))
+                            }
+                        }
+                        out.push(Value::Object(map.clone()));
+                    }
+                    out
+                }
+                Some(_) => {
+                    return Err("props.initial must be an array of items ({ name, … })".into())
+                }
+            };
+            let allow_empty = want_bool(p, "allowEmpty")?.unwrap_or(true);
+            // `types` narrows the type picker to these ids.
+            let types = string_array(p, "types", 1)?;
+            let prompt = want_string(p, "prompt")?;
+            let title = want_string(p, "title")?;
+            let mut out = Map::new();
+            out.insert("initial".into(), Value::Array(initial));
+            out.insert("allowEmpty".into(), Value::Bool(allow_empty));
+            if let Some(t) = types {
+                out.insert("types".into(), Value::Array(t.into_iter().map(Value::String).collect()));
+            }
+            // `prompt` is the question widgets' key; `title` is accepted
+            // as the same thing (an editor reads like a panel).
+            if let Some(v) = prompt.or(title) { out.insert("prompt".into(), Value::String(v)); }
+            out.insert("submit".into(), Value::String(submit_label(p, "Save")?));
+            if let Some(v) = want_string(p, "hint")? {
+                if !v.trim().is_empty() { out.insert("hint".into(), Value::String(v)); }
+            }
+            if let Some(v) = want_string(p, "skip")? {
+                if !v.trim().is_empty() { out.insert("skip".into(), Value::String(v)); }
+            }
+            let mut state = Map::new();
+            // The component loads the inventory and takes it from here.
+            state.insert("items".into(), Value::Array(Vec::new()));
+            state.insert("count".into(), Value::Number(0.into()));
+            Ok((out, state))
+        }
         other => Err(format!("unknown widget type \"{other}\"")),
+    }
+}
+
+// ── Question widgets ─────────────────────────────────────────────────────────
+//
+// `buttons`, `input`, `tierlist`, `multiselect`, `rating`, `ranking`,
+// `tiergrid` and `boolgrid` are how a script asks. They share three
+// optional keys:
+//
+// - `hint` — a line under the prompt.
+// - `skip` — the label of a Skip button; pressing it completes the widget
+//   with `null`, so `await w.done` distinguishes "skipped" from an answer.
+// - `note` — the placeholder of a notes box under the answer. When set,
+//   the done value is `{ answer, note }` instead of the bare answer, and a
+//   widget that would otherwise complete on its own (`buttons`, `tierlist`,
+//   `rating`) grows a Continue button.
+
+fn question_extras(p: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
+    for key in ["hint", "skip", "note"] {
+        if let Some(v) = want_string(p, key)? {
+            if !v.trim().is_empty() {
+                out.insert(key.into(), Value::String(v));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The submit button's text: `props.submit`, or the widget's default.
+fn submit_label(p: &Map<String, Value>, default: &str) -> Result<String, String> {
+    Ok(want_string(p, "submit")?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default.to_string()))
+}
+
+/// A list of labels: at least `min`, every one a non-empty string, no
+/// duplicates — rows, columns, items and tiers are all addressed by label.
+fn unique_labels(p: &Map<String, Value>, key: &str, min: usize) -> Result<Vec<String>, String> {
+    let what = match min {
+        0 | 1 => format!("props.{key} must be a non-empty array of non-empty strings"),
+        n => format!("props.{key} must be an array of at least {n} non-empty strings"),
+    };
+    let Some(Value::Array(items)) = p.get(key) else {
+        return Err(what);
+    };
+    if items.len() < min {
+        return Err(what);
+    }
+    let mut list = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_str().map(str::trim) {
+            Some(s) if !s.is_empty() => list.push(s.to_string()),
+            _ => return Err(what),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !list.iter().all(|s| seen.insert(s.clone())) {
+        return Err(format!("props.{key} entries must be unique"));
+    }
+    Ok(list)
+}
+
+/// A whole-number prop (`min`, `max`, `initial`).
+fn want_int(p: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match want_finite_f64(p, key)? {
+        None => Ok(None),
+        Some(v) if v.fract() == 0.0 => Ok(Some(v)),
+        Some(_) => Err(format!("props.{key} must be a whole number")),
+    }
+}
+
+/// A non-negative whole-number prop, at most `ceiling`.
+fn want_count(
+    p: &Map<String, Value>,
+    key: &str,
+    ceiling: usize,
+) -> Result<Option<usize>, String> {
+    match want_int(p, key)? {
+        None => Ok(None),
+        Some(v) if v >= 0.0 && v <= ceiling as f64 => Ok(Some(v as usize)),
+        Some(v) => Err(format!(
+            "props.{key} ({v}) must be a whole number between 0 and {ceiling}"
+        )),
+    }
+}
+
+/// An optional array whose entries must all come from `of` (a preselected
+/// subset). Absent → empty.
+fn labels_subset(p: &Map<String, Value>, key: &str, of: &[String]) -> Result<Vec<String>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(given)) => {
+            let mut out = Vec::new();
+            for entry in given {
+                match entry.as_str().and_then(|s| of.iter().find(|x| *x == s)) {
+                    Some(s) => {
+                        if !out.contains(s) {
+                            out.push(s.clone());
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "props.{key} names \"{entry}\" — it must be an array of props.items entries"
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("props.{key} must be an array of strings")),
     }
 }
 
@@ -1004,6 +1333,165 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.props.get("sync"), Some(&json!("3")));
+    }
+
+    #[test]
+    fn question_widgets_validate() {
+        // multiselect: items, min/max, preselected initial (a subset).
+        let v = validate_widget_props("show", "m", &json!({
+            "type": "multiselect", "items": ["a", "b", "c"], "min": 1, "max": 2,
+            "initial": ["c", "a"], "prompt": "Pick", "hint": "h", "skip": "Skip", "note": "why?",
+        }))
+        .unwrap();
+        assert_eq!(v.props.get("items"), Some(&json!(["a", "b", "c"])));
+        assert_eq!((v.props.get("min"), v.props.get("max")), (Some(&json!(1)), Some(&json!(2))));
+        assert_eq!(v.props.get("initial"), Some(&json!(["c", "a"])));
+        assert_eq!(v.props.get("submit"), Some(&json!("Continue")));
+        assert_eq!(v.props.get("note"), Some(&json!("why?")));
+        assert_eq!(v.initial_state.get("picked"), Some(&json!(["c", "a"])));
+        // Defaults: min 0, max every item, Continue.
+        let v = validate_widget_props("show", "m", &json!({"type": "multiselect", "items": ["a"]})).unwrap();
+        assert_eq!((v.props.get("min"), v.props.get("max")), (Some(&json!(0)), Some(&json!(1))));
+        assert!(v.props.get("skip").is_none());
+        for bad in [
+            json!({"type": "multiselect", "items": ["a", "a"]}),
+            json!({"type": "multiselect", "items": ["a", " "]}),
+            json!({"type": "multiselect", "items": []}),
+            json!({"type": "multiselect", "items": ["a"], "min": 2}),
+            json!({"type": "multiselect", "items": ["a", "b", "c"], "min": 2, "max": 1}),
+            json!({"type": "multiselect", "items": ["a"], "max": 2}),
+            json!({"type": "multiselect", "items": ["a"], "max": 1.5}),
+            json!({"type": "multiselect", "items": ["a"], "initial": ["z"]}),
+            json!({"type": "multiselect", "items": ["a", "b"], "min": 1, "initial": []}),
+            json!({"type": "multiselect", "items": ["a", "b"], "max": 1, "initial": ["a", "b"]}),
+        ] {
+            assert!(validate_widget_props("show", "m", &bad).is_err(), "{bad}");
+        }
+
+        // rating: 1..10 by default, integer ends, an in-range initial.
+        let v = validate_widget_props(
+            "show", "r",
+            &json!({"type": "rating", "prompt": "How intense?", "minLabel": "mild", "maxLabel": "brutal", "initial": 7}),
+        )
+        .unwrap();
+        assert_eq!((v.props.get("min"), v.props.get("max")), (Some(&json!(1.0)), Some(&json!(10.0))));
+        assert_eq!(v.props.get("minLabel"), Some(&json!("mild")));
+        assert_eq!(v.initial_state.get("value"), Some(&json!(7.0)));
+        let v = validate_widget_props("show", "r", &json!({"type": "rating", "min": 0, "max": 5})).unwrap();
+        assert_eq!(v.initial_state.get("value"), Some(&json!(null)));
+        for bad in [
+            json!({"type": "rating", "min": 5, "max": 5}),
+            json!({"type": "rating", "initial": 11}),
+            json!({"type": "rating", "max": 7.5}),
+            json!({"type": "rating", "min": 0, "max": 100}),
+        ] {
+            assert!(validate_widget_props("show", "r", &bad).is_err(), "{bad}");
+        }
+
+        // ranking: at least two items; the opening order is the items or a
+        // permutation of them.
+        let v = validate_widget_props(
+            "show", "k",
+            &json!({"type": "ranking", "items": ["x", "y", "z"], "initial": ["z", "x", "y"]}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("submit"), Some(&json!("Continue")));
+        assert_eq!(v.initial_state.get("order"), Some(&json!(["z", "x", "y"])));
+        let v = validate_widget_props("show", "k", &json!({"type": "ranking", "items": ["x", "y"]})).unwrap();
+        assert_eq!(v.initial_state.get("order"), Some(&json!(["x", "y"])));
+        for bad in [
+            json!({"type": "ranking", "items": ["x"]}),
+            json!({"type": "ranking", "items": ["x", "x"]}),
+            json!({"type": "ranking", "items": ["x", "y"], "initial": ["x"]}),
+            json!({"type": "ranking", "items": ["x", "y"], "initial": ["x", "z"]}),
+            json!({"type": "ranking", "items": ["x", "y"], "initial": "x"}),
+        ] {
+            assert!(validate_widget_props("show", "k", &bad).is_err(), "{bad}");
+        }
+
+        // tiergrid: rows x columns, the items to place in exactly one cell.
+        let v = validate_widget_props(
+            "show", "g",
+            &json!({"type": "tiergrid", "rows": ["love", "like"], "cols": ["own", "want"], "items": ["a"],
+                    "rowLabel": "Feeling", "colLabel": "Status"}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("rowLabel"), Some(&json!("Feeling")));
+        assert_eq!(v.props.get("colLabel"), Some(&json!("Status")));
+        assert_eq!(v.initial_state.get("placement"), Some(&json!({})));
+        for bad in [
+            json!({"type": "tiergrid", "rows": ["a"], "cols": ["x", "y"], "items": ["i"]}),
+            json!({"type": "tiergrid", "rows": ["a", "b"], "cols": ["x"], "items": ["i"]}),
+            json!({"type": "tiergrid", "rows": ["a", "b"], "cols": ["x", "y"], "items": []}),
+            json!({"type": "tiergrid", "rows": ["a", "a"], "cols": ["x", "y"], "items": ["i"]}),
+        ] {
+            assert!(validate_widget_props("show", "g", &bad).is_err(), "{bad}");
+        }
+
+        // boolgrid: tick boxes; `initial` names ticked columns per row.
+        let v = validate_widget_props(
+            "show", "b",
+            &json!({"type": "boolgrid", "rows": ["mon", "tue"], "cols": ["done"], "initial": {"mon": ["done"]}}),
+        )
+        .unwrap();
+        assert_eq!(v.initial_state.get("checked"), Some(&json!({"mon": ["done"]})));
+        assert_eq!(v.props.get("submit"), Some(&json!("Continue")));
+        let v = validate_widget_props("show", "b", &json!({"type": "boolgrid", "rows": ["a"], "cols": ["x"], "submit": "Save days"})).unwrap();
+        assert_eq!(v.props.get("submit"), Some(&json!("Save days")));
+        for bad in [
+            json!({"type": "boolgrid", "rows": [], "cols": ["x"]}),
+            json!({"type": "boolgrid", "rows": ["a"], "cols": []}),
+            json!({"type": "boolgrid", "rows": ["a"], "cols": ["x"], "initial": {"nope": ["x"]}}),
+            json!({"type": "boolgrid", "rows": ["a"], "cols": ["x"], "initial": {"a": ["z"]}}),
+            json!({"type": "boolgrid", "rows": ["a"], "cols": ["x"], "initial": {"a": "x"}}),
+            json!({"type": "boolgrid", "rows": ["a"], "cols": ["x"], "initial": []}),
+        ] {
+            assert!(validate_widget_props("show", "b", &bad).is_err(), "{bad}");
+        }
+
+        // items: the inventory editor; `initial` entries need a name.
+        let v = validate_widget_props(
+            "show", "i",
+            &json!({"type": "items", "title": "Your toys", "initial": [{"name": "Rope"}], "allowEmpty": false, "types": ["toy"]}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("submit"), Some(&json!("Save")));
+        assert_eq!(v.props.get("prompt"), Some(&json!("Your toys")));
+        assert_eq!(v.props.get("allowEmpty"), Some(&json!(false)));
+        assert_eq!(v.props.get("types"), Some(&json!(["toy"])));
+        assert_eq!(v.initial_state.get("count"), Some(&json!(0)));
+        let v = validate_widget_props("show", "i", &json!({"type": "items"})).unwrap();
+        assert_eq!(v.props.get("allowEmpty"), Some(&json!(true)));
+        assert!(v.props.get("prompt").is_none());
+        for bad in [
+            json!({"type": "items", "initial": [{"description": "no name"}]}),
+            json!({"type": "items", "initial": ["Rope"]}),
+            json!({"type": "items", "types": []}),
+        ] {
+            assert!(validate_widget_props("show", "i", &bad).is_err(), "{bad}");
+        }
+
+        // The shared question keys on the widgets that already existed.
+        let v = validate_widget_props(
+            "show", "q",
+            &json!({"type": "buttons", "items": ["a"], "prompt": "p", "skip": "Later"}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("skip"), Some(&json!("Later")));
+        let v = validate_widget_props(
+            "show", "q",
+            &json!({"type": "input", "submit": "ok", "prompt": "p", "note": "anything to add?"}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("prompt"), Some(&json!("p")));
+        assert_eq!(v.props.get("note"), Some(&json!("anything to add?")));
+        let v = validate_widget_props(
+            "show", "q",
+            &json!({"type": "tierlist", "tiers": ["a", "b"], "items": ["x", "y"], "hint": "h"}),
+        )
+        .unwrap();
+        assert_eq!(v.props.get("hint"), Some(&json!("h")));
+        assert!(validate_widget_props("show", "q", &json!({"type": "buttons", "items": ["a"], "skip": true})).is_err());
     }
 
     #[test]

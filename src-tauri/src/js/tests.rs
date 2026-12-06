@@ -54,6 +54,7 @@ fn spec(run_id: &str, body: &str, _data_dir: &PathBuf, body_first_line: usize) -
             .collect(),
         mode: RunMode::Headless,
         body_first_line,
+        setup: None,
     }
 }
 
@@ -103,6 +104,7 @@ fn spec_ts(run_id: &str, body: &str, body_first_line: usize) -> StartSpec {
         vars: [("streak".to_string(), json!(3))].into_iter().collect(),
         mode: RunMode::Headless,
         body_first_line,
+        setup: None,
     }
 }
 
@@ -219,6 +221,115 @@ fn unknown_tm_module_is_a_load_error() {
         }
         other => panic!("expected failure, got {other:?}"),
     }
+}
+
+// ── tm:setup / tm:data — who may import what, and what crosses ──────────────
+
+#[test]
+fn tm_setup_is_onboarding_only() {
+    // In any other run kind the import itself is a load error naming the
+    // onboarding script as the one place `tm:setup` resolves.
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let body = "import { load } from \"tm:setup\";\n";
+    let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:nosetup:1", body);
+    match info.outcome {
+        super::SettleOutcome::Failure(reason) => {
+            assert!(reason.contains("tm:setup is only available"), "{reason}");
+        }
+        other => panic!("expected a load error, got {other:?}"),
+    }
+}
+
+#[test]
+fn data_items_and_item_types() {
+    let (tmp, _agent, state, _clock) = env(&[(
+        "item_types.json",
+        r#"{ "types": [
+            { "id": "toy", "name": "Toy", "tags": ["quiet"],
+              "metadata": [{ "id": "size", "type": "number", "unit": "cm" }] },
+            { "id": "plug", "parent": "toy", "tags": ["insertable"] } ] }"#,
+    )]);
+    // One stored item, written the way the UI commands write it
+    // (schema first, then a row).
+    let db = state.join("inventory.db");
+    crate::inventory::ensure_schema(&db).expect("inventory schema");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO items (name, description, type, tags, meta, created_at, updated_at) \
+             VALUES ('Rope', 'Ten meters', 'other', '[\"rope\"]', '{\"length\": 10}', 't', 't')",
+            [],
+        )
+        .unwrap();
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let body = r#"
+import { items, itemTypes } from "tm:data";
+const items_ = await items();
+if (items_.length !== 1) throw new Error("items: " + JSON.stringify(items_));
+const it = items_[0];
+if (it.id !== 1 || it.name !== "Rope" || it.description !== "Ten meters" || it.type !== "other"
+    || it.tags.join() !== "rope" || it.meta.length !== 10
+    || it.created_at !== "t" || it.updated_at !== "t") {
+  throw new Error("item: " + JSON.stringify(it));
+}
+const types = await itemTypes();
+// Declared order, the implicit `other` last.
+if (types.map((t) => t.id).join() !== "toy,plug,other") throw new Error("types: " + JSON.stringify(types));
+// A child lists its own tags first, then its parent's, and inherits the
+// parent's fields.
+const plug = types[1];
+if (plug.name !== "plug" || plug.parent !== "toy") throw new Error("plug: " + JSON.stringify(plug));
+if (plug.tags.join() !== "insertable,quiet") throw new Error("plug tags: " + JSON.stringify(plug.tags));
+const size = plug.metadata[0];
+if (plug.metadata.length !== 1 || size.id !== "size" || size.label !== "size"
+    || size.type !== "number" || size.unit !== "cm" || size.required !== false) {
+  throw new Error("plug fields: " + JSON.stringify(plug.metadata));
+}
+if (types[0].name !== "Toy") throw new Error("the declared name is kept: " + JSON.stringify(types[0]));
+if (types[2].tags.length !== 0 || types[2].metadata.length !== 0) {
+  throw new Error("`other` declares nothing: " + JSON.stringify(types[2]));
+}
+"#;
+    let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:items:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn data_items_on_a_fresh_profile_is_empty() {
+    // No inventory DB was ever created for this profile: the read
+    // bootstraps the schema instead of failing.
+    let (tmp, _agent, _state, _clock) = env(&[]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let body = r#"
+import { items } from "tm:data";
+if ((await items()).length !== 0) throw new Error("a fresh profile has no items");
+"#;
+    let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:items:0", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
+}
+
+#[test]
+fn fs_list_entries_have_the_documented_shape() {
+    let (tmp, _agent, _state, _clock) = env(&[("notes/a.txt", "hi")]);
+    let rt = Runtime::new_headless(tmp.path().to_path_buf());
+    let body = r#"
+import { list } from "tm:fs";
+// The run's own container file sits at the root too — find the folder.
+const dir = (await list()).find((e) => e.path === "notes");
+if (!dir || dir.kind !== "dir" || dir.bytes !== 0 || dir.modified === null) {
+  throw new Error("dir entry: " + JSON.stringify(dir));
+}
+const [file] = await list("notes");
+if (file.path !== "notes/a.txt" || file.kind !== "file" || file.bytes !== 2 || file.modified === null) {
+  throw new Error("file entry: " + JSON.stringify(file));
+}
+let refused = false;
+try { await list("nope"); } catch (e) { refused = String(e?.message ?? e).includes("no such directory"); }
+if (!refused) throw new Error("listing a missing directory must reject");
+"#;
+    let info = run_to_settle(&rt, &tmp.path().to_path_buf(), "routine:fslist:1", body);
+    assert_eq!(info.outcome, super::SettleOutcome::Success, "{info:?}");
 }
 
 // ── TypeScript bodies (.ts): check + emit-strip, boa runs the emit ─────────
@@ -986,7 +1097,14 @@ fn example_bodies_parse_as_modules() {
     // The shipped examples are the authoring standard: their bodies must
     // parse as ES modules exactly as the runtime parses them.
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    for name in ["routine.js", "routine-tease.js", "task.js", "program.js", "screen.js"] {
+    for name in [
+        "routine.js",
+        "routine-tease.js",
+        "task.js",
+        "program.js",
+        "screen.js",
+        "onboarding.js",
+    ] {
         let content =
             std::fs::read_to_string(manifest_dir.join("../examples").join(name))
                 .unwrap_or_else(|e| panic!("read examples/{name}: {e}"));
@@ -1625,6 +1743,7 @@ fn program_settles_log_only_with_no_occurrence() {
             vars: Default::default(),
             mode: RunMode::Headless,
             body_first_line: 4,
+            setup: None,
         })
         .expect("start");
     let info = handle.join().expect("settled");
@@ -1663,6 +1782,7 @@ fn program_settles_log_only_with_no_occurrence() {
             vars: Default::default(),
             mode: RunMode::Headless,
             body_first_line: 4,
+            setup: None,
         })
         .expect("start");
     let info = handle.join().expect("settled");
@@ -1751,6 +1871,7 @@ fn screen_spec(run_id: &str, body: &str, _data_dir: &PathBuf) -> StartSpec {
         vars: Default::default(),
         mode: RunMode::Headless,
         body_first_line: 4,
+        setup: None,
     }
 }
 

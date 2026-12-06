@@ -936,6 +936,44 @@ fn validate_screen(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileR
     vec![report]
 }
 
+/// `onboarding.js|.ts` at the sandbox root — the framework's setup
+/// script. Same grammar + body checks as a screen (`parse_onboarding`);
+/// the one file that may import `tm:setup`. No action refs.
+fn validate_onboarding(rel_path: &str, content: &str, agent_dir: &Path) -> Vec<FileReport> {
+    let mut report = FileReport::new(rel_path);
+    if !is_body_file(rel_path) {
+        report.push(err("the onboarding script must use the .js or .ts extension"));
+        return vec![report];
+    }
+
+    let (parsed, diags) = crate::format::parse_onboarding(content);
+    for d in diags {
+        report.push(diag_problem(d));
+    }
+
+    check_body(rel_path, content, agent_dir, &mut report);
+
+    if parsed.is_none() {
+        report.push(err(
+            "the onboarding script could not be parsed — fix the errors above",
+        ));
+    }
+
+    vec![report]
+}
+
+/// `item_types.json` at the sandbox root — the typed inventory vocabulary
+/// (`item_types.rs`). The loader is tolerant so a broken file never takes
+/// the inventory down; this is where its author sees every problem, as
+/// an error.
+fn validate_item_types(rel_path: &str, content: &str) -> Vec<FileReport> {
+    let mut report = FileReport::new(rel_path);
+    for problem in crate::item_types::TypesDoc::parse(content).problems {
+        report.push(err(problem));
+    }
+    vec![report]
+}
+
 /// Dispatch a container body to its checker: `.ts` bodies typecheck
 /// through the embedded tsr compiler ([`check_ts_body`]), `.js` bodies
 /// boa-parse ([`check_js_syntax`]). No-op when the file has no
@@ -1235,6 +1273,27 @@ fn validate_data_files_inner(path: Option<String>, state: &AppState) -> Validate
         }
         let content = std::fs::read_to_string(&full).unwrap_or_default();
         for r in validate_screen(&rel, &content, &agent_dir) {
+            collect(&mut files, &mut errors, &mut warnings, r);
+        }
+    }
+
+    // onboarding.js|ts at the sandbox root — the framework's setup script
+    // (front-matter grammar + JS syntax / TS typecheck; no action refs).
+    for name in ["onboarding.js", "onboarding.ts"] {
+        let full = agent_dir.join(name);
+        if !full.is_file() || !in_scope_of(name) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&full).unwrap_or_default();
+        for r in validate_onboarding(name, &content, &agent_dir) {
+            collect(&mut files, &mut errors, &mut warnings, r);
+        }
+    }
+
+    // item_types.json at the sandbox root — the typed inventory vocabulary.
+    if agent_dir.join("item_types.json").is_file() && in_scope_of("item_types.json") {
+        let content = std::fs::read_to_string(agent_dir.join("item_types.json")).unwrap_or_default();
+        for r in validate_item_types("item_types.json", &content) {
             collect(&mut files, &mut errors, &mut warnings, r);
         }
     }
@@ -1735,6 +1794,98 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_script_and_item_types() {
+        let content = "/*---\ntitle: Setup\n---*/\n\
+                       import { load } from \"tm:setup\";\n\
+                       await load(\"rules\");\n";
+        let reports = validate_onboarding("onboarding.js", content, Path::new(""));
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+
+        // The routine grammar on the setup script is an error, and a JS
+        // syntax error lands on the file-absolute line.
+        let content = "/*---\ntitle: Setup\nschedule: daily\n---*/\nconst a = ;\n";
+        let reports = validate_onboarding("onboarding.js", content, Path::new(""));
+        let msgs: Vec<&str> = reports[0]
+            .problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect();
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("`schedule` does not exist on onboarding scripts")),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("invalid JavaScript at line 5")),
+            "{msgs:?}"
+        );
+
+        let ok = r#"{ "types": [ { "id": "toy", "tags": ["device"] } ] }"#;
+        assert_eq!(validate_item_types("item_types.json", ok)[0].status, "ok");
+        let reports =
+            validate_item_types("item_types.json", r#"{ "types": [ { "id": "other" } ] }"#);
+        assert_eq!(reports[0].status, "error");
+        assert!(reports[0].problems[0].message.contains("`other` is implicit"));
+    }
+
+    #[test]
+    fn typescript_onboarding_script_typechecks_against_the_contract() {
+        // `tm:setup`, `tm:data`'s inventory reads, `tm:fs`'s file exchange
+        // and the question widgets' props are typed in tm.d.ts: a correct
+        // `.ts` setup script checks clean …
+        let content = r#"/*---
+title: Setup
+---*/
+import { show } from "tm:ui";
+import type { WidgetProps } from "tm:ui";
+import { framework, parts, load, editPrompt } from "tm:setup";
+import { items, itemTypes } from "tm:data";
+import { importFile } from "tm:fs";
+
+const names: string[] = await parts();
+if (framework.id === "") throw new Error("no framework");
+const pick = await show("parts", { type: "multiselect", items: names, min: 1, note: "Why?" });
+const chosen = await pick.done;
+if (chosen !== null) await load("journal", "rules/*.md");
+const gear: WidgetProps = {
+  type: "items",
+  initial: [{ name: "Rope", type: "toy", tags: ["rope"], meta: { length: 10 } }],
+  allowEmpty: false,
+  types: ["toy"],
+};
+const file = await importFile({ filters: [{ name: "Backup", extensions: ["json"] }] });
+if (file?.text !== undefined && file.text !== null) await editPrompt("profile.md", "__X__", file.text);
+const inventory: import("tm:data").Item[] = await items();
+const types: import("tm:data").ItemType[] = await itemTypes();
+const n: number = types[0]?.metadata[0]?.min ?? inventory.length;
+await show("rate", { type: "rating", min: 1, max: n });
+await show("grid", { type: "tiergrid", rows: ["a", "b"], cols: ["x", "y"], items: names });
+await show("ticks", { type: "boolgrid", rows: ["a"], cols: ["x"], initial: { a: ["x"] } });
+"#;
+        let reports = validate_onboarding("onboarding.ts", content, Path::new(""));
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+
+        // … and a prop the widget does not have is a type error at the
+        // author's line (the `show` call is file line 5), not a rejected
+        // `show` at run time.
+        let bad = "/*---\ntitle: Setup\n---*/\n\
+                   import { show } from \"tm:ui\";\n\
+                   await show(\"x\", { type: \"rating\", items: [\"a\"] });\n";
+        let reports = validate_onboarding("onboarding.ts", bad, Path::new(""));
+        assert!(
+            reports[0]
+                .problems
+                .iter()
+                .any(|p| p.severity == "error"
+                    && p.message.contains("line 5")
+                    && p.message.contains("'items' does not exist in type 'RatingProps'")),
+            "{:?}",
+            reports[0].problems
+        );
+        assert_eq!(reports[0].status, "error");
+    }
+
+    #[test]
     fn v3_screen_grammar_and_js_syntax() {
         // Happy path: title-only front matter + a valid module body.
         let content = "/*---\ntitle: Dashboard\n---*/\nwhile (true) { await wait(60); }\n";
@@ -2043,6 +2194,14 @@ mod tests {
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
         let store = include_str!("../../examples/store.json");
         let reports = validate_store_entry("examples/store.json", store, dir.path());
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+        // The onboarding script example lints clean as a setup script
+        // (front matter + module syntax), and the item types parse.
+        let onboarding = include_str!("../../examples/onboarding.js");
+        let reports = validate_onboarding("examples/onboarding.js", onboarding, dir.path());
+        assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
+        let types = include_str!("../../examples/item_types.json");
+        let reports = validate_item_types("examples/item_types.json", types);
         assert_eq!(reports[0].status, "ok", "{:?}", reports[0].problems);
 
         // The two TTS scripts lint clean too (parse + semantics + includes).

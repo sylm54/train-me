@@ -181,6 +181,9 @@ fn run_worker_inner(spec: WorkerSpec) -> Result<SettleInfo, String> {
         core.clone(),
         spec.vars.clone(),
         spec.run_id.clone(),
+        // `tm:setup` exists for onboarding runs only — presence of the
+        // setup backing is what makes the specifier resolvable.
+        spec.shared.setup.is_some(),
     ));
 
     let mut ctx = ContextBuilder::new()
@@ -401,6 +404,24 @@ fn engine_settle(spec: &WorkerSpec, outcome: SettleOutcome) -> SettleInfo {
         // times a day; nothing they do engine-side is ever recorded
         // unless the body itself logs (its own `log()` calls).
         RunKind::Screen => SettleInfo { outcome, lines: Vec::new(), balance: None },
+        // The onboarding script has no occurrence and no actions either —
+        // only an activity line says how the setup went (its own `load`s
+        // and `log()` calls land beside it).
+        RunKind::Onboarding => {
+            let no_record = SettleInfo { outcome: outcome.clone(), lines: Vec::new(), balance: None };
+            match &outcome {
+                SettleOutcome::Success => {
+                    schedule::log_activity(&spec.shared.agent_dir, "onboarding", "done", &spec.title);
+                    no_record
+                }
+                SettleOutcome::Failure(reason) => {
+                    schedule::log_activity(&spec.shared.agent_dir, "onboarding", "fail", reason);
+                    no_record
+                }
+                // Abandoned (the user backed out of the wizard): nothing.
+                SettleOutcome::Abandoned => no_record,
+            }
+        }
         RunKind::Routine | RunKind::Task => match &outcome {
             SettleOutcome::Success => match schedule::finish_run_inner(
                 &spec.shared.agent_dir,
@@ -597,6 +618,15 @@ fn op_value_to_js(ctx: &mut Context, value: OpValue) -> JsValue {
     match value {
         OpValue::Json(v) => JsValue::from_json(&v, ctx).unwrap_or(JsValue::null()),
         OpValue::Bytes(bytes) => bytes_to_uint8array(ctx, bytes),
+        // The JSON half builds the object; the byte block lands on it as
+        // the `bytes` property (never stringified through JSON).
+        OpValue::JsonWithBytes(v, bytes) => {
+            let js = JsValue::from_json(&v, ctx).unwrap_or(JsValue::null());
+            if let Some(obj) = js.as_object() {
+                let _ = obj.set(JsString::from("bytes"), bytes_to_uint8array(ctx, bytes), false, ctx);
+            }
+            js
+        }
     }
 }
 

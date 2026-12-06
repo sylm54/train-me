@@ -1374,28 +1374,35 @@ pub struct Screen {
     pub body: String,
 }
 
-/// Parse a `screens/<name>.js` screen: comment front-matter (same block
-/// grammar as routines/tasks/programs) plus the verbatim JS module body.
-/// A screen is a stay-mounted run context — it renders fresh on open,
-/// never resolves, and is torn down on navigation. Its grammar is
-/// `title` and NOTHING else: no occurrence, no timeframe, no
-/// success/failure actions, no scheduling — any other key is an ERROR
-/// (stricter than programs, which only warn on non-scheduling keys,
-/// because a screen has no second meaning for any of them).
-pub fn parse_screen(content: &str) -> (Option<Screen>, Vec<Diag>) {
+/// The `title`-and-nothing-else grammar screens and the onboarding
+/// script share: comment front-matter (same block grammar as
+/// routines/tasks/programs) plus the verbatim JS module body. `what` names
+/// the file kind in messages ("screen"), `plural` its kind in the "does
+/// not exist on …" errors ("screens"), and `role` completes that sentence
+/// with why the key has no meaning here. The scheduling/action grammar
+/// speaking on any key is an ERROR (stricter than programs, which only
+/// warn on non-scheduling keys — neither of these files has a second
+/// meaning for any of them): the usual suspects are named explicitly for
+/// the sharpest message, every other key is rejected the same way.
+fn parse_title_only(
+    content: &str,
+    what: &str,
+    plural: &str,
+    role: &str,
+) -> (Option<(String, String)>, Vec<Diag>) {
     let mut diags = Vec::new();
     let (fm, body) = match split_js_frontmatter(content) {
         JsFrontmatter::Missing => {
             diags.push(error_at(
                 None,
-                "screen has no front-matter — the first line must be exactly `/*---`",
+                format!("{what} has no front-matter — the first line must be exactly `/*---`"),
             ));
             return (None, diags);
         }
         JsFrontmatter::Unterminated => {
             diags.push(error_at(
                 None,
-                "screen front-matter is never closed — add a line that is exactly `---*/`",
+                format!("{what} front-matter is never closed — add a line that is exactly `---*/`"),
             ));
             return (None, diags);
         }
@@ -1404,35 +1411,70 @@ pub fn parse_screen(content: &str) -> (Option<Screen>, Vec<Diag>) {
     let (map, kv_diags) = parse_kv_block(&fm, 2);
     diags.extend(kv_diags);
 
-    // The scheduling/action grammar speaks on any key: a screen has none
-    // of it. Name the usual suspects explicitly (the sharpest message),
-    // then reject every other key the same way.
-    for key in ["schedule", "success", "failure", "timeframe", "cooldown", "limit"] {
+    const KNOWN_WRONG: [&str; 6] = ["schedule", "success", "failure", "timeframe", "cooldown", "limit"];
+    for key in KNOWN_WRONG {
         if map.has(key) {
             diags.push(error_at(
                 None,
-                format!(
-                    "`{key}` does not exist on screens — a screen has no scheduling, no \
-                     occurrence, and no actions; it stays mounted until the user navigates away"
-                ),
+                format!("`{key}` does not exist on {plural} — {role}"),
             ));
         }
     }
     for key in map.keys() {
-        if key != "title" && !["schedule", "success", "failure", "timeframe", "cooldown", "limit"].contains(&key.as_str()) {
+        if key != "title" && !KNOWN_WRONG.contains(&key.as_str()) {
             diags.push(error_at(
                 None,
                 format!(
-                    "`{key}` does not exist on screens — screen front-matter is `title` and \
+                    "`{key}` does not exist on {plural} — {what} front-matter is `title` and \
                      nothing else"
                 ),
             ));
         }
     }
 
-    let title = req_str(&map, "title", "screen", &mut diags).unwrap_or_default();
+    let title = req_str(&map, "title", what, &mut diags).unwrap_or_default();
+    (Some((title, body)), diags)
+}
 
-    (Some(Screen { title, body }), diags)
+/// Parse a `screens/<name>.js` screen. A screen is a stay-mounted run
+/// context — it renders fresh on open, never resolves, and is torn down
+/// on navigation. Its grammar is `title` and NOTHING else: no occurrence,
+/// no timeframe, no success/failure actions, no scheduling.
+pub fn parse_screen(content: &str) -> (Option<Screen>, Vec<Diag>) {
+    let (parsed, diags) = parse_title_only(
+        content,
+        "screen",
+        "screens",
+        "a screen has no scheduling, no occurrence, and no actions; it stays mounted until the \
+         user navigates away",
+    );
+    let screen = parsed.map(|(title, body)| Screen { title, body });
+    (screen, diags)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Onboarding {
+    pub title: String,
+    /// The raw JS body — everything after the `---*/` line, verbatim
+    /// (same contract as [`Routine::body`]).
+    pub body: String,
+}
+
+/// Parse the framework's onboarding script (`onboarding.js` at the
+/// sandbox root, shipped as `base/agent_files/onboarding.js`). It runs
+/// once per setup — the only run that may import `tm:setup` — and its
+/// grammar is `title` and NOTHING else: it has no scheduling, no
+/// occurrence, and no actions.
+pub fn parse_onboarding(content: &str) -> (Option<Onboarding>, Vec<Diag>) {
+    let (parsed, diags) = parse_title_only(
+        content,
+        "onboarding script",
+        "onboarding scripts",
+        "an onboarding script has no scheduling, no occurrence, and no actions; it runs when the \
+         framework is set up and exits on its own",
+    );
+    let onboarding = parsed.map(|(title, body)| Onboarding { title, body });
+    (onboarding, diags)
 }
 
 #[derive(Clone, Debug, Serialize)]

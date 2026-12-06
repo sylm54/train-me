@@ -9,7 +9,7 @@
  * the lock widget/settings — the chip never locks.
  *
  * Refreshes on `chastity-changed` (emitted by every lock/unlock command,
- * so widget- and onboarding-driven transitions land here too) and on
+ * so widget- and setup-script-driven transitions land here too) and on
  * `v2-reconciled`.
  */
 

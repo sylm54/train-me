@@ -1,21 +1,31 @@
 /**
- * `input` — free text with a submit button.
+ * `input` — free text: the open question.
  *
- * Props: `submit` (the button text, required), optional `label`,
- * `placeholder`, `multiline` (default false — a one-line Input; true
- * renders a Textarea). Every keystroke emits `change` with the draft
- * and mirrors it into `w.state.text`. Submitting (button click, or
- * Enter in the one-line field) completes the widget — `await w.done`
- * resolves to the submitted text; further edits keep emitting `change`.
+ * Props: `submit` (the button text, required), optional `prompt` (the
+ * question above the field), `label` (a small caption), `placeholder`,
+ * `multiline` (default false — a one-line Input; true renders a
+ * Textarea), and the shared question keys (`hint`, `skip`, `note` — see
+ * `question.tsx`). Every keystroke emits `change` with the draft and
+ * mirrors it into `w.state.text`. Submitting (button click, or Enter in
+ * the one-line field) completes the widget — `await w.done` resolves to
+ * the submitted text, or `{ answer, note }` with a notes box.
  */
 
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  hasNote,
+  NoteBox,
+  QuestionFooter,
+  QuestionHeader,
+  QuestionShell,
+  wrapAnswer,
+  type QuestionProps,
+} from "@/widgets/question";
 import type { WidgetComponentProps } from "@/widgets/registry";
 
-export interface InputWidgetProps {
+export interface InputWidgetProps extends QuestionProps {
   submit: string;
   label?: string;
   placeholder?: string;
@@ -27,6 +37,7 @@ export function InputWidget({
   control,
 }: WidgetComponentProps<InputWidgetProps>) {
   const [draft, setDraft] = useState("");
+  const [note, setNote] = useState("");
 
   const change = (text: string) => {
     setDraft(text);
@@ -34,10 +45,11 @@ export function InputWidget({
     control.emit("change", text);
   };
 
-  const submit = () => control.complete(draft);
+  const submit = () => control.complete(wrapAnswer(props, draft, note.trim()));
 
   return (
-    <div className="flex h-full flex-col gap-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-background)] p-4">
+    <QuestionShell>
+      <QuestionHeader prompt={props.prompt} hint={props.hint} />
       {props.label !== undefined && (
         <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--color-muted-foreground)]">
           {props.label}
@@ -48,7 +60,7 @@ export function InputWidget({
           value={draft}
           placeholder={props.placeholder}
           onChange={(e) => change(e.target.value)}
-          className="min-h-0 flex-1 resize-none"
+          className="min-h-24 flex-1 resize-y text-sm"
         />
       ) : (
         <Input
@@ -56,13 +68,26 @@ export function InputWidget({
           placeholder={props.placeholder}
           onChange={(e) => change(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") submit();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              submit();
+            }
           }}
         />
       )}
-      <Button className="w-full" onClick={submit}>
-        {props.submit}
-      </Button>
-    </div>
+      {hasNote(props) && (
+        <NoteBox
+          placeholder={props.note ?? ""}
+          value={note}
+          onChange={setNote}
+        />
+      )}
+      <QuestionFooter
+        skip={props.skip}
+        onSkip={() => control.complete(null)}
+        submit={props.submit}
+        onSubmit={submit}
+      />
+    </QuestionShell>
   );
 }

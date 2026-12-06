@@ -1,9 +1,15 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { dirname, join } from "path";
+import { lint } from "./lint";
 import {
   checkJsSyntax,
   jsBodyFirstLine,
   scriptSrcsInBody,
   splitJsFrontmatter,
+  validateItemTypes,
+  validateOnboardingScript,
   validateProgram,
   validateRoutine,
   validateScreen,
@@ -11,7 +17,6 @@ import {
   validateTask,
   type Diag,
 } from "./validate";
-import { validateOnboarding } from "./onboarding";
 
 const errors = (d: Diag[]) => d.filter((x) => x.severity === "error").map((x) => x.message);
 const warnings = (d: Diag[]) => d.filter((x) => x.severity === "warning").map((x) => x.message);
@@ -25,12 +30,6 @@ function routineDiags(content: string): Diag[] {
 /** A routine with the given front-matter lines and a valid body. */
 function routine(fm: string, body = "await wait(1);"): string {
   return `/*---\n${fm}\n---*/\n${body}`;
-}
-
-function onboardingErrors(items: unknown): string[] {
-  const diags: Diag[] = [];
-  validateOnboarding(items, ".", null, diags);
-  return errors(diags);
 }
 
 // ── comment front-matter ───────────────────────────────────────────────────
@@ -249,91 +248,242 @@ test("store entries still validate", () => {
   expect(errors(bad).join("\n")).toContain("`price` is required");
 });
 
-// ── onboarding (unchanged) ─────────────────────────────────────────────────
+// ── the onboarding script (base/agent_files/onboarding.js) ──────────────────
 
-const TIERLIST_Q = {
-  id: "toys",
-  answer: "tierlist",
-  prompt: "Rate your toys",
-  choices: ["rope", "impact", "blindfold"],
-  tiers: ["S", "A", "B"],
-};
+function setupDiags(body: string, fm = "title: Set up"): Diag[] {
+  const diags: Diag[] = [];
+  validateOnboardingScript(`/*---\n${fm}\n---*/\n${body}`, diags);
+  return diags;
+}
 
-test("tierlist questions validate shape", () => {
-  // A well-formed tierlist lints clean, alone or with tier conditions.
-  expect(onboardingErrors([{ ...TIERLIST_Q }])).toEqual([]);
+test("the onboarding script is title-only like a screen, with a module body", () => {
   expect(
-    onboardingErrors([
-      { ...TIERLIST_Q },
-      { kind: "text", text: "x", showIf: { id: "toys", tier: "S", includes: "rope" } },
-      {
-        kind: "text",
-        text: "y",
-        showIf: { id: "toys", tierAtLeast: "A", includes: "rope" },
-      },
-    ]),
+    errors(
+      setupDiags(
+        [
+          'import { load } from "tm:setup";',
+          'import { show } from "tm:ui";',
+          'const w = await show("p", { type: "buttons", items: ["a"] });',
+          'if ((await w.done) === "a") await load("journal");',
+        ].join("\n"),
+      ),
+    ),
   ).toEqual([]);
-
-  // Needs tiers — at least two of them, unique and non-empty.
-  expect(onboardingErrors([{ ...TIERLIST_Q, tiers: undefined }]).join("\n")).toContain(
-    "at least 2 `tiers`",
-  );
-  expect(onboardingErrors([{ ...TIERLIST_Q, tiers: ["S", "S"] }]).join("\n")).toContain(
-    "must be non-empty and unique",
-  );
-  // Items must be unique too, and at least two of them.
+  // The routine grammar on it is an error, and so is any key but `title`.
   expect(
-    onboardingErrors([{ ...TIERLIST_Q, choices: ["rope", "rope"] }]).join("\n"),
-  ).toContain("must be non-empty and unique");
+    errors(setupDiags("void 0;", "title: T\nschedule: daily")).join("\n"),
+  ).toContain("does not exist on onboarding scripts");
   expect(
-    onboardingErrors([{ ...TIERLIST_Q, choices: ["rope"] }]).join("\n"),
-  ).toContain("at least 2 `choices`");
+    errors(setupDiags("void 0;", "title: T\ndescription: x")).join("\n"),
+  ).toContain("`title` and nothing else");
+  expect(errors(setupDiags("void 0;", "schedule: daily")).join("\n")).toContain(
+    "onboarding script: `title` is required",
+  );
+  const bare: Diag[] = [];
+  validateOnboardingScript("void 0;", bare);
+  expect(errors(bare).join("\n")).toContain("onboarding script has no front-matter");
+  // An empty body with a valid block is not an error (the grammar is what
+  // is checked here).
+  expect(errors(setupDiags(""))).toEqual([]);
+  expect(errors(setupDiags("const x = {;")).join("\n")).toContain("invalid JavaScript");
 });
 
-test("tier showIf scopes must name a tierlist question above and its tier", () => {
-  // Unknown tier name.
+// ── item types (base/agent_files/item_types.json) ───────────────────────────
+
+function typeErrors(json: unknown): string[] {
+  const diags: Diag[] = [];
+  validateItemTypes(json, diags);
+  return errors(diags);
+}
+
+const TOY = {
+  id: "toy",
+  name: "Toy",
+  tags: ["quiet", "loud"],
+  metadata: [
+    { id: "size", label: "Size", type: "number", unit: "cm", min: 0 },
+    { id: "color", type: "string" },
+    { id: "favorite", type: "bool", default: false },
+  ],
+};
+
+test("item types validate shape, fields and parent links", () => {
+  // A type with a child that inherits from it; a bare array works too.
   expect(
-    onboardingErrors([
-      { ...TIERLIST_Q },
-      { kind: "text", text: "x", showIf: { id: "toys", tier: "Z", includes: "rope" } },
-    ]).join("\n"),
-  ).toContain("does not define");
-  // Scoping a non-tierlist question.
+    typeErrors({ types: [TOY, { id: "plug", parent: "toy", tags: ["insertable"] }] }),
+  ).toEqual([]);
+  expect(typeErrors([TOY])).toEqual([]);
+
+  expect(typeErrors({}).join("\n")).toContain("expected a `types` array");
+  expect(typeErrors({ types: "nope" }).join("\n")).toContain("`types` must be an array");
+  expect(typeErrors("nope").join("\n")).toContain("expected an object with a `types` array");
+
+  // Ids: present, unique, and `other` is reserved.
+  expect(typeErrors({ types: [{ name: "No id" }] }).join("\n")).toContain("type #1 has no `id`");
+  expect(typeErrors({ types: [{ id: "other" }] }).join("\n")).toContain("`other` is implicit");
+  expect(typeErrors({ types: [TOY, { id: "toy" }] }).join("\n")).toContain(
+    "type `toy` is declared twice",
+  );
+  expect(typeErrors({ types: [{ id: "a", tags: "quiet" }] }).join("\n")).toContain(
+    "`tags` must be an array of strings",
+  );
+
+  // Fields: an unknown kind, a duplicate, a bad default, an inverted range.
   expect(
-    onboardingErrors([
-      { id: "n", answer: "open", prompt: "p" },
-      { kind: "text", text: "x", showIf: { id: "n", tier: "S", includes: "rope" } },
-    ]).join("\n"),
-  ).toContain("is not a tierlist question above it");
-  // Scoping a question BELOW (self-reference included) is rejected.
+    typeErrors({ types: [{ id: "a", metadata: [{ id: "x", type: "colour" }] }] }).join("\n"),
+  ).toContain("`type` must be number, string or bool");
   expect(
-    onboardingErrors([
-      {
-        id: "t2",
-        answer: "tierlist",
-        prompt: "p",
-        choices: ["a", "b"],
-        tiers: ["S", "A"],
-        showIf: { id: "t2", tier: "S", includes: "a" },
-      },
-    ]).join("\n"),
-  ).toContain("is not a tierlist question above it");
-  // Combining both scopes.
+    typeErrors({
+      types: [{ id: "a", metadata: [{ id: "x", type: "number" }, { id: "x", type: "number" }] }],
+    }).join("\n"),
+  ).toContain("metadata field `x` of type `a` is declared twice");
   expect(
-    onboardingErrors([
-      { ...TIERLIST_Q },
-      {
-        kind: "text",
-        text: "x",
-        showIf: { id: "toys", tier: "S", tierAtLeast: "A", includes: "rope" },
-      },
-    ]).join("\n"),
-  ).toContain("cannot combine");
-  // A tier scope without a comparator.
+    typeErrors({ types: [{ id: "a", metadata: [{ id: "x", type: "number", default: "big" }] }] })
+      .join("\n"),
+  ).toContain("is not a number");
   expect(
-    onboardingErrors([
-      { ...TIERLIST_Q },
-      { kind: "text", text: "x", showIf: { id: "toys", tier: "S" } },
-    ]).join("\n"),
-  ).toContain("needs at least one of");
+    typeErrors({ types: [{ id: "a", metadata: [{ id: "x", type: "number", min: 5, max: 1 }] }] })
+      .join("\n"),
+  ).toContain("min 5 is above max 1");
+  // … while a numeric string reads as a number default, and `yes` as a bool.
+  expect(
+    typeErrors({
+      types: [
+        {
+          id: "a",
+          metadata: [
+            { id: "x", type: "number", default: "8" },
+            { id: "y", type: "bool", default: "yes" },
+          ],
+        },
+      ],
+    }),
+  ).toEqual([]);
+
+  // Parents: an unknown one, itself, a cycle.
+  expect(typeErrors({ types: [{ id: "a", parent: "ghost" }] }).join("\n")).toContain(
+    "parent `ghost` is not a type",
+  );
+  expect(typeErrors({ types: [{ id: "a", parent: "a" }] }).join("\n")).toContain(
+    "type `a` is its own parent",
+  );
+  expect(
+    typeErrors({ types: [{ id: "a", parent: "b" }, { id: "b", parent: "a" }] }).join("\n"),
+  ).toContain("forms a cycle");
+});
+
+// ── lint, end to end ────────────────────────────────────────────────────────
+
+/** A throwaway framework from `{ relative path: contents }`; returns its root. */
+function framework(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "tm-fw-"));
+  for (const [rel, content] of Object.entries(files)) {
+    const path = join(dir, rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+  return dir;
+}
+
+/** `lint`'s verdict on `dir` as one string (its logging is captured, not printed). */
+function lintOutput(dir: string): { code: number; output: string } {
+  const lines: string[] = [];
+  const orig = { log: console.log, error: console.error };
+  console.log = (...a: unknown[]) => {
+    lines.push(a.join(" "));
+  };
+  console.error = (...a: unknown[]) => {
+    lines.push(a.join(" "));
+  };
+  try {
+    return { code: lint(dir), output: lines.join("\n") };
+  } finally {
+    console.log = orig.log;
+    console.error = orig.error;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const MANIFEST = JSON.stringify({ id: "fw", name: "FW", description: "d", version: "1.0.0" });
+const SETUP = [
+  "/*---",
+  "title: Set up",
+  "---*/",
+  'import { show } from "tm:ui";',
+  'import { loaded, load, unload, writePrompt } from "tm:setup";',
+  'const was = (await loaded()).some((p) => p.part === "journal");',
+  'const pick = await show("j", { type: "buttons", prompt: "Journal?", items: ["Yes", "No"] });',
+  'if ((await pick.done) === "Yes" && !was) await load("journal");',
+  'await writePrompt("profile.md", "# Profile\n");',
+].join("\n");
+
+test("lint: the setup script, the prompts it generates, item types and parts", () => {
+  // The documented shape lints clean: a base whose prompt embeds a file the
+  // setup script generates, an item-type vocabulary, a part the script loads.
+  const ok = lintOutput(
+    framework({
+      "manifest.json": MANIFEST,
+      "base/prompts/main_agent.md": "# Agent\n{{embed 'profile.md'}}\n{{include './USER.md'}}",
+      "base/agent_files/onboarding.js": SETUP,
+      "base/agent_files/item_types.json": JSON.stringify({ types: [TOY] }),
+      "journal/agent_files/JOURNAL.md": "journal",
+    }),
+  );
+  expect(ok.code).toBe(0);
+
+  // A target nobody ships and nothing writes is still an error.
+  const dangling = lintOutput(
+    framework({
+      "manifest.json": MANIFEST,
+      "base/prompts/main_agent.md": "{{embed 'gone.md'}}\n{{include './gone-too.md'}}",
+    }),
+  );
+  expect(dangling.code).toBe(1);
+  expect(dangling.output).toContain("embed not found (prompt store): gone.md");
+  expect(dangling.output).toContain("include not found (agent_files): ./gone-too.md");
+
+  // The pre-script setup files are refused, as the app refuses them.
+  const legacy = lintOutput(
+    framework({ "manifest.json": MANIFEST, "config.json": "{}", "base/prompts/a.md": "x" }),
+  );
+  expect(legacy.code).toBe(1);
+  expect(legacy.output).toContain("older app version");
+
+  // The script follows the screen grammar. A part it names that the package
+  // does not ship is a WARNING (the call may be guarded by `parts()`; the
+  // app's run-time error lists what exists) — one per part, however many
+  // `load`/`unload` calls name it.
+  const missing = lintOutput(
+    framework({
+      "manifest.json": MANIFEST,
+      "base/agent_files/onboarding.js": SETUP.replaceAll("journal", "diary"),
+      "base/prompts/a.md": "x",
+    }),
+  );
+  expect(missing.code).toBe(0);
+  expect(missing.output).toContain("base/agent_files/onboarding.js");
+  expect(missing.output.match(/is not a part folder/g)?.length).toBe(1);
+  expect(missing.output).toContain("`diary`");
+
+  const scheduled = lintOutput(
+    framework({
+      "manifest.json": MANIFEST,
+      "base/agent_files/onboarding.js": "/*---\ntitle: T\nschedule: daily\n---*/\nvoid 0;",
+    }),
+  );
+  expect(scheduled.code).toBe(1);
+  expect(scheduled.output).toContain("does not exist on onboarding scripts");
+
+  // A folder that is not a part (no prompts/, no agent_files/) is not linted
+  // as one — and a broken vocabulary is an error.
+  const types = lintOutput(
+    framework({
+      "manifest.json": MANIFEST,
+      "notes/README.txt": "not a part",
+      "base/agent_files/item_types.json": JSON.stringify({ types: [{ id: "other" }] }),
+    }),
+  );
+  expect(types.code).toBe(1);
+  expect(types.output).toContain("base/agent_files/item_types.json");
+  expect(types.output).toContain("`other` is implicit");
 });

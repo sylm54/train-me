@@ -163,6 +163,20 @@ export interface EditResult {
   bytes: number;
 }
 
+/**
+ * Placement of items into labelled tiers (or grid rows): tier label →
+ * the items in it, left→right. Only non-empty tiers appear. Shared by the
+ * `tierlist` widget, the tier editor and the chat rendering of tierlist
+ * answers.
+ */
+export type TierlistPlacement = Record<string, string[]>;
+
+/**
+ * Placement of items into a two-axis grid: row label → column label →
+ * the items in that cell. Only non-empty cells and rows appear.
+ */
+export type TierGridPlacement = Record<string, Record<string, string[]>>;
+
 /** Custom error shape from Tauri command rejections. */
 export function tauriErrorToString(e: unknown): string {
   if (typeof e === "string") return e;

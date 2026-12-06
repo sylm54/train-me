@@ -10,7 +10,9 @@
  * comment front-matter block — opens with `/*---`, closes with `---` + a
  * block-comment end — and a raw ES-module body. Containers:
  * `routines/`, `tasks/` (optionally goal templates via a `goal:` block),
- * `js/` (programs), `screens/`, plus `store/*.json`. `.ts` bodies are
+ * `js/` (programs), `screens/`, the framework's onboarding script
+ * (`base/agent_files/onboarding.js`), plus `store/*.json` and the item
+ * types (`base/agent_files/item_types.json`). `.ts` bodies are
  * typechecked and type-stripped by the APP (embedded tsr compiler
  * against `docs/internal/tm.d.ts`) — this CLI only parses their grammar.
  */
@@ -770,25 +772,32 @@ export function validateProgram(content: string, diags: Diag[], ext: ".js" | ".t
 }
 
 /**
- * Parse a `screens/*.js|.ts` screen: `title` and NOTHING else — a screen
- * has no scheduling, no occurrence, and no actions; ANY other key is an
- * error (stricter than programs, which only warn on non-scheduling keys).
- * Screens are stay-mounted UI surfaces: the body never resolves and is
- * torn down on navigation.
+ * A `title`-and-NOTHING-else body — what screens and the onboarding script
+ * share: no scheduling, no occurrence, no actions. ANY key other than
+ * `title` is an error (stricter than programs, which only warn on
+ * non-scheduling keys). `what` names the file in messages, `plural` is the
+ * message's subject, `role` the reason the scheduling keys are wrong.
  */
-export function validateScreen(content: string, diags: Diag[], ext: ".js" | ".ts" = ".js"): ParsedContainer | null {
+function validateTitleOnly(
+  content: string,
+  diags: Diag[],
+  ext: ".js" | ".ts",
+  what: "screen" | "onboarding script",
+  plural: "screens" | "onboarding scripts",
+  role: string,
+): ParsedContainer | null {
   const split = splitJsFrontmatter(content);
   if (split.kind === "missing") {
     diags.push({
       severity: "error",
-      message: "screen has no front-matter — the first line must be exactly `/*---`",
+      message: `${what} has no front-matter — the first line must be exactly \`/*---\``,
     });
     return null;
   }
   if (split.kind === "unterminated") {
     diags.push({
       severity: "error",
-      message: "screen front-matter is never closed — add a line that is exactly `---*/`",
+      message: `${what} front-matter is never closed — add a line that is exactly \`---*/\``,
     });
     return null;
   }
@@ -797,20 +806,231 @@ export function validateScreen(content: string, diags: Diag[], ext: ".js" | ".ts
   const scheduling = ["schedule", "success", "failure", "timeframe", "cooldown", "limit"];
   for (const key of Object.keys(m)) {
     if (scheduling.includes(key)) {
-      diags.push({
-        severity: "error",
-        message: `\`${key}\` does not exist on screens — a screen has no scheduling, no occurrence, and no actions; it stays mounted until the user navigates away`,
-      });
+      diags.push({ severity: "error", message: `\`${key}\` does not exist on ${plural} — ${role}` });
     } else if (key !== "title") {
       diags.push({
         severity: "error",
-        message: `\`${key}\` does not exist on screens — screen front-matter is \`title\` and nothing else`,
+        message: `\`${key}\` does not exist on ${plural} — ${what} front-matter is \`title\` and nothing else`,
       });
     }
   }
-  if (!getStr(m, "title")) diags.push({ severity: "error", message: "screen: `title` is required" });
+  if (!getStr(m, "title")) diags.push({ severity: "error", message: `${what}: \`title\` is required` });
   if (ext === ".js") checkJsSyntax(body, jsBodyFirstLine(fm), diags);
   return { scripts: scriptSrcsInBody(body), templates: [], programs: [] };
+}
+
+/**
+ * Parse a `screens/*.js|.ts` screen: `title` and NOTHING else. Screens are
+ * stay-mounted UI surfaces: the body never resolves and is torn down on
+ * navigation.
+ */
+export function validateScreen(content: string, diags: Diag[], ext: ".js" | ".ts" = ".js"): ParsedContainer | null {
+  return validateTitleOnly(
+    content,
+    diags,
+    ext,
+    "screen",
+    "screens",
+    "a screen has no scheduling, no occurrence, and no actions; it stays mounted until the user navigates away",
+  );
+}
+
+/**
+ * Parse the framework's onboarding script — `base/agent_files/onboarding.js`
+ * (or `.ts`), which the base install lands at the sandbox root as
+ * `onboarding.js`. The screen grammar: it runs when a framework is installed
+ * and from Settings' "Run setup", never on a schedule, with no actions. It
+ * is the one body that may import `tm:setup`; this CLI does not resolve
+ * imports (the app's loader does), it checks the grammar and the body.
+ */
+export function validateOnboardingScript(
+  content: string,
+  diags: Diag[],
+  ext: ".js" | ".ts" = ".js",
+): ParsedContainer | null {
+  return validateTitleOnly(
+    content,
+    diags,
+    ext,
+    "onboarding script",
+    "onboarding scripts",
+    "an onboarding script has no scheduling, no occurrence, and no actions; it runs when a framework is installed or the user runs its setup",
+  );
+}
+
+// ── item types ──────────────────────────────────────────────────────────────
+
+const META_KINDS = ["number", "string", "bool"];
+
+function isPlainObject(v: unknown): v is { [k: string]: unknown } {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Whether a JSON value reads as a metadata field kind (the app's `coerce`). */
+function readsAsKind(v: unknown, kind: string): boolean {
+  if (kind === "number") {
+    return (typeof v === "number" && Number.isFinite(v)) ||
+      (typeof v === "string" && Number.isFinite(Number(v.trim())));
+  }
+  if (kind === "bool") {
+    return typeof v === "boolean" ||
+      (typeof v === "string" && ["true", "yes", "1", "false", "no", "0"].includes(v.trim().toLowerCase()));
+  }
+  return typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+}
+
+/**
+ * `item_types.json` — the typed inventory vocabulary a framework declares
+ * (`base/agent_files/item_types.json`): `{ "types": [...] }`, or a bare
+ * array. Mirrors the app's tolerant loader (`src-tauri/src/item_types.rs`);
+ * what that loader only reports, this reports as errors — it is the
+ * author's one chance to see every problem before packaging.
+ *
+ * Returns whether the file had the overall shape (so a caller can go on to
+ * use the types).
+ */
+export function validateItemTypes(json: unknown, diags: Diag[]): boolean {
+  const error = (message: string) => diags.push({ severity: "error", message });
+  let entries: unknown[];
+  if (Array.isArray(json)) {
+    entries = json;
+  } else if (isPlainObject(json) && Array.isArray(json.types)) {
+    entries = json.types;
+  } else {
+    error(
+      !isPlainObject(json)
+        ? "expected an object with a `types` array (or a bare array of types)"
+        : json.types === undefined
+          ? "expected a `types` array (or a bare array of types)"
+          : "`types` must be an array",
+    );
+    return false;
+  }
+
+  const index = new Map<string, number>(); // id → position among the kept types
+  const kept: { id: string; parent: string | null }[] = [];
+  entries.forEach((entry, i) => {
+    const at = `type #${i + 1}`;
+    if (!isPlainObject(entry)) {
+      error(`${at} is not a type definition`);
+      return;
+    }
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!id) {
+      error(`${at} has no \`id\``);
+      return;
+    }
+    if (id === "other") {
+      error(
+        "type `other` is implicit (every item can be `other`) — it cannot be declared",
+      );
+      return;
+    }
+    if (index.has(id)) {
+      error(`type \`${id}\` is declared twice — keeping the first`);
+      return;
+    }
+    index.set(id, kept.length);
+
+    if (
+      (entry.name !== undefined && typeof entry.name !== "string") ||
+      (entry.description !== undefined && typeof entry.description !== "string") ||
+      (entry.parent !== undefined && entry.parent !== null && typeof entry.parent !== "string")
+    ) {
+      error(`type \`${id}\`: \`name\`, \`description\` and \`parent\` must be strings`);
+    }
+    if (
+      entry.tags !== undefined &&
+      (!Array.isArray(entry.tags) || entry.tags.some((t) => typeof t !== "string"))
+    ) {
+      error(`type \`${id}\`: \`tags\` must be an array of strings`);
+    }
+    const fieldIds = new Set<string>();
+    if (entry.metadata !== undefined) {
+      if (!Array.isArray(entry.metadata)) {
+        error(`type \`${id}\`: \`metadata\` must be an array of fields`);
+      } else {
+        entry.metadata.forEach((field, j) => {
+          const fat = `metadata field #${j + 1} of type \`${id}\``;
+          if (!isPlainObject(field)) {
+            error(`${fat} is not a field`);
+            return;
+          }
+          const fid = typeof field.id === "string" ? field.id.trim() : "";
+          if (!fid) {
+            error(`${fat} has no \`id\``);
+            return;
+          }
+          const kind = typeof field.type === "string" ? field.type.trim().toLowerCase() : "";
+          if (!META_KINDS.includes(kind)) {
+            error(
+              `metadata field \`${fid}\` of type \`${id}\`: \`type\` must be number, string or bool (found \`${kind}\`)`,
+            );
+            return;
+          }
+          if (fieldIds.has(fid)) {
+            error(`metadata field \`${fid}\` of type \`${id}\` is declared twice — keeping the first`);
+            return;
+          }
+          fieldIds.add(fid);
+          const opt = (key: string, is: (v: unknown) => boolean, what: string) => {
+            if (field[key] !== undefined && field[key] !== null && !is(field[key])) {
+              error(`metadata field \`${fid}\` of type \`${id}\`: \`${key}\` must be ${what}`);
+            }
+          };
+          opt("label", (v) => typeof v === "string", "a string");
+          opt("unit", (v) => typeof v === "string", "a string");
+          opt("required", (v) => typeof v === "boolean", "a boolean");
+          opt("min", (v) => typeof v === "number" && Number.isFinite(v), "a number");
+          opt("max", (v) => typeof v === "number" && Number.isFinite(v), "a number");
+          if (
+            typeof field.min === "number" && typeof field.max === "number" &&
+            field.min > field.max
+          ) {
+            error(`metadata field \`${fid}\` of type \`${id}\`: min ${field.min} is above max ${field.max}`);
+          }
+          if (
+            field.default !== undefined && field.default !== null &&
+            !readsAsKind(field.default, kind)
+          ) {
+            error(
+              `metadata field \`${fid}\` of type \`${id}\`: default ${JSON.stringify(field.default)} is not a ${kind}`,
+            );
+          }
+        });
+      }
+    }
+    kept.push({
+      id,
+      parent: typeof entry.parent === "string" && entry.parent.trim() ? entry.parent.trim() : null,
+    });
+  });
+
+  // Parent links: an unknown parent and a cycle are both errors.
+  const byId = new Map(kept.map((t) => [t.id, t]));
+  for (const type of kept) {
+    if (type.parent === null) continue;
+    if (type.parent === type.id) {
+      error(`type \`${type.id}\` is its own parent`);
+    } else if (!byId.has(type.parent)) {
+      error(`type \`${type.id}\`: parent \`${type.parent}\` is not a type`);
+    }
+  }
+  for (const start of kept) {
+    const seen = new Set<string>([start.id]);
+    let cur = start;
+    while (cur.parent !== null && byId.has(cur.parent)) {
+      if (seen.has(cur.parent)) {
+        error(
+          `type \`${start.id}\`: the \`parent\` chain forms a cycle at \`${cur.parent}\``,
+        );
+        break;
+      }
+      seen.add(cur.parent);
+      cur = byId.get(cur.parent)!;
+    }
+  }
+  return true;
 }
 
 export function validateStore(content: string, diags: Diag[]): ParsedContainer | null {

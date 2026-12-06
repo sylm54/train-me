@@ -1,7 +1,6 @@
 //! Framework manifest: the mandatory `manifest.json` that every framework
-//! ZIP must declare at its root, plus the optional `config.json` (install-time
-//! option groups) and the installed-state record the app keeps under
-//! `<data_dir>/framework.json`.
+//! ZIP must declare at its root, plus the installed-state record the app
+//! keeps under `<data_dir>/framework.json`.
 //!
 //! A [`Manifest`] is what the framework author ships inside the ZIP. It
 //! declares identity (`id`/`name`/`description`/`version`), compatibility
@@ -21,9 +20,10 @@
 //! anything else routes to the sandbox root. So `prompts/*.md` and
 //! `rules/*.md` are both valid, natural globs.
 //!
-//! [`Config`] parses the optional `config.json` describing the framework's
-//! install-time option groups (radio/checkbox), each choice mapping to a part
-//! folder merged alongside `base/`.
+//! Which parts beyond `base/` are installed is the onboarding script's
+//! call (`tm:setup.load(part, filter?)` — `js/modules/setup.rs`); what it
+//! loaded is recorded as [`LoadedPart`] entries on the installed record so
+//! an update re-applies exactly those.
 //!
 //! [`InstalledFramework`] is the on-disk record the app writes after a
 //! framework install. Its presence is what [`crate::framework_installed`]
@@ -34,7 +34,6 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 
 // ============================================================================
 // Manifest (shipped inside the ZIP)
@@ -110,138 +109,57 @@ impl Manifest {
 }
 
 // ============================================================================
-// Config (config.json — optional, drives the install-time options UI)
+// Loaded parts + installed framework record (<data_dir>/framework.json)
 // ============================================================================
 
-/// One option the user can configure at install time. A `single` option is a
-/// radio group (exactly one choice selected); a `multiple` option is a set
-/// of checkboxes (any number). Each choice maps to a part folder under the
-/// framework root; the selected parts are merged alongside `base/` on install.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum OptionGroup {
-    /// A radio-style group: exactly one choice is selected.
-    Single {
-        id: String,
-        title: String,
-        #[serde(default)]
-        description: String,
-        /// The default choice id. Empty string = no default selection.
-        #[serde(default)]
-        default: String,
-        choices: Vec<Choice>,
-    },
-    /// A checkbox-style group: zero or more choices selected.
-    Multiple {
-        id: String,
-        title: String,
-        #[serde(default)]
-        description: String,
-        /// Default choice ids.
-        #[serde(default)]
-        default: Vec<String>,
-        choices: Vec<Choice>,
-    },
-}
-
-/// A single selectable choice within an [`OptionGroup`]. `part` names a
-/// folder at the framework root (other than `base`) whose `prompts/` and
-/// `agent_files/` are merged when this choice is active.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Choice {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
+/// One part folder beyond `base/` that is installed, and the filter its
+/// copy was limited to: the destination-relative glob the onboarding
+/// script passed to `tm:setup.load(part, filter?)`, or `None` for a whole
+/// part. Serialized `{ "part": "...", "filter": "..." }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedPart {
     pub part: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
 }
 
-impl OptionGroup {
-    /// The choices of either group flavour.
-    pub fn choices(&self) -> &[Choice] {
-        match self {
-            OptionGroup::Single { choices, .. } | OptionGroup::Multiple { choices, .. } => choices,
-        }
+/// `InstalledFramework::parts`: loaded-part objects, plus the plain
+/// part-name strings records written before onboarding became a script
+/// hold (config.json choices) — those load as whole parts.
+fn deserialize_parts<'de, D>(deserializer: D) -> Result<Vec<LoadedPart>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Named {
+            part: String,
+            #[serde(default)]
+            filter: Option<String>,
+        },
+        Plain(String),
     }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Named { part, filter } => LoadedPart { part, filter },
+            Entry::Plain(part) => LoadedPart { part, filter: None },
+        })
+        .collect())
 }
-
-/// Parsed `config.json`. A missing file yields an empty config (a base-only
-/// framework with no options), so the minimal framework still installs.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Config {
-    #[serde(default)]
-    pub options: Vec<OptionGroup>,
-}
-
-impl Config {
-    /// Read and parse `config.json` from `pkg_root`. Returns an empty config
-    /// if the file is missing (it's optional). A present-but-unparseable
-    /// file is an error.
-    pub fn from_pkg_root(pkg_root: &Path) -> Result<Self, String> {
-        let path = pkg_root.join("config.json");
-        if !path.exists() {
-            return Ok(Config::default());
-        }
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read config.json: {}", e))?;
-        let config: Config = serde_json::from_str(&text)
-            .map_err(|e| format!("Failed to parse config.json: {}", e))?;
-        Ok(config)
-    }
-
-    /// Resolve the set of part folders implied by a choices map. Includes
-    /// every part referenced by a selected choice. Invalid choice/group ids
-    /// in `choices` are silently ignored (a new config version may have
-    /// dropped an option the user previously set).
-    ///
-    /// `choices` is a loose JSON object: `{ "<group id>": "<choice id>" }`
-    /// for single groups, or `{ "<group id>": ["<choice id>", ...] }` for
-    /// multiple groups. Missing groups fall back to their declared default.
-    pub fn selected_parts(&self, choices: &JsonValue) -> Vec<String> {
-        let mut parts = Vec::new();
-        for group in &self.options {
-            match group {
-                OptionGroup::Single { id, choices: gchoices, default, .. } => {
-                    let selected = choices
-                        .get(id)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(default);
-                    if let Some(c) = gchoices.iter().find(|c| c.id == selected) {
-                        parts.push(c.part.clone());
-                    }
-                }
-                OptionGroup::Multiple { id, choices: gchoices, default, .. } => {
-                    let selected: Vec<&str> = choices
-                        .get(id)
-                        .and_then(|v| v.as_array())
-                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-                        .unwrap_or_else(|| default.iter().map(String::as_str).collect());
-                    for c in gchoices {
-                        if selected.iter().any(|s| *s == c.id) {
-                            parts.push(c.part.clone());
-                        }
-                    }
-                }
-            }
-        }
-        parts
-    }
-}
-
-// ============================================================================
-// Installed framework record (on-disk, <data_dir>/framework.json)
-// ============================================================================
 
 /// On-disk record of the currently installed framework. Written after a
 /// successful framework install; its presence is what `framework_installed`
 /// gates on.
 ///
 /// `source_url` (the update-channel index URL the framework was installed
-/// from) and `choices` (the config.json selections made at install time)
-/// are saved so update checks and re-installs can happen without re-entry.
-/// `parts` records the part folders that were actually installed so later
-/// stages (e.g. onboarding part conditions) can check activity. All default
-/// empty so an older `framework.json` without them still loads.
+/// from) is saved so update checks can happen without re-entry. `parts`
+/// records the part folders actually installed beyond `base/` — what the
+/// onboarding script loaded so far — so an update re-applies exactly those
+/// before its setup runs again. Both default empty so an older
+/// `framework.json` without them still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledFramework {
     pub id: String,
@@ -254,13 +172,9 @@ pub struct InstalledFramework {
     /// Empty when the framework was imported from a local ZIP.
     #[serde(default)]
     pub source_url: String,
-    /// The config.json choices made at install time, kept loose as JSON.
-    /// Shape: `{ "<option id>": "<choice id>" | ["<choice id>", ...] }`.
-    #[serde(default)]
-    pub choices: JsonValue,
-    /// The part folders merged at install (beyond `base/`).
-    #[serde(default)]
-    pub parts: Vec<String>,
+    /// The parts loaded beyond `base/`, in load order.
+    #[serde(default, deserialize_with = "deserialize_parts")]
+    pub parts: Vec<LoadedPart>,
 }
 
 const INSTALLED_FILE: &str = "framework.json";
@@ -291,14 +205,12 @@ pub fn clear_installed_framework(data_dir: &Path) {
 
 /// Build an [`InstalledFramework`] from a freshly installed manifest.
 /// `source_url` is the update-channel index URL the framework was installed
-/// from (empty for a local-ZIP install). `choices` is the config.json
-/// selection set the user made (kept loose). `parts` is the set of part
-/// folders that were actually merged (beyond `base/`).
+/// from (empty for a local-ZIP install). `parts` is the set of parts
+/// merged beyond `base/` — on an update, the previous record's loads.
 pub fn installed_from_manifest(
     mf: &Manifest,
     source_url: &str,
-    choices: &JsonValue,
-    parts: &[String],
+    parts: &[LoadedPart],
 ) -> InstalledFramework {
     InstalledFramework {
         id: mf.id.clone(),
@@ -307,7 +219,6 @@ pub fn installed_from_manifest(
         version: mf.version.clone(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         source_url: source_url.to_string(),
-        choices: choices.clone(),
         parts: parts.to_vec(),
     }
 }
@@ -693,16 +604,53 @@ mod tests {
             version: "1.2.3".into(),
             installed_at: "2026-08-07T12:00:00+00:00".into(),
             source_url: "https://example.com/index.json".into(),
-            choices: serde_json::json!({ "intensity": "medium" }),
-            parts: vec!["part_medium".into()],
+            parts: vec![
+                LoadedPart {
+                    part: "part_medium".into(),
+                    filter: None,
+                },
+                LoadedPart {
+                    part: "rules".into(),
+                    filter: Some("hard/*.md".into()),
+                },
+            ],
         };
         write_installed_framework(dir.path(), &rec).unwrap();
         let back = read_installed_framework(dir.path()).expect("should read back");
         assert_eq!(back.id, "core");
         assert_eq!(back.version, "1.2.3");
+        assert_eq!(back.parts, rec.parts);
 
         clear_installed_framework(dir.path());
         assert!(read_installed_framework(dir.path()).is_none());
+    }
+
+    /// A record written before onboarding became a script: `parts` holds
+    /// plain part-name strings and `choices` is still present. It must
+    /// keep loading (the app would otherwise forget a framework is
+    /// installed) — strings become whole parts, `choices` is ignored.
+    #[test]
+    fn test_installed_framework_reads_legacy_record() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("framework.json"),
+            r#"{
+                "id": "core", "name": "Core", "description": "d", "version": "0.9.0",
+                "installed_at": "2026-01-01T00:00:00+00:00", "source_url": "",
+                "choices": { "intensity": "hard" },
+                "parts": ["part_hard"]
+            }"#,
+        )
+        .unwrap();
+        let back = read_installed_framework(dir.path()).expect("legacy record loads");
+        assert_eq!(back.id, "core");
+        assert_eq!(
+            back.parts,
+            vec![LoadedPart {
+                part: "part_hard".into(),
+                filter: None
+            }]
+        );
     }
 
     #[test]

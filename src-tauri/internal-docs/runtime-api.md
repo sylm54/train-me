@@ -1,18 +1,20 @@
 ---
-description: The JS runtime for feature bodies — ES modules importing the `tm:` modules (ui/audio/fs/db/data/agent), the widget catalog on the flow stage, the audio handle, and the headless/attached contract.
+description: The JS runtime for feature bodies — ES modules importing the `tm:` modules (ui/audio/fs/db/data/agent, plus setup for the onboarding script), the widget catalog on the flow stage, the audio handle, and the headless/attached contract.
 ---
 
 # The JS Runtime API
 
-A routine/task/program/screen body is a plain **ES module** — top-level
-`await` is real, `import`/`export` work — running on its own OS thread
-inside the app's script runtime. There is no ambient object and no
-wrapper: everything a body uses is an **import**.
+A routine/task/program/screen body — and the framework's onboarding
+script — is a plain **ES module** — top-level `await` is real,
+`import`/`export` work — running on its own OS thread inside the app's
+script runtime. There is no ambient object and no wrapper: everything a
+body uses is an **import**.
 
 ```js
 import { show, wait, fail, log } from "tm:ui";
 import { play } from "tm:audio";
-import { vars, runId } from "tm:data";
+import { vars, runId, items } from "tm:data";
+import { load, writePrompt } from "tm:setup"; // onboarding script only
 ```
 
 The typed contract of every import is
@@ -55,6 +57,12 @@ run started with type errors fails with those diagnostics.
 - A run torn down on navigation drops the whole context — pending
   promises never settle. Keep bodies restartable (an in-progress session
   resumes from Today, restarting from the top).
+- **The onboarding script** (`onboarding.js` at the sandbox root) is the
+  fifth kind of body: it runs when a framework is installed (its base
+  is in place already) and whenever the user picks "Run setup" in
+  Settings. Front matter is `title` only; it always runs attached; its
+  resolving ends the setup and nothing is rolled back. It is the one
+  body that may import `tm:setup` (below).
 
 ## The `tm:` modules
 
@@ -62,10 +70,11 @@ run started with type errors fails with those diagnostics.
 | ------ | ------- |
 | `tm:ui` | `wait`, `show`, `hide`, `notify`, `fail`, `log`, `attached`, the widget types |
 | `tm:audio` | `prepare`, `play` → `AudioHandle` |
-| `tm:fs` | `readText`, `writeText`, `appendText`, `readBytes`, `writeBytes`, `list`, `mkdir`, `remove`, `move`, `copy`, `exists` |
+| `tm:fs` | `readText`, `writeText`, `appendText`, `readBytes`, `writeBytes`, `list`, `mkdir`, `remove`, `move`, `copy`, `exists`, `importFile`, `exportFile` |
 | `tm:db` | `open` → `Database` (`query` / `exec` / `close`) |
-| `tm:data` | `vars`, `runId`, `points`, `occurrences`, `goalProgress`, `chastity`, `today` |
+| `tm:data` | `vars`, `runId`, `points`, `occurrences`, `goalProgress`, `chastity`, `today`, `items`, `itemTypes` |
 | `tm:agent` | `wake`, `decide` |
+| `tm:setup` | `framework`, `parts`, `loaded`, `load`, `unload`, `listPrompts`, `readPrompt`, `writePrompt`, `appendPrompt`, `editPrompt`, `removePrompt` — **onboarding script only** |
 
 Anything that is not a `tm:` specifier resolves as a sandbox file
 (relative specifiers against the importing file, bare names against the
@@ -125,10 +134,16 @@ Widget catalog (`props.type`, the `await w.done` result, events):
 | ---- | ----- | -------------- | ------ |
 | `text` | `text` (markdown), optional `title` | `true` when shown | — |
 | `checklist` | `items: string[]`, optional `title` | `string[]` of checked labels once all are checked | `change` (checked so far) |
-| `buttons` | `items: string[]`, optional `prompt` | the picked label | `pick` (the label) |
+| `buttons` | `items: string[]` + the question keys | the picked label | `pick` (the label) |
 | `slider` | `min`, `max`, optional `step` (default 1), `initial` (default midpoint), `label` | never — removal (`null`) | `change` (current value) |
-| `input` | `submit` (button text), optional `label`, `placeholder`, `multiline` | the submitted string | `change` (draft text) |
-| `tierlist` | `tiers` (≥2 unique), `items` (≥2 unique), optional `prompt` | the placement `{tier: [items]}` once every item is placed | `change` (placement so far) |
+| `input` | `submit` (button text), optional `label`, `placeholder`, `multiline` + the question keys | the submitted string | `change` (draft text) |
+| `tierlist` | `tiers` (≥2 unique), `items` (≥2 unique) + the question keys | the placement `{tier: [items]}` once every item is placed | `change` (placement so far) |
+| `multiselect` | `items`, optional `min`, `max`, `initial`, `submit` | the picked labels, in `items` order | `change` (picked labels) |
+| `rating` | optional `min`, `max`, `minLabel`, `maxLabel`, `initial` | the chosen number | `change` (the value) |
+| `ranking` | `items` (≥2 unique), optional `initial`, `submit` | the items in order, best first | `change` (the order) |
+| `tiergrid` | `rows` (≥2), `cols` (≥2), `items`, optional `rowLabel`, `colLabel` | `{row: {col: [items]}}` once every item is placed | `change` (placement so far) |
+| `boolgrid` | `rows`, `cols`, optional `initial`, `rowLabel`, `colLabel`, `submit` | `{row: [ticked columns]}` | `change` (the checked map) |
+| `items` | optional `initial`, `allowEmpty`, `types`, `submit` | the inventory after saving — `Item[]` | `change` (`{ items, count }`) |
 | `timer` | `duration` (seconds), `mode` (`"down"`/`"up"`), optional `label` | `true` when a `"down"` timer hits 0; `"up"` never | `tick` (seconds remaining/elapsed) |
 | `media` | slideshow config (below) | never — removal (`null`) | `tick` (slide index) |
 | `beatmeter` | `bpm` + sync options (below) | never — removal (`null`) | `beat` (`{ index, accent }`) |
@@ -141,6 +156,54 @@ Widget catalog (`props.type`, the `await w.done` result, events):
 
 `progress` re-renders from `w.set({ value })`, `chart` from
 `w.set({ data })` — state updates, no removal needed.
+
+### Question widgets
+
+How a script asks: `buttons`, `input`, `tierlist`, `multiselect`,
+`rating`, `ranking`, `tiergrid`, `boolgrid` and `items` are questions,
+and share four optional keys on top of their own:
+
+| Key     | What it does                                                                 |
+| ------- | ----------------------------------------------------------------------------- |
+| `prompt` | The question, above the answer.                                               |
+| `hint`   | A line under the prompt.                                                      |
+| `skip`   | The label of a Skip button. It completes the widget with `null`, so       |
+|         | `await w.done` tells "skipped" from an answer.                              |
+| `note`   | The placeholder of a notes box under the answer. The done value becomes   |
+|         | `{ answer, note }` instead of the bare answer — and a widget that would  |
+|         | otherwise complete on its own (`buttons`, `tierlist`, `rating`) grows a |
+|         | Continue button instead.                                                      |
+
+```js
+const w = await show("depth", {
+  type: "buttons",
+  prompt: "How thorough should the training module be?",
+  items: ["Full", "The core rules only"],
+  note: "Anything about your limits I should write down?",
+});
+const { answer, note } = await w.done; // { answer: "Full", note: "…" }
+```
+
+- **`multiselect`** — several answers out of a list. `min`/`max` bound
+  how many picks Continue needs/allows (default: any number); once
+  `max` are picked the rest grey out. `initial` preselects.
+- **`rating`** — a number on a scale (`min`..`max`, whole numbers,
+  default 1–10). Completes on the pick itself — unless a `note` box
+  holds it for Continue.
+- **`ranking`** — up/down buttons put the items in order, best first.
+  `initial` is the opening order (the items as given, or a permutation).
+- **`tiergrid`** — a tier list with two axes: rows are one set of tiers,
+  columns another, and every item goes into exactly one cell (drag, or
+  tap an item then a cell — the tier list's own machinery). The value
+  maps row → column → items, non-empty cells only.
+- **`boolgrid`** — the tier grid's boolean sibling: no items to place,
+  just a tick box per cell (`{row: [ticked columns]}`).
+- **`items`** — the inventory editor, typed by the framework's
+  `item_types.json`. It opens on everything stored plus the `initial`
+  drafts (unsaved — a backup read with `importFile`, a suggestion);
+  the user adds, edits and removes, and Save writes the lot in one
+  transaction (nothing on Skip → `null`). `types` narrows the type
+  picker, `allowEmpty: false` requires at least one item.
 
 ### `stack` — overlay composition
 
@@ -269,9 +332,10 @@ await st.done; // resolves "locked" once the device is locked
 Tier rows down the left, unsorted items pooled at the bottom; the user
 drags each item into a tier (or taps it, then taps where it goes).
 `tiers` (≥2 unique labels, top→bottom), `items` (≥2 unique strings),
-optional `prompt`. Every move mirrors into `w.state.placement` and
+the question keys. Every move mirrors into `w.state.placement` and
 emits `change`; when the last item lands, `await w.done` resolves to
-the placement — a `{tier: [items]}` map holding only non-empty tiers.
+the placement — a `{tier: [items]}` map holding only non-empty tiers
+(with a `note` box: `{ answer, note }`, on Continue).
 
 ```js
 const w = await show("rate", {
@@ -351,7 +415,20 @@ await s.end;
 - **`tm:fs`** — general files under the sandbox root; reads are open,
   mutations refuse the app-managed paths (`activity.db`,
   `docs/internal/**`). Bytes cross as real `Uint8Array`s. Rules:
-  [`docs/internal/data.md`](data.md).
+  [`docs/internal/data.md`](data.md). Two functions exchange files
+  with the *user* through the app's dialogs (they need the UI — they
+  reject headless):
+
+  ```js
+  const backup = await importFile({ filters: [{ name: "Backup", extensions: ["json"] }] });
+  if (backup?.text) { /* backup.name, backup.bytes, backup.text (null when not UTF-8) */ }
+  await exportFile("journal.json", JSON.stringify(entries, null, 2), { mime: "application/json" });
+  ```
+
+  `importFile` resolves `null` when the user cancels. `exportFile`
+  asks where to save (a cancel **rejects** — never a silent no-op);
+  on Android it writes `Downloads/train-me/<name>` and opens the share
+  sheet.
 - **`tm:db`** — SQLite on your own files; connections pin
   `journal_mode = DELETE` and die with the run even without `close()`.
   One ENGINE per file — the bash `sqlite` builtin snapshots whole files
@@ -362,12 +439,39 @@ await s.end;
   `chastity()` (`{ locked, lockedAt }` — the hidden code never crosses),
   `today()` (the engine's Today view: timeline, goal day-cards, open
   task instances), plus `vars` and `runId` (namespace your outputs:
-  `out/${runId}.json`).
+  `out/${runId}.json`). The inventory is read-only here —
+  `items()` (every stored item) and `itemTypes()` (the framework's
+  types from `item_types.json`, inheritance applied, the free-form
+  `other` last); an item is added or changed through the `items`
+  widget or the Inventory tab.
 - **`tm:agent`** — `wake(message)` queues an agent turn (the same FIFO
   the `agent {message}` action feeds); `decide(req)` is a cheap
   constrained classifier (`classify`/`route`/`yesno`/`probability`)
   over the configured model, degrading to a deterministic local fallback
   marked `source: "local", confidence: 0` on any failure.
+- **`tm:setup`** — the onboarding script's install access; in any
+  other run the import is a load error. **Parts:** `parts()` lists the
+  part folders the installed package ships besides `base/`;
+  `loaded()` is what is installed (`{ part, filter }[]`, in load
+  order — it opens on what an earlier setup left);
+  `load(part, filter?)` merges a part into the live install and
+  records it (a framework update re-applies it), `unload(part,
+  filter?)` takes a load back out (restoring what another provider
+  still ships). The filter is a destination-relative glob
+  (`rules/*.md` — that path in either folder; `prompts/…` /
+  `agent_files/…` — one folder only), so one part can be loaded
+  slice by slice; a whole-part load covers every slice. **Prompt
+  files:** `listPrompts`/`readPrompt`/`writePrompt`/`appendPrompt`/
+  `editPrompt`/`removePrompt` address the prompt store
+  (`<app_data>/prompts`) like `tm:fs` addresses the sandbox — that is
+  how answers reach the agent:
+
+  ```js
+  const was = (await loaded()).some((p) => p.part === "journal");
+  if (want && !was) await load("journal");
+  if (!want && was) await unload("journal"); // errors when not loaded
+  await writePrompt("profile.md", `# User profile\n\n- Experience: ${experience}\n`);
+  ```
 
 ## Worked examples
 
@@ -378,3 +482,8 @@ scheduled routine (`routine.js`), an on-demand routine
 screen (`screen.js`), a store entry (`store.json`), and two TTS scripts
 (`hypnos/warm-up.xml`, `hypnos/deepening.xml`) demonstrating clips,
 zones, marks, tones, and overlays.
+
+For the framework side: the onboarding script (`onboarding.js` — parts
+loaded and unloaded, every question widget, the `items` widget, prompt
+files written and edited) and the item types it sets up
+(`item_types.json`).

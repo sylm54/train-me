@@ -149,7 +149,7 @@ pub(crate) fn open(db_path: &Path) -> Result<Connection, String> {
 // Small helpers
 // ============================================================================
 
-fn utc_now() -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn utc_now() -> chrono::DateTime<chrono::Utc> {
     // Engine clock = wall clock + debug offset (always 0 in release).
     crate::debug_time::now()
 }
@@ -1364,7 +1364,7 @@ pub struct RunStartView {
     pub kind: String,
 }
 
-fn parse_errors(diags: &[format::Diag]) -> Option<String> {
+pub(crate) fn parse_errors(diags: &[format::Diag]) -> Option<String> {
     let errors: Vec<&str> = diags
         .iter()
         .filter(|d| d.severity == format::Severity::Error)
@@ -1409,6 +1409,7 @@ pub async fn v2_start_run(
         vars: run.vars,
         mode: crate::js::ops::RunMode::Attached(app),
         body_first_line: run.body_first_line,
+        setup: None,
     })?;
 
     Ok(RunStartView {
@@ -1609,7 +1610,7 @@ fn start_run_inner(
 /// 1-based file line of the body's first line, recomputed from the
 /// container's front matter (the runtime remaps boa's module-relative
 /// error lines with it).
-fn body_first_line_of(content: &str) -> usize {
+pub(crate) fn body_first_line_of(content: &str) -> usize {
     match format::split_js_frontmatter(content) {
         format::JsFrontmatter::Block { fm, .. } => format::js_body_first_line(&fm),
         _ => 3,
@@ -1668,6 +1669,7 @@ pub fn start_program(
         vars,
         mode,
         body_first_line: body_first_line_of(&content),
+        setup: None,
     })?;
     log_activity(agent_dir, "program", "start", src);
     Ok(view)
@@ -1750,6 +1752,7 @@ pub fn start_screen(
         vars,
         mode,
         body_first_line: body_first_line_of(&content),
+        setup: None,
     })?;
     // No `log_activity` open line: screens record nothing (§7) — and a
     // surface that mounts on every navigation must not spam the log.

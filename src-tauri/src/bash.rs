@@ -178,9 +178,12 @@ pub fn create_bash_sandbox(
                 builder,
                 state_dir_owned.join("chastity.json"),
             );
+            // `item_types.json` lives in the sandbox: the builtin reads the
+            // item types from there.
             let builder = crate::inventory::InventoryBuiltin::register(
                 builder,
                 state_dir_owned.join("inventory.db"),
+                js_agent_dir.clone(),
             );
             let builder = crate::economy::PointsBuiltin::register(
                 builder,
@@ -572,7 +575,8 @@ pub fn ensure_agent_dir(data_dir: &Path) -> std::io::Result<()> {
 ///
 /// The system prompt's docs (`docs/internal/feature-files.md`) reference
 /// these paths as the formatting standard for routines, tasks (plain and
-/// goal templates), programs, screens, the store, and TTS scripts.
+/// goal templates), programs, screens, the store, TTS scripts, the
+/// onboarding script and the item types.
 fn seed_examples(agent_dir: &Path) -> std::io::Result<()> {
     /// One bundled example: its relative path under `examples/` and its
     /// contents (embedded at compile time from the repo's `examples/` dir).
@@ -613,6 +617,19 @@ fn seed_examples(agent_dir: &Path) -> std::io::Result<()> {
         BundledExample {
             rel: "examples/screen.js",
             contents: include_str!("../../examples/screen.js"),
+        },
+        // The framework's onboarding script (shipped as
+        // `base/agent_files/onboarding.js` — the setup that follows the
+        // base install) and the item types it may set up
+        // (`base/agent_files/item_types.json`, the typed inventory
+        // vocabulary).
+        BundledExample {
+            rel: "examples/onboarding.js",
+            contents: include_str!("../../examples/onboarding.js"),
+        },
+        BundledExample {
+            rel: "examples/item_types.json",
+            contents: include_str!("../../examples/item_types.json"),
         },
         BundledExample {
             rel: "examples/store.json",

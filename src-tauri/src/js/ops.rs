@@ -52,6 +52,11 @@ pub enum RunKind {
     /// `screens/*.js` screens: stay-mounted UI contexts (§7) — the
     /// settle path records nothing at all (`engine_settle`).
     Screen,
+    /// The framework's onboarding script (`onboarding.js` at the sandbox
+    /// root): always attached (setup is a UI concept), no occurrence and
+    /// no actions — the settle is log-only (`engine_settle`), and it is
+    /// the ONE run kind that may import `tm:setup` (`RunShared::setup`).
+    Onboarding,
 }
 
 impl RunKind {
@@ -61,6 +66,53 @@ impl RunKind {
             RunKind::Task => "task",
             RunKind::Program => "program",
             RunKind::Screen => "screen",
+            RunKind::Onboarding => "onboarding",
+        }
+    }
+}
+
+pub use crate::package_manifest::LoadedPart;
+
+/// The `tm:setup` backing — present on onboarding runs ONLY. Everything
+/// the module's ops need that no other run may touch: the installed
+/// framework's kept package (what `load` copies from and `unload` reads),
+/// the prompt store, and the installed-framework record both update.
+pub struct SetupEnv {
+    /// The kept package of the installed framework
+    /// (`package_import::installed_pkg_dir`).
+    pub package_dir: PathBuf,
+    /// `<data_dir>/prompts` — the prompt store `*Prompt` ops address.
+    pub prompts_root: PathBuf,
+    /// `<data_dir>` — holds `framework.json`, which `load`/`unload` update.
+    pub data_dir: PathBuf,
+    /// The manifest's `preserve` globs — honoured by `load`/`unload`
+    /// exactly like the install merge.
+    pub preserve: Vec<String>,
+    /// `{ id, name, version, description }` of the framework being set up.
+    pub framework: Value,
+    /// The installed selection — the parts loaded so far, in load order.
+    /// Opens on the installed record's list, so a re-run sees what an
+    /// earlier setup left. Also the op-level lock: a `load`/`unload`
+    /// holds it for its whole file pass so concurrent calls serialize
+    /// instead of racing on the record file.
+    pub loaded: parking_lot::Mutex<Vec<LoadedPart>>,
+}
+
+impl SetupEnv {
+    pub fn new(
+        package_dir: PathBuf,
+        prompts_root: PathBuf,
+        data_dir: PathBuf,
+        preserve: Vec<String>,
+        framework: Value,
+    ) -> Self {
+        Self {
+            package_dir,
+            prompts_root,
+            data_dir,
+            preserve,
+            framework,
+            loaded: parking_lot::Mutex::new(Vec::new()),
         }
     }
 }
@@ -106,6 +158,9 @@ pub struct RunShared {
     /// on the condvar via `RunHandle::join`).
     pub settle: std::sync::Mutex<Option<super::worker::SettleInfo>>,
     pub settle_cv: std::sync::Condvar,
+    /// The `tm:setup` backing — `Some` on onboarding runs only (it is
+    /// what makes that module importable; see [`SetupEnv`]).
+    pub setup: Option<Arc<SetupEnv>>,
 }
 
 impl RunShared {
@@ -120,6 +175,7 @@ impl RunShared {
         op_tx: tokio::sync::mpsc::UnboundedSender<OpRequest>,
         worker_tx: std::sync::mpsc::Sender<WorkerMsg>,
         gen: u64,
+        setup: Option<Arc<SetupEnv>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             run_id,
@@ -140,6 +196,7 @@ impl RunShared {
             audio_sinks: std::sync::atomic::AtomicUsize::new(0),
             settle: std::sync::Mutex::new(None),
             settle_cv: std::sync::Condvar::new(),
+            setup,
         })
     }
 
@@ -254,6 +311,32 @@ pub enum OpKind {
     DataGoalProgress { template: String, days: Option<f64> },
     DataChastity,
     DataToday,
+    /// The typed inventory: owned items / the item-type document.
+    DataItems,
+    DataItemTypes,
+    // ── tm:fs user-file exchange (needs the app UI; rejects headless) ──
+    /// System open dialog → the picked file's bytes + UTF-8 text, or
+    /// `null` when the user cancelled. `filters` are `(name, extensions)`.
+    FsImportFile { filters: Vec<(String, Vec<String>)> },
+    /// Hand a file to the user: save dialog (desktop) / share sheet
+    /// (Android). Text contents ride in `text`; bytes on the side channel.
+    FsExportFile { name: String, text: Option<String>, mime: Option<String> },
+    // ── tm:setup (onboarding runs ONLY — `RunShared::setup`) ───────────
+    /// Part folders the staged framework package ships besides `base`.
+    SetupParts,
+    /// Parts (and filters) loaded so far.
+    SetupLoaded,
+    /// Copy a part of the staged package into the install, optionally
+    /// limited to a destination-relative glob.
+    SetupLoad { part: String, filter: Option<String> },
+    SetupUnload { part: String, filter: Option<String> },
+    // The prompt store (`<data_dir>/prompts` — outside the sandbox).
+    PromptList { path: Option<String> },
+    PromptRead { path: String },
+    PromptWrite { path: String, contents: String },
+    PromptAppend { path: String, contents: String },
+    PromptEdit { path: String, old: String, new: String, all: bool },
+    PromptRemove { path: String },
     // ── tm:agent (§9.3) ────────────────────────────────────────────────
     /// Same queue the `agent {message}` action uses (AGENT_WAKE hook).
     AgentWake { message: String },
@@ -293,6 +376,10 @@ impl AudioCtl {
 pub enum OpValue {
     Json(Value),
     Bytes(Vec<u8>),
+    /// A JSON object plus a byte block the worker attaches to it as the
+    /// `bytes` property (`importFile`'s `{ name, text, bytes }` — the
+    /// text half is JSON, the bytes ride the side channel).
+    JsonWithBytes(Value, Vec<u8>),
 }
 
 /// Worker-bound messages: op completions, webview reports, snapshots,
@@ -657,46 +744,8 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
         OpKind::FsList { path } => {
             let agent_dir = req.run.agent_dir.clone();
             let result = tauri::async_runtime::spawn_blocking(move || {
-                let (abs, rel) = match &path {
-                    Some(p) => jail(&agent_dir, p)?,
-                    None => (agent_dir.clone(), String::new()),
-                };
-                if !abs.exists() {
-                    return Err(format!("list `{rel}`: no such directory"));
-                }
-                let mut entries = Vec::new();
-                let rd = std::fs::read_dir(&abs)
-                    .map_err(|e| format!("list `{rel}`: {e}"))?;
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let child_rel = if rel.is_empty() {
-                        name
-                    } else {
-                        format!("{rel}/{name}")
-                    };
-                    let meta = match entry.metadata() {
-                        Ok(m) => m,
-                        Err(_) => continue,
-                    };
-                    let kind = if meta.is_dir() { "dir" } else { "file" };
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .map(|t| {
-                            let dt: chrono::DateTime<chrono::Utc> = t.into();
-                            dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                        });
-                    entries.push(serde_json::json!({
-                        "path": child_rel,
-                        "kind": kind,
-                        "bytes": meta.len(),
-                        "modified": modified.map(Value::String).unwrap_or(Value::Null),
-                    }));
-                }
-                entries.sort_by(|a, b| {
-                    a["path"].as_str().unwrap().cmp(b["path"].as_str().unwrap())
-                });
-                Ok(OpValue::Json(Value::Array(entries)))
+                list_entry_values(&agent_dir, path.as_deref())
+                    .map(|entries| OpValue::Json(Value::Array(entries)))
             })
             .await
             .map_err(|e| e.to_string())
@@ -928,6 +977,215 @@ async fn dispatch_op(env: RuntimeEnv, req: OpRequest) {
                 .and_then(|r| r.map(OpValue::Json));
             complete(&req.run, req.op_id, result);
         }
+        OpKind::DataItems => {
+            let state_dir = req.run.state_dir.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                // The schema is bootstrapped at app start; a run against
+                // a profile that has never opened the Inventory must not
+                // be the first to find the table missing.
+                let db = state_dir.join("inventory.db");
+                crate::inventory::ensure_schema(&db)?;
+                to_json_value(&crate::inventory::list_items(&db)?)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::DataItemTypes => {
+            let types = crate::item_types::TypesDoc::load(&req.run.agent_dir).to_json();
+            complete(&req.run, req.op_id, Ok(OpValue::Json(types)));
+        }
+        // ── tm:fs: user-file exchange (the app UI's dialogs) ──────────
+        OpKind::FsImportFile { filters } => {
+            let Some(app) = env.app.clone() else {
+                complete(
+                    &req.run,
+                    req.op_id,
+                    Err("importFile needs the app UI — it is unavailable in headless runs".into()),
+                );
+                return;
+            };
+            let dialog_app = app.clone();
+            let picked = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+                use tauri_plugin_dialog::DialogExt;
+                let mut dialog = dialog_app.dialog().file();
+                for (name, extensions) in &filters {
+                    let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                    dialog = dialog.add_filter(name, &extensions);
+                }
+                Ok(dialog
+                    .blocking_pick_file()
+                    .map(|p| crate::package_import::file_path_to_string(&p)))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let picked = match picked {
+                Ok(Some(p)) => p,
+                // Cancelled: `null`, not an error.
+                Ok(None) => {
+                    complete(&req.run, req.op_id, Ok(OpValue::Json(Value::Null)));
+                    return;
+                }
+                Err(e) => {
+                    complete(&req.run, req.op_id, Err(e));
+                    return;
+                }
+            };
+            let bytes = match crate::inventory::read_import_file_bytes(&app, &picked).await {
+                Ok(b) => b,
+                Err(e) => {
+                    complete(&req.run, req.op_id, Err(e));
+                    return;
+                }
+            };
+            let name = picked
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .unwrap_or(&picked)
+                .to_string();
+            let text = String::from_utf8(bytes.clone()).ok();
+            complete(
+                &req.run,
+                req.op_id,
+                Ok(OpValue::JsonWithBytes(
+                    serde_json::json!({ "name": name, "text": text }),
+                    bytes,
+                )),
+            );
+        }
+        OpKind::FsExportFile { name, text, mime } => {
+            let Some(app) = env.app.clone() else {
+                complete(
+                    &req.run,
+                    req.op_id,
+                    Err("exportFile needs the app UI — it is unavailable in headless runs".into()),
+                );
+                return;
+            };
+            // A string payload rides the JSON envelope; a byte payload
+            // rides the side channel.
+            let bytes = match &text {
+                Some(t) => t.clone().into_bytes(),
+                None => req._bytes.clone().unwrap_or_default(),
+            };
+            let result = export_file(&app, &export_name(&name), bytes, mime.as_deref()).await;
+            complete(&req.run, req.op_id, result.map(OpValue::Json));
+        }
+        // ── tm:setup (onboarding runs only) ───────────────────────────
+        OpKind::SetupParts => {
+            let result = setup_env(&req.run)
+                .map(|setup| OpValue::Json(Value::Array(
+                    crate::package_import::list_parts(&setup.package_dir)
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                )));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::SetupLoaded => {
+            // `{ part, filter }` with `filter: null` for a whole part —
+            // the record omits a missing filter, the script-facing shape
+            // always names it (`p.filter === null` reads as intended).
+            let result = setup_env(&req.run).map(|setup| {
+                let loaded: Vec<Value> = setup
+                    .loaded
+                    .lock()
+                    .iter()
+                    .map(|p| serde_json::json!({ "part": p.part, "filter": p.filter }))
+                    .collect();
+                OpValue::Json(Value::Array(loaded))
+            });
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::SetupLoad { part, filter } => {
+            let run = req.run.clone();
+            let result =
+                tauri::async_runtime::spawn_blocking(move || setup_load(&run, &part, filter.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::SetupUnload { part, filter } => {
+            let run = req.run.clone();
+            let result =
+                tauri::async_runtime::spawn_blocking(move || setup_unload(&run, &part, filter.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::PromptList { path } => {
+            let run = req.run.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let root = prompt_root(&run)?;
+                // A framework that ships no prompts has no store yet: the
+                // root listing is simply empty.
+                let listed = match path.as_deref() {
+                    None if !root.exists() => Vec::new(),
+                    path => list_entry_values(&root, path)?,
+                };
+                Ok(OpValue::Json(Value::Array(listed)))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::PromptRead { path } => {
+            let run = req.run.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                prompt_root(&run).and_then(|root| crate::bash::read_file_under(&root, &path))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|text| OpValue::Json(Value::String(text))));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::PromptWrite { path, contents } => {
+            let run = req.run.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                prompt_root(&run).and_then(|root| crate::bash::write_file_under(&root, &path, &contents))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::PromptAppend { path, contents } => {
+            let run = req.run.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                prompt_root(&run).and_then(|root| append_under(&root, &path, &contents))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::PromptEdit { path, old, new, all } => {
+            let run = req.run.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                prompt_root(&run)
+                    .and_then(|root| crate::bash::edit_file_under(&root, &path, &old, &new, Some(all)))
+                    .and_then(|edited| serde_json::to_value(edited).map_err(|e| e.to_string()))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(OpValue::Json));
+            complete(&req.run, req.op_id, result);
+        }
+        OpKind::PromptRemove { path } => {
+            let run = req.run.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                prompt_root(&run).and_then(|root| remove_under(&root, &path))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map(|_| OpValue::Json(Value::Null)));
+            complete(&req.run, req.op_id, result);
+        }
         // ── tm:agent ────────────────────────────────────────────────────
         OpKind::AgentWake { message } => {
             let result = crate::schedule::wake_agent(&message);
@@ -1009,6 +1267,336 @@ fn json_detail_string(v: Value) -> String {
     match v {
         Value::String(s) => s,
         other => other.to_string(),
+    }
+}
+
+/// A directory listing in `tm:fs`'s `FileEntry` shape — `{ path, kind,
+/// bytes, modified }`, `path` relative to `root`, sorted by path. Shared
+/// by `tm:fs.list` (the sandbox) and `tm:setup.listPrompts` (the prompt
+/// store), so the two read alike. `path` absent = the root.
+fn list_entry_values(root: &Path, path: Option<&str>) -> Result<Vec<Value>, String> {
+    let (abs, rel) = match path {
+        Some(p) => jail(root, p)?,
+        None => (root.to_path_buf(), String::new()),
+    };
+    if !abs.exists() {
+        return Err(format!("list `{rel}`: no such directory"));
+    }
+    let mut entries = Vec::new();
+    let rd = std::fs::read_dir(&abs).map_err(|e| format!("list `{rel}`: {e}"))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let kind = if meta.is_dir() { "dir" } else { "file" };
+        let modified = meta.modified().ok().map(|t| {
+            let dt: chrono::DateTime<chrono::Utc> = t.into();
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        });
+        entries.push(serde_json::json!({
+            "path": child_rel,
+            "kind": kind,
+            "bytes": meta.len(),
+            "modified": modified.map(Value::String).unwrap_or(Value::Null),
+        }));
+    }
+    entries.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(entries)
+}
+
+// ============================================================================
+// tm:fs — user-file exchange (the app's import/export dialogs)
+// ============================================================================
+
+/// The file name an export goes out under: the last path segment of
+/// what the script named (the Android Downloads path is built from it),
+/// never empty.
+fn export_name(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("export");
+    base.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `tm:fs.exportFile(name, contents)`: hand a file to the user. Desktop —
+/// a save dialog, then a plain write (a cancelled dialog is an error, not
+/// a silent no-op, so the script never mistakes it for success). Android —
+/// the shared export path writes to `Downloads/train-me/` and fires the
+/// system share sheet (`persist_export_artifact`); resolves with its
+/// warning note, or `null`.
+async fn export_file(
+    app: &tauri::AppHandle,
+    name: &str,
+    bytes: Vec<u8>,
+    mime: Option<&str>,
+) -> Result<Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let mime = mime.unwrap_or_else(|| "application/octet-stream");
+        let note = crate::persist_export_artifact(app, None, &bytes, name, mime).await?;
+        Ok(note.map(Value::String).unwrap_or(Value::Null))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = mime;
+        let dialog_app = app.clone();
+        let dialog_name = name.to_string();
+        let picked = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+            use tauri_plugin_dialog::DialogExt;
+            let picked = dialog_app
+                .dialog()
+                .file()
+                .set_file_name(&dialog_name)
+                .blocking_save_file();
+            Ok(picked.map(|p| crate::package_import::file_path_to_string(&p)))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)?;
+        let Some(out) = picked else {
+            return Err("export cancelled".into());
+        };
+        std::fs::write(&out, bytes).map_err(|e| format!("write `{out}`: {e}"))?;
+        Ok(Value::Null)
+    }
+}
+
+// ============================================================================
+// tm:setup — the onboarding script's install access
+// ============================================================================
+
+/// The run's `tm:setup` backing. Every `tm:setup` op starts here, so a
+/// body in any other run kind gets one clear error instead of a half-open
+/// surface: the module is the onboarding script's alone.
+fn setup_env(run: &Arc<RunShared>) -> Result<Arc<SetupEnv>, String> {
+    run.setup.clone().ok_or_else(|| {
+        "`tm:setup` is only available to the framework's onboarding script (onboarding.js)"
+            .to_string()
+    })
+}
+
+/// The prompt store root (`<data_dir>/prompts`) for a `*Prompt` op.
+fn prompt_root(run: &Arc<RunShared>) -> Result<PathBuf, String> {
+    setup_env(run).map(|setup| setup.prompts_root.clone())
+}
+
+/// Append to a text file under `root` (parents created).
+fn append_under(root: &Path, rel: &str, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let p = crate::bash::resolve_under(root, rel)?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .map_err(|e| format!("append `{rel}`: {e}"))?;
+    f.write_all(contents.as_bytes())
+        .map_err(|e| format!("append `{rel}`: {e}"))
+}
+
+/// Remove a file or directory under `root` (errors when it is missing).
+fn remove_under(root: &Path, rel: &str) -> Result<(), String> {
+    let p = crate::bash::resolve_under(root, rel)?;
+    if !p.exists() {
+        return Err(format!("remove `{rel}`: no such file or directory"));
+    }
+    let result = if p.is_dir() {
+        std::fs::remove_dir_all(&p)
+    } else {
+        std::fs::remove_file(&p)
+    };
+    result.map_err(|e| format!("remove `{rel}`: {e}"))
+}
+
+/// Resolve a part argument for a setup op, refusing names that cannot be
+/// loaded and naming what is available instead.
+fn setup_part_dir(setup: &SetupEnv, op: &str, part: &str) -> Result<PathBuf, String> {
+    let part = part.trim();
+    if !crate::package_import::is_part_name(part) {
+        return Err(format!(
+            "{op}: `{part}` is not a part — name a top-level folder of the framework besides `base`"
+        ));
+    }
+    if !setup.package_dir.join("base").is_dir() {
+        return Err(format!(
+            "{op}: the framework's package is no longer available, so its parts cannot be read — \
+             reinstall the framework to run its setup"
+        ));
+    }
+    let dir = setup.package_dir.join(part);
+    if !dir.is_dir() {
+        let available = crate::package_import::list_parts(&setup.package_dir);
+        let list = if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.join(", ")
+        };
+        return Err(format!(
+            "{op}: part `{part}` does not exist in the framework (available: {list})"
+        ));
+    }
+    Ok(dir)
+}
+
+/// `part` or `part (filter `…`)` — how logs and errors name a loaded part.
+fn describe_parts(parts: &[LoadedPart]) -> String {
+    parts
+        .iter()
+        .map(|p| match &p.filter {
+            Some(f) => format!("{} (`{f}`)", p.part),
+            None => p.part.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `tm:setup.load(part, filter?)`: merge a part of the kept package into
+/// the live install — the install merge, narrowed to the files `filter`
+/// selects — and record it on the installed-framework record so an update
+/// re-applies it. Idempotent: a part already loaded as asked is copied
+/// again (self-healing) and recorded once. A whole-part load supersedes
+/// the part's earlier filtered loads. The whole op holds the
+/// loaded-parts lock, so concurrent `load`/`unload` calls serialize
+/// instead of racing on the record file.
+fn setup_load(run: &Arc<RunShared>, part: &str, filter: Option<&str>) -> Result<Value, String> {
+    let setup = setup_env(run)?;
+    setup_part_dir(&setup, "load", part)?;
+    let entry = LoadedPart {
+        part: part.trim().to_string(),
+        filter: crate::package_import::normalize_filter(filter),
+    };
+    crate::package_import::compile_filter(entry.filter.as_deref())
+        .map_err(|e| format!("load: filter {e}"))?;
+
+    let preserve = crate::package_manifest::GlobSet::new(&setup.preserve);
+    let mut loaded = setup.loaded.lock();
+    let merged = crate::package_import::merge_part(
+        &setup.package_dir,
+        &entry,
+        &setup.prompts_root,
+        &run.agent_dir,
+        &preserve,
+    )
+    .map_err(|e| format!("load `{}`: {e}", entry.part))?;
+
+    // The whole part covers every filtered load of it.
+    if entry.filter.is_none() {
+        loaded.retain(|p| p.part != entry.part || p.filter.is_none());
+    }
+    if !loaded.contains(&entry) {
+        loaded.push(entry.clone());
+        record_loaded_parts(&setup.data_dir, &loaded);
+    }
+    crate::schedule::log_activity(
+        &run.agent_dir,
+        "onboarding",
+        "load",
+        &format!(
+            "{}: {} prompt file(s), {} agent file(s)",
+            describe_parts(std::slice::from_ref(&entry)),
+            merged.prompts,
+            merged.agent_files
+        ),
+    );
+    serde_json::to_value(&merged).map_err(|e| e.to_string())
+}
+
+/// `tm:setup.unload(part, filter?)`: take what `load` put down back out.
+/// Every entry for the part (or just the one with that filter) leaves the
+/// selection; the files it provided are deleted — or restored from the
+/// provider still shipping them: base, or a part loaded later.
+/// Unloading a part that is not loaded is an error, not a no-op: it
+/// names a part the script never loaded, and a typo would otherwise pass
+/// silently.
+fn setup_unload(run: &Arc<RunShared>, part: &str, filter: Option<&str>) -> Result<Value, String> {
+    let setup = setup_env(run)?;
+    let part = part.trim();
+    if !crate::package_import::is_part_name(part) {
+        return Err(format!(
+            "unload: `{part}` is not a part — name a top-level folder of the framework besides `base`"
+        ));
+    }
+    let filter = crate::package_import::normalize_filter(filter);
+    crate::package_import::compile_filter(filter.as_deref())
+        .map_err(|e| format!("unload: filter {e}"))?;
+
+    let preserve = crate::package_manifest::GlobSet::new(&setup.preserve);
+    let mut loaded = setup.loaded.lock();
+    let (removed, remaining): (Vec<LoadedPart>, Vec<LoadedPart>) = loaded
+        .iter()
+        .cloned()
+        .partition(|p| {
+            p.part == part && filter.as_ref().map_or(true, |f| p.filter.as_ref() == Some(f))
+        });
+    if removed.is_empty() {
+        let current = describe_parts(&loaded);
+        let list = if current.is_empty() {
+            "nothing is".to_string()
+        } else {
+            format!("loaded: {current}")
+        };
+        let asked = describe_parts(&[LoadedPart {
+            part: part.to_string(),
+            filter: filter.clone(),
+        }]);
+        return Err(format!("unload: {asked} is not loaded ({list})"));
+    }
+    let unmerged = crate::package_import::unmerge_part(
+        &setup.package_dir,
+        &removed,
+        &remaining,
+        &setup.prompts_root,
+        &run.agent_dir,
+        &preserve,
+    )
+    .map_err(|e| format!("unload `{part}`: {e}"))?;
+    *loaded = remaining;
+    record_loaded_parts(&setup.data_dir, &loaded);
+    crate::schedule::log_activity(
+        &run.agent_dir,
+        "onboarding",
+        "unload",
+        &format!(
+            "{}: {} prompt file(s), {} agent file(s) removed",
+            describe_parts(&removed),
+            unmerged.prompts,
+            unmerged.agent_files
+        ),
+    );
+    Ok(serde_json::json!({
+        "prompts": unmerged.prompts,
+        "agentFiles": unmerged.agent_files,
+    }))
+}
+
+/// Persist the installed selection on the installed-framework record
+/// (`framework.json`). A missing record is logged and otherwise ignored —
+/// the files are already in place; only update re-application is lost.
+fn record_loaded_parts(data_dir: &Path, loaded: &[LoadedPart]) {
+    match crate::package_manifest::read_installed_framework(data_dir) {
+        Some(mut record) => {
+            record.parts = loaded.to_vec();
+            if let Err(e) = crate::package_manifest::write_installed_framework(data_dir, &record) {
+                log::warn!("[tm:setup] could not record loaded parts: {e}");
+            }
+        }
+        None => log::warn!("[tm:setup] no installed-framework record — loaded parts not recorded"),
     }
 }
 

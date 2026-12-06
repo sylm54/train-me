@@ -56,21 +56,17 @@ import type {
 import { tauriErrorToString } from "@/lib/types";
 import {
   checkFrameworkUpdate,
-  defaultChoices,
-  discardStaged,
   formatBytes,
   getInstalledFramework,
-  getStaged,
   installStaged,
-  reconcileChoices,
+  setupScriptAvailable,
   stageFromFile,
   stageFromUrl,
   summarizeImportResult,
-  type FrameworkChoices,
+  summarizeParts,
   type FrameworkDownloadProgress,
   type ImportResult,
   type InstalledFramework,
-  type StagedFramework,
   type UpdateCheck,
 } from "@/lib/frameworks";
 import {
@@ -85,7 +81,8 @@ import {
 } from "@/lib/contextUsage";
 import { ModelPicker } from "@/components/ModelPicker";
 import { ToggleField } from "@/components/ToggleField";
-import { FrameworkOptionsList } from "@/components/FrameworkOptions";
+import { ChastitySetup } from "@/components/ChastitySetup";
+import { SetupStage, type SetupOutcome } from "@/components/SetupStage";
 import { loadPrompt } from "@/lib/prompts";
 import {
   debugGrantPoints,
@@ -151,15 +148,24 @@ export function SettingsView({
   const [ttsBusy, setTtsBusy] = useState(false);
   const [ttsError, setTtsError] = useState<string | null>(null);
 
-  // Currently installed framework (id/name/version/choices), shown on the
+  // Currently installed framework (id/name/version/parts), shown on the
   // framework card. Refreshed after each install and on mount.
   const [installedFramework, setInstalledFramework] =
     useState<InstalledFramework | null>(null);
+  // Whether the installed framework ships an onboarding script — behind
+  // the "Run setup" action, and what runs after a fresh install.
+  const [setupAvailable, setSetupAvailable] = useState(false);
+  // The framework's onboarding script is running on a Stage in this
+  // section (it asks through widgets; the cards step aside meanwhile).
+  const [setupRunning, setSetupRunning] = useState(false);
+  const [setupNote, setSetupNote] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
 
-  // Framework staging + install state (stage → configure → install). The
-  // framework lives in the backend staging area between stage and install.
-  const [staged, setStaged] = useState<StagedFramework | null>(null);
-  const [choices, setChoices] = useState<FrameworkChoices>({});
+  // Framework staging + install state (stage → install). Staging only
+  // bridges a download and its install: which parts a framework installs
+  // is its onboarding script's call, made after the base is in place.
   const [frameworkBusy, setFrameworkBusy] = useState(false);
   const [frameworkError, setFrameworkError] = useState<string | null>(null);
   const [frameworkProgress, setFrameworkProgress] =
@@ -194,18 +200,13 @@ export function SettingsView({
 
   useEffect(() => {
     refreshTts();
-    // Load the installed framework, its source URL, and any staged framework
-    // (so re-entering Settings mid-configure resumes the options step).
+    // Load the installed framework, its source URL, and whether it
+    // ships an onboarding script.
     getInstalledFramework().then((installed) => {
       setInstalledFramework(installed);
       setUrlDraft(installed?.source_url ?? "");
     });
-    getStaged().then((fw) => {
-      if (fw) {
-        setStaged(fw);
-        setChoices(defaultChoices(fw.config));
-      }
-    });
+    setupScriptAvailable().then(setSetupAvailable);
     debugToolsEnabled()
       .then(setDebugTools)
       .catch(() => {});
@@ -278,16 +279,42 @@ export function SettingsView({
     }
   };
 
-  // ── Framework staging + install ───────────────────────────────────
+  // ── Framework staging + install + setup ────────────────────────────
 
-  /** Stage from a picked local ZIP, then advance to configure (or install). */
+  /**
+   * Install the staged framework, then start its onboarding script when
+   * it ships one: the base is in place, and the script loads the parts
+   * and asks whatever the framework needs.
+   */
+  const runInstall = async () => {
+    setFrameworkError(null);
+    setSetupNote(null);
+    setFrameworkBusy(true);
+    try {
+      const res = await installStaged();
+      setFrameworkResult(res);
+      const installed = await getInstalledFramework();
+      setInstalledFramework(installed);
+      setUrlDraft(installed?.source_url ?? "");
+      setUpdateCheck(null);
+      const hasSetup = await setupScriptAvailable();
+      setSetupAvailable(hasSetup);
+      if (res.setup && hasSetup) setSetupRunning(true);
+    } catch (e) {
+      setFrameworkError(String(e));
+    } finally {
+      setFrameworkBusy(false);
+    }
+  };
+
+  /** Stage from a picked local ZIP, then install it. */
   const handleStageFromFile = async () => {
     setFrameworkError(null);
     setFrameworkBusy(true);
     try {
       const fw = await stageFromFile();
       if (!fw) return; // user cancelled
-      enterConfigure(fw, null);
+      await runInstall();
     } catch (e) {
       setFrameworkError(String(e));
     } finally {
@@ -297,7 +324,7 @@ export function SettingsView({
 
   /**
    * Stage from a URL (the installed source URL, an update channel, or a
-   * pasted URL). Streams download progress to the progress bar.
+   * pasted URL), then install it. Streams download progress to the bar.
    */
   const handleStageFromUrl = async (url: string) => {
     const trimmed = url.trim();
@@ -306,67 +333,42 @@ export function SettingsView({
     setFrameworkProgress(null);
     setFrameworkBusy(true);
     try {
-      const fw = await stageFromUrl(trimmed, (p) => setFrameworkProgress(p));
+      await stageFromUrl(trimmed, (p) => setFrameworkProgress(p));
+      await runInstall();
+    } catch (e) {
+      setFrameworkError(String(e));
+    } finally {
       setFrameworkProgress(null);
-      // On update, pre-fill with the previously-installed choices.
-      enterConfigure(fw, installedFramework);
-    } catch (e) {
-      setFrameworkError(String(e));
-    } finally {
       setFrameworkBusy(false);
     }
   };
 
-  /** Move into the configure phase, seeding choices appropriately. */
-  const enterConfigure = (
-    fw: StagedFramework,
-    prev: InstalledFramework | null,
-  ) => {
-    const savedChoices = prev
-      ? (prev.choices as FrameworkChoices | null)
-      : null;
-    setStaged(fw);
-    setChoices(
-      savedChoices
-        ? reconcileChoices(fw.config, savedChoices)
-        : defaultChoices(fw.config),
+  /** Run the installed framework's onboarding script again (change the
+   *  parts it loaded, re-answer its questions). */
+  const handleRunSetup = () => {
+    setSetupNote(null);
+    setSetupRunning(true);
+  };
+
+  const handleSetupDone = (outcome: SetupOutcome) => {
+    setSetupRunning(false);
+    setSetupNote(
+      outcome.ok
+        ? { kind: "ok", text: "Setup finished." }
+        : { kind: "error", text: outcome.reason ?? "The setup script failed." },
     );
-    // If the framework has no options, install immediately.
-    if (fw.config.options.length === 0) {
-      void runInstall(fw, {});
-    }
+    // The script may have loaded parts or rewritten prompt files.
+    getInstalledFramework().then(setInstalledFramework);
   };
 
-  /** Install the staged framework with the current choices. */
-  const runInstall = async (fw: StagedFramework, chosen: FrameworkChoices) => {
-    setFrameworkError(null);
-    setFrameworkBusy(true);
-    try {
-      const res = await installStaged(chosen);
-      setFrameworkResult(res);
-      setStaged(null);
-      setChoices({});
-      const installed = await getInstalledFramework();
-      setInstalledFramework(installed);
-      setUrlDraft(installed?.source_url ?? "");
-      setUpdateCheck(null);
-    } catch (e) {
-      setFrameworkError(String(e));
-      setStaged(fw); // stay in configure so the user can retry
-    } finally {
-      setFrameworkBusy(false);
-    }
-  };
-
-  const handleApplyInstall = async () => {
-    if (staged) await runInstall(staged, choices);
-  };
-
-  const handleCancelStage = async () => {
-    await discardStaged().catch(() => {});
-    setStaged(null);
-    setChoices({});
-    setFrameworkError(null);
+  /** Leave the setup script before it is finished: taking the Stage down
+   *  tears the run down; whatever it wrote stays. */
+  const stopSetup = () => {
+    setSetupRunning(false);
+    setSetupNote({
+      kind: "ok",
+      text: "Setup stopped — you can run it again any time.",
+    });
   };
 
   const saveFrameworkSourceUrl = () => {
@@ -732,25 +734,52 @@ export function SettingsView({
           <h2 className="text-sm uppercase tracking-wider text-[var(--color-muted-foreground)]">
             Framework
           </h2>
-          {staged ? (
-            <FrameworkConfigureCard
-              staged={staged}
-              choices={choices}
-              onChoicesChange={setChoices}
-              busy={frameworkBusy}
-              error={frameworkError}
-              onApply={handleApplyInstall}
-              onCancel={handleCancelStage}
-            />
+          {setupRunning ? (
+            // The framework's onboarding script, on a Stage. It needs the
+            // room, so it replaces the cards while it runs; leaving the
+            // page tears it down (whatever it wrote stays).
+            <div className="flex h-[70vh] min-h-[420px] flex-col rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
+              <div className="mb-2 flex items-start justify-between gap-3">
+                <p className="text-sm text-[var(--color-muted-foreground)]">
+                  The framework's setup script is running — answer it here.
+                  Stopping it keeps what it has written so far.
+                </p>
+                <button
+                  onClick={stopSetup}
+                  className="shrink-0 text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
+                >
+                  Stop setup
+                </button>
+              </div>
+              <SetupStage className="min-h-0 flex-1" onDone={handleSetupDone} />
+            </div>
           ) : (
             <>
+              {setupNote && (
+                <p
+                  className={`text-xs flex items-start gap-1.5 ${
+                    setupNote.kind === "error"
+                      ? "text-[var(--color-danger)]"
+                      : "text-[var(--color-success)]"
+                  }`}
+                >
+                  {setupNote.kind === "error" ? (
+                    <AlertCircle size={14} className="mt-0.5 shrink-0" />
+                  ) : (
+                    <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
+                  )}
+                  <span className="break-words">{setupNote.text}</span>
+                </p>
+              )}
               <FrameworkInstalledCard
                 installed={installedFramework}
                 busy={frameworkBusy}
                 progress={frameworkProgress}
                 error={frameworkError}
                 result={frameworkResult}
+                hasSetup={setupAvailable}
                 onImportFile={handleStageFromFile}
+                onRunSetup={handleRunSetup}
               />
               <FrameworkUpdateCard
                 installed={installedFramework}
@@ -772,6 +801,14 @@ export function SettingsView({
               />
             </>
           )}
+        </section>
+
+        {/* ── Chastity ───────────────────────────────────────────── */}
+        <section className="space-y-4">
+          <h2 className="text-sm uppercase tracking-wider text-[var(--color-muted-foreground)]">
+            Chastity
+          </h2>
+          <ChastitySetup />
         </section>
 
         {/* ── Backup ─────────────────────────────────────────────── */}
@@ -1156,8 +1193,10 @@ function ChatNumberField({
 }
 
 /**
- * Card showing the currently installed framework (name/version/choices) with
- * an "import from file" action. Install-from-URL lives in the update card.
+ * Card showing the currently installed framework (name, version, the parts
+ * its setup loaded) with an "import from file" action and — when the
+ * framework ships an onboarding script — "Run setup". Install-from-URL
+ * lives in the update card.
  */
 function FrameworkInstalledCard({
   installed,
@@ -1165,14 +1204,18 @@ function FrameworkInstalledCard({
   progress,
   error,
   result,
+  hasSetup,
   onImportFile,
+  onRunSetup,
 }: {
   installed: InstalledFramework | null;
   busy: boolean;
   progress: FrameworkDownloadProgress | null;
   error: string | null;
   result: ImportResult | null;
+  hasSetup: boolean;
   onImportFile: () => void;
+  onRunSetup: () => void;
 }) {
   const pct =
     progress && progress.total > 0
@@ -1204,7 +1247,10 @@ function FrameworkInstalledCard({
             </p>
           )}
           <p className="text-xs text-[var(--color-muted-foreground)]">
-            Choices: {summarizeChoices(installed.choices)}
+            Parts:{" "}
+            {installed.parts.length > 0
+              ? summarizeParts(installed.parts)
+              : "base only"}
           </p>
         </div>
       ) : (
@@ -1227,6 +1273,17 @@ function FrameworkInstalledCard({
           )}
           Replace from file…
         </button>
+        {installed && hasSetup && (
+          <button
+            onClick={onRunSetup}
+            disabled={busy}
+            title="Run the framework's setup script again — change its parts, re-answer its questions"
+            className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] disabled:opacity-50 inline-flex items-center gap-2"
+          >
+            <Sparkles size={14} />
+            Run setup
+          </button>
+        )}
       </div>
 
       {busy && progress && (
@@ -1267,81 +1324,6 @@ function FrameworkInstalledCard({
           </span>
         </p>
       )}
-    </div>
-  );
-}
-
-/**
- * Card shown while a framework is staged but not yet installed. Renders the
- * framework's option groups and an Apply / Cancel pair.
- */
-function FrameworkConfigureCard({
-  staged,
-  choices,
-  onChoicesChange,
-  busy,
-  error,
-  onApply,
-  onCancel,
-}: {
-  staged: StagedFramework;
-  choices: FrameworkChoices;
-  onChoicesChange: (c: FrameworkChoices) => void;
-  busy: boolean;
-  error: string | null;
-  onApply: () => void;
-  onCancel: () => void;
-}) {
-  return (
-    <div className="border border-[var(--color-border)] rounded-lg p-4 bg-[var(--color-surface)] space-y-3">
-      <div className="space-y-0.5">
-        <div className="text-sm font-medium">
-          Configure {staged.manifest.name}{" "}
-          <code className="text-xs font-mono text-[var(--color-muted-foreground)]">
-            v{staged.manifest.version}
-          </code>
-        </div>
-        {staged.manifest.description && (
-          <p className="text-xs text-[var(--color-muted-foreground)]">
-            {staged.manifest.description}
-          </p>
-        )}
-      </div>
-
-      <FrameworkOptionsList
-        options={staged.config.options}
-        choices={choices}
-        onChange={onChoicesChange}
-      />
-
-      {error && (
-        <p className="text-xs text-[var(--color-danger)] flex items-start gap-1.5">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" />
-          <span className="break-words">{error}</span>
-        </p>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          onClick={onApply}
-          disabled={busy}
-          className="px-3 py-2 text-sm rounded-md bg-[var(--color-pink-400)] text-[var(--color-primary-foreground)] hover:bg-[var(--color-pink-500)] disabled:opacity-50 inline-flex items-center gap-2"
-        >
-          {busy ? (
-            <Loader2 size={14} className="animate-spin" />
-          ) : (
-            <PackageOpen size={14} />
-          )}
-          Apply install
-        </button>
-        <button
-          onClick={onCancel}
-          disabled={busy}
-          className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] disabled:opacity-50"
-        >
-          Cancel
-        </button>
-      </div>
     </div>
   );
 }
@@ -1400,9 +1382,9 @@ function FrameworkUpdateCard({
         </code>
       </div>
       <p className="text-xs text-[var(--color-muted-foreground)]">
-        Point at an index URL to check for updates and stage them for review
-        before applying. Installing an update keeps your previous choices where
-        the new version still supports them.
+        Point at an index URL to check for updates and install them. An
+        update keeps the parts your setup selected (where the new version
+        still ships them), then runs the framework's setup script again.
       </p>
 
       {/* URL input + save */}
@@ -1451,7 +1433,7 @@ function FrameworkUpdateCard({
             ) : (
               <Download size={14} />
             )}
-            Stage {updateCheck.latest_version}
+            Install {updateCheck.latest_version}
           </button>
         )}
         <button
@@ -1464,7 +1446,7 @@ function FrameworkUpdateCard({
           ) : (
             <PackageOpen size={14} />
           )}
-          Stage from URL
+          Install from URL
         </button>
       </div>
 
@@ -1515,22 +1497,6 @@ function FrameworkUpdateCard({
       )}
     </div>
   );
-}
-
-/**
- * Render an installed framework's saved choices as a readable summary, e.g.
- * "Intensity: medium · Extras: journal, fitness". Returns "default" when the
- * choices blob is empty/null.
- */
-function summarizeChoices(choices: Record<string, unknown>): string {
-  const entries = Object.entries(choices);
-  if (entries.length === 0) return "default";
-  return entries
-    .map(([k, v]) => {
-      const val = Array.isArray(v) ? v.join(", ") : String(v);
-      return `${k}: ${val || "—"}`;
-    })
-    .join(" · ");
 }
 
 /** A card that inspects one agent's system prompt (rendered + raw). */

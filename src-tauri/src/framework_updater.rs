@@ -352,7 +352,6 @@ mod tests {
             version: "2.0.0".into(),
             installed_at: "2026-01-01T00:00:00+00:00".into(),
             source_url: String::new(),
-            choices: serde_json::Value::Null,
             parts: Vec::new(),
         };
         // Same version → no update. (We can't hit the network in a unit test,

@@ -2,20 +2,21 @@
  * First-run onboarding wizard.
  *
  * Walks the user through the things the app needs before it's useful:
- *   1. Configuring an LLM provider (API key + per-agent model selection).
- *   2. Installing a framework (a ZIP that supplies the agent's prompts and
+ *   1. Welcome.
+ *   2. Configuring an LLM provider (API key + per-agent model selection).
+ *   3. Picking a TTS voice.
+ *   4. Installing a framework (a ZIP that supplies the agent's prompts and
  *      sandbox content — the app ships none by default).
- *   3. Setting up their profile: an optional chastity lock and a first
- *      pass at their gear inventory.
  *
- * The framework step is a small flow: pick from the gallery (or a URL / local
- * ZIP) → stage → configure the framework's options → install. On finish,
- * `onComplete` is called so the app can swap to the main shell.
+ * The framework step is where the rest of the setup happens, and the
+ * framework does it: once its base is installed, its own onboarding
+ * script (`onboarding.js`) starts on a Stage and handles everything
+ * else — which optional parts to load, the user's profile and preferences,
+ * listing the gear they own. The wizard just hosts that script and, when
+ * it exits, calls `onComplete` so the app can swap to the main shell.
  */
 
-import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -26,24 +27,21 @@ import {
   Download,
   Eye,
   EyeOff,
-  FileUp,
   Link,
   Loader2,
-  Lock,
   PackageOpen,
   Rocket,
   Sparkles,
-  X,
 } from "lucide-react";
 import { useSettings } from "@/lib/settings";
 import type { ProviderName } from "@/lib/types";
 import { AGENT_LABELS, PICKER_AGENTS, providerLabel, PROVIDER_LABELS } from "@/lib/models";
 import { ModelPicker } from "@/components/ModelPicker";
 import { ToggleField } from "@/components/ToggleField";
-import { FrameworkOptionsList } from "@/components/FrameworkOptions";
+import { VoiceStep } from "@/components/VoiceStep";
+import { SetupStage, type SetupOutcome } from "@/components/SetupStage";
 import {
   PREDEFINED_FRAMEWORKS,
-  defaultChoices,
   discardStaged,
   fetchFrameworkInfo,
   formatBytes,
@@ -53,29 +51,17 @@ import {
   stageFromFile,
   stageFromUrl,
   summarizeImportResult,
-  type FrameworkChoices,
   type FrameworkDownloadProgress,
   type ImportResult,
-  type StagedFramework,
 } from "@/lib/frameworks";
-import { fetchOnboardingState, importOnboardingAnswers } from "@/lib/onboarding";
-import { OnboardingFlow } from "@/components/OnboardingFlow";
-import { VoiceStep } from "@/components/VoiceStep";
-import { logActivity } from "@/lib/activity";
 
-type Step = "welcome" | "models" | "voice" | "framework" | "profile" | "questions";
+type Step = "welcome" | "models" | "voice" | "framework";
 
-const STEP_ORDER: Step[] = [
-  "welcome",
-  "models",
-  "voice",
-  "framework",
-  "profile",
-  "questions",
-];
+const STEP_ORDER: Step[] = ["welcome", "models", "voice", "framework"];
 
-/** Sub-state of the framework step. */
-type FrameworkPhase = "browse" | "config" | "installed";
+/** Sub-state of the framework step: pick → (install) → the framework's
+ *  setup script → done. */
+type FrameworkPhase = "browse" | "setup" | "done";
 
 interface OnboardingViewProps {
   onComplete: () => void;
@@ -89,50 +75,44 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
     openai: false,
   });
 
-  // Framework step state (shared across the phase machine).
+  // Framework step state.
   const [phase, setPhase] = useState<FrameworkPhase>("browse");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<FrameworkDownloadProgress | null>(
     null,
   );
-  const [staged, setStaged] = useState<StagedFramework | null>(null);
-  const [choices, setChoices] = useState<FrameworkChoices>({});
   const [result, setResult] = useState<ImportResult | null>(null);
+  /** A framework is installed (set on mount and after each install). */
+  const [installed, setInstalled] = useState(false);
+  /** How the setup script ended — shown on the done screen. */
+  const [setupNote, setSetupNote] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
   // Fetched gallery info per predefined URL (name + description + version).
   const [gallery, setGallery] = useState<
     Record<string, { name: string; description: string; version: string } | null>
   >({});
-  // Collapsible "install from URL" / "choose ZIP" panels.
+  // Collapsible "install from URL" / "choose ZIP" panel.
   const [urlOpen, setUrlOpen] = useState(false);
   const [urlDraft, setUrlDraft] = useState("");
-  // Framework onboarding questions (asked after install).
-  const [onboardingPending, setOnboardingPending] = useState(false);
-  // Bumped after a partial import so OnboardingFlow remounts and resumes
-  // from the imported answers.
-  const [flowKey, setFlowKey] = useState(0);
-  // Importing a previously exported answers store.
-  const [importingAnswers, setImportingAnswers] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
 
   // On mount: if a framework is already installed, jump straight to the
-  // "installed" phase so re-running onboarding reflects reality. Also
-  // pre-fill the gallery info. If something is staged (e.g. the user
-  // re-ran onboarding mid-config), resume at the config phase.
+  // "done" phase so re-running onboarding reflects reality. Anything left
+  // in the staging area (an interrupted install) is dropped — picking a
+  // framework again is one click. Also pre-fill the gallery info.
   useEffect(() => {
     void (async () => {
-      const [installed, stagedFw] = await Promise.all([
+      const [already, stagedFw] = await Promise.all([
         isFrameworkInstalled(),
         getStaged(),
       ]);
-      if (stagedFw) {
-        setStaged(stagedFw);
-        setChoices(defaultChoices(stagedFw.config));
-        setPhase("config");
-      } else if (installed) {
-        setPhase("installed");
+      if (already) {
+        setPhase("done");
+        setInstalled(true);
       }
-      // Fetch gallery info for each predefined framework (best-effort).
+      if (stagedFw) await discardStaged().catch(() => {});
       const entries = await Promise.all(
         PREDEFINED_FRAMEWORKS.map(async ({ url }) => [
           url,
@@ -143,53 +123,16 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
     })();
   }, []);
 
-  // Load the framework's onboarding questions once the framework step is
-  // relevant (mounted with an installed framework, or after install). The
-  // profile step needs the same gate to decide where its Next goes.
-  useEffect(() => {
-    if (step !== "framework" && step !== "profile" && step !== "questions") return;
-    void refreshOnboardingPending();
-  }, [step]);
+  // ── Staging + install actions ─────────────────────────────────────
 
-  // ── Staging actions ──────────────────────────────────────────────────
-
-  // Re-check whether the (newly) installed framework has unanswered
-  // onboarding questions. Returns the pending count so install handlers
-  // can route to the questions step in the same tick — the `onboardingPending`
-  // state alone is stale right after a setState.
-  const refreshOnboardingPending = async (): Promise<boolean> => {
-    try {
-      const state = await fetchOnboardingState();
-      const pending = state.pending_count > 0;
-      setOnboardingPending(pending);
-      return pending;
-    } catch {
-      setOnboardingPending(false);
-      return false;
-    }
-  };
-
-  /** Adopt a previously exported answers store instead of re-answering. */
-  const handleImportAnswers = async () => {
-    setImportError(null);
-    setImportingAnswers(true);
-    try {
-      const selected = await openDialog({
-        multiple: false,
-        filters: [{ name: "JSON", extensions: ["json"] }],
-      });
-      if (!selected) return; // user cancelled
-      const path = typeof selected === "string" ? selected : selected[0];
-      const state = await importOnboardingAnswers(path);
-      // A full import completes onboarding; a partial one leaves the
-      // missing questions to answer — remount the flow to resume from it.
-      if (state.pending_count === 0) onComplete();
-      else setFlowKey((k) => k + 1);
-    } catch (e) {
-      setImportError(String(e));
-    } finally {
-      setImportingAnswers(false);
-    }
+  /** Install what is staged, then hand over to the framework's setup
+   *  script when it ships one. */
+  const runInstall = async (): Promise<void> => {
+    const res = await installStaged();
+    setResult(res);
+    setInstalled(true);
+    setSetupNote(null);
+    setPhase(res.setup ? "setup" : "done");
   };
 
   const handleStageUrl = async (url: string) => {
@@ -199,18 +142,13 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
     setProgress(null);
     setBusy(true);
     try {
-      const fw = await stageFromUrl(trimmed, (p) => setProgress(p));
-      setStaged(fw);
-      setChoices(defaultChoices(fw.config));
+      await stageFromUrl(trimmed, (p) => setProgress(p));
       setProgress(null);
-      setPhase(fw.config.options.length > 0 ? "config" : "browse");
-      // If there are no options to configure, install immediately.
-      if (fw.config.options.length === 0) {
-        await runInstall(fw, {});
-      }
+      await runInstall();
     } catch (e) {
       setError(String(e));
     } finally {
+      setProgress(null);
       setBusy(false);
     }
   };
@@ -221,12 +159,7 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
     try {
       const fw = await stageFromFile();
       if (!fw) return; // user cancelled the dialog
-      setStaged(fw);
-      setChoices(defaultChoices(fw.config));
-      setPhase(fw.config.options.length > 0 ? "config" : "browse");
-      if (fw.config.options.length === 0) {
-        await runInstall(fw, {});
-      }
+      await runInstall();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -234,50 +167,27 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
     }
   };
 
-  const runInstall = async (
-    fw: StagedFramework,
-    chosen: FrameworkChoices,
-  ): Promise<boolean> => {
-    setError(null);
-    setBusy(true);
-    try {
-      const res = await installStaged(chosen);
-      setResult(res);
-      setStaged(null);
-      setPhase("installed");
-      // The just-installed framework may ship onboarding questions — the
-      // questions step gate must reflect the NEW state, not the pre-install
-      // snapshot taken when this step mounted.
-      await refreshOnboardingPending();
-      return true;
-    } catch (e) {
-      setError(String(e));
-      // Stay in the config phase so the user can retry.
-      setStaged(fw);
-      setPhase(fw.config.options.length > 0 ? "config" : "browse");
-      return false;
-    } finally {
-      setBusy(false);
-    }
+  /** The setup script exited (or failed to start). */
+  const handleSetupDone = (outcome: SetupOutcome) => {
+    setPhase("done");
+    setSetupNote(
+      outcome.ok
+        ? null
+        : {
+            kind: "error",
+            text: outcome.reason ?? "The framework's setup script failed.",
+          },
+    );
   };
 
-  const handleApplyAndFinish = async () => {
-    let ok = true;
-    if (staged) ok = await runInstall(staged, choices);
-    if (!ok) return; // install failed — stay here, the error is shown
-    // Refresh the questions gate, then continue to the profile step (the
-    // questionnaire itself runs after it as the final onboarding step).
-    await refreshOnboardingPending();
-    setStep("profile");
-  };
-
-  const handleBackToBrowse = async () => {
-    // Discard whatever's staged and go back to the gallery.
-    await discardStaged().catch(() => {});
-    setStaged(null);
-    setChoices({});
-    setError(null);
-    setPhase("browse");
+  /** Leave the setup script before it is finished: whatever it wrote
+   *  stays; it can be run again from Settings. */
+  const skipSetup = () => {
+    setPhase("done");
+    setSetupNote({
+      kind: "ok",
+      text: "Setup skipped — you can run it any time from Settings.",
+    });
   };
 
   // The main agent's provider must have an API key before we can continue
@@ -297,32 +207,13 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
     if (prev) setStep(prev);
   };
 
-  // The profile step is the last interactive one — its Next either runs the
-  // framework questionnaire (when pending) or finishes the wizard.
-  const profileNextAction = () => {
-    if (onboardingPending) {
-      goNext();
-    } else {
-      onComplete();
-    }
+  const next = () => {
+    if (step === "framework" && phase === "done") onComplete();
+    else goNext();
   };
-
-  // Footer-Next behaviour depends on the framework phase.
-  const frameworkNextLabel = () => (phase === "config" ? "Apply & finish" : "Next");
-  const frameworkNextDisabled =
-    step === "framework" && phase === "browse" && !staged;
-  const frameworkNextAction = () => {
-    if (phase === "config") {
-      void handleApplyAndFinish();
-    } else if (phase === "installed") {
-      // The profile step (chastity + inventory) comes between the framework
-      // and its questionnaire.
-      goNext();
-    } else {
-      goNext();
-    }
-  };
-
+  // On the framework step Next only leaves once a framework is installed.
+  const nextDisabled =
+    busy || (step === "models" && !mainKeyPresent) || (step === "framework" && !installed);
 
   return (
     <div className="h-full w-full overflow-y-auto bg-[var(--color-background)]">
@@ -359,7 +250,7 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
         </div>
 
         {/* ── Step body ─────────────────────────────────────────── */}
-        <div className="flex-1">
+        <div className="flex-1 flex flex-col min-h-0">
           {step === "welcome" && <WelcomeStep />}
           {step === "models" && (
             <ModelsStep
@@ -372,17 +263,41 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
             />
           )}
           {step === "voice" && <VoiceStep />}
-          {step === "framework" && (
+          {step === "framework" && phase === "setup" && (
+            // The framework's own onboarding script, live on a Stage. It
+            // needs room: the wizard's footer steps aside while it runs.
+            <div className="flex flex-1 flex-col min-h-[70vh]">
+              <div className="mb-3 flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-xl font-semibold tracking-tight">
+                    Setting up {result?.name ?? "the framework"}
+                  </h2>
+                  <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
+                    The framework takes it from here — it may ask about the
+                    parts you want, your profile and your gear.
+                  </p>
+                </div>
+                <button
+                  onClick={skipSetup}
+                  className="shrink-0 text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
+                >
+                  Skip setup
+                </button>
+              </div>
+              <div className="flex min-h-0 flex-1 flex-col rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
+                <SetupStage className="min-h-0 flex-1" onDone={handleSetupDone} />
+              </div>
+            </div>
+          )}
+          {step === "framework" && phase !== "setup" && (
             <FrameworkStep
               phase={phase}
               gallery={gallery}
               busy={busy}
               error={error}
               progress={progress}
-              staged={staged}
-              choices={choices}
-              onChoicesChange={setChoices}
               result={result}
+              setupNote={setupNote}
               urlOpen={urlOpen}
               onToggleUrl={() => setUrlOpen((o) => !o)}
               urlDraft={urlDraft}
@@ -390,101 +305,58 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
               onInstallPremade={handleStageUrl}
               onInstallFromUrl={() => handleStageUrl(urlDraft)}
               onChooseFile={handleStageFile}
-              onBackToBrowse={handleBackToBrowse}
             />
-          )}
-          {step === "profile" && <ProfileStep />}
-          {step === "questions" && (
-            <div className="space-y-4">
-              <div>
-                <h1 className="text-lg font-bold">A few questions first</h1>
-                <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-                  The framework uses these answers to customize your training
-                  from the start — the agent reads them later, so it won't
-                  re-ask in chat.
-                </p>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => void handleImportAnswers()}
-                    disabled={importingAnswers}
-                    className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] disabled:opacity-50 inline-flex items-center gap-2"
-                  >
-                    {importingAnswers ? (
-                      <Loader2 size={14} className="animate-spin" />
-                    ) : (
-                      <FileUp size={14} />
-                    )}
-                    Import previous answers (.json)
-                  </button>
-                  <span className="text-xs text-[var(--color-muted-foreground)]">
-                    Exported from another install? Import it — questions the
-                    file doesn't answer are still asked.
-                  </span>
-                </div>
-                {importError && (
-                  <p className="text-xs text-[var(--color-danger)] flex items-start gap-1.5 mt-2">
-                    <AlertCircle size={14} className="mt-0.5 shrink-0" />
-                    <span className="break-words">{importError}</span>
-                  </p>
-                )}
-              </div>
-              <OnboardingFlow key={flowKey} onFinish={onComplete} />
-            </div>
           )}
         </div>
 
         {/* ── Footer nav ────────────────────────────────────────── */}
-        <div className="flex items-center justify-between gap-2 pt-8 mt-8 border-t border-[var(--color-border)]">
-          <div>
-            {stepIndex > 0 && (
+        {!(step === "framework" && phase === "setup") && (
+          <div className="flex items-center justify-between gap-2 pt-8 mt-8 border-t border-[var(--color-border)]">
+            <div>
+              {stepIndex > 0 && (
+                <button
+                  onClick={goBack}
+                  className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] inline-flex items-center gap-2"
+                >
+                  <ArrowLeft size={14} />
+                  Back
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              {step === "welcome" && (
+                <button
+                  onClick={onComplete}
+                  className="text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
+                >
+                  Skip setup
+                </button>
+              )}
+              {step === "framework" && phase === "browse" && (
+                <button
+                  onClick={onComplete}
+                  className="text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
+                >
+                  Skip, install later
+                </button>
+              )}
+              {step === "voice" && (
+                <button
+                  onClick={goNext}
+                  className="text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
+                >
+                  Skip for now
+                </button>
+              )}
               <button
-                onClick={goBack}
-                className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] inline-flex items-center gap-2"
-              >
-                <ArrowLeft size={14} />
-                Back
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-3">
-            {step === "welcome" && (
-              <button
-                onClick={onComplete}
-                className="text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
-              >
-                Skip setup
-              </button>
-            )}
-            {step === "framework" && phase === "browse" && (
-              <button
-                onClick={onComplete}
-                className="text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
-              >
-                Skip, install later
-              </button>
-            )}
-            {step === "voice" && (
-              <button
-                onClick={goNext}
-                className="text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] underline hover:no-underline"
-              >
-                Skip for now
-              </button>
-            )}
-            {step !== "questions" && (
-              <button
-                onClick={step === "profile" ? profileNextAction : frameworkNextAction}
-                disabled={
-                  (step === "models" && !mainKeyPresent) ||
-                  frameworkNextDisabled ||
-                  busy
-                }
+                onClick={next}
+                disabled={nextDisabled}
                 className="px-4 py-2 text-sm rounded-md bg-[var(--color-pink-400)] text-[var(--color-primary-foreground)] hover:bg-[var(--color-pink-500)] disabled:opacity-50 inline-flex items-center gap-2"
               >
                 {step === "framework" ? (
                   <>
                     <Rocket size={14} />
-                    {frameworkNextLabel()}
+                    {phase === "done" ? "Finish" : "Next"}
                   </>
                 ) : (
                   <>
@@ -493,9 +365,9 @@ export function OnboardingView({ onComplete }: OnboardingViewProps) {
                   </>
                 )}
               </button>
-            )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );
@@ -533,12 +405,7 @@ function WelcomeStep() {
         <FeatureCard
           icon={<PackageOpen size={16} />}
           title="Install a framework"
-          body="A framework is a ZIP with the agent's prompts and sandbox content, organised into a base plus optional parts you can toggle."
-        />
-        <FeatureCard
-          icon={<Lock size={16} />}
-          title="Set up your profile"
-          body="Optionally lock a chastity device with a hidden code, and list the gear you own so the agent knows what to work with."
+          body="A framework is a ZIP with the agent's prompts and sandbox content. Its own setup script then walks you through the rest — the parts you want, your profile, the gear you own."
         />
       </div>
     </div>
@@ -716,7 +583,7 @@ function MissingKeyHint({
 }
 
 // ---------------------------------------------------------------------------
-// Framework step (browse → config → installed)
+// Framework step (browse → done; the setup script runs between them)
 // ---------------------------------------------------------------------------
 
 interface FrameworkStepProps {
@@ -728,10 +595,8 @@ interface FrameworkStepProps {
   busy: boolean;
   error: string | null;
   progress: FrameworkDownloadProgress | null;
-  staged: StagedFramework | null;
-  choices: FrameworkChoices;
-  onChoicesChange: (c: FrameworkChoices) => void;
   result: ImportResult | null;
+  setupNote: { kind: "ok" | "error"; text: string } | null;
   urlOpen: boolean;
   onToggleUrl: () => void;
   urlDraft: string;
@@ -739,17 +604,14 @@ interface FrameworkStepProps {
   onInstallPremade: (url: string) => void;
   onInstallFromUrl: () => void;
   onChooseFile: () => void;
-  onBackToBrowse: () => void;
 }
 
 function FrameworkStep(props: FrameworkStepProps) {
-  if (props.phase === "config" && props.staged) {
-    return <FrameworkConfigStep {...props} staged={props.staged} />;
-  }
-  if (props.phase === "installed") {
-    return <FrameworkInstalledStep result={props.result} />;
-  }
-  return <FrameworkBrowseStep {...props} />;
+  return props.phase === "done" ? (
+    <FrameworkDoneStep result={props.result} setupNote={props.setupNote} />
+  ) : (
+    <FrameworkBrowseStep {...props} />
+  );
 }
 
 // ── Browse ──
@@ -784,8 +646,8 @@ function FrameworkBrowseStep({
           Install a framework
         </h2>
         <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-          Pick a framework below. It's downloaded and unpacked first, then
-          you can configure its options before it's applied.
+          Pick a framework below. It's downloaded and installed first, then
+          its own setup takes over.
         </p>
       </div>
 
@@ -911,69 +773,24 @@ function FrameworkBrowseStep({
       )}
 
       <div className="rounded-lg bg-[var(--color-surface-muted)] border border-[var(--color-border)] p-3 text-xs text-[var(--color-muted-foreground)]">
-        A framework is a base of prompts + agent files, plus optional parts
-        you toggle on. After picking one, you configure the parts before it's
-        applied. Re-installing over an existing framework updates it in place.
+        A framework is a base of prompts + agent files plus optional parts.
+        After the base is installed, the framework's setup script runs: it
+        loads the parts you choose and sets up your profile. Re-installing
+        over an existing framework updates it in place.
       </div>
     </div>
   );
 }
 
-// ── Config ──
+// ── Done ──
 
-function FrameworkConfigStep({
-  staged,
-  choices,
-  onChoicesChange,
-  onBackToBrowse,
-  busy,
-  error,
-}: FrameworkStepProps & { staged: StagedFramework }) {
-  return (
-    <div className="space-y-5">
-      <div>
-        <h2 className="text-xl font-semibold tracking-tight">
-          Configure {staged.manifest.name}
-        </h2>
-        <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-          {staged.manifest.description}
-        </p>
-      </div>
-
-      <FrameworkOptionsList
-        options={staged.config.options}
-        choices={choices}
-        onChange={onChoicesChange}
-      />
-
-      {error && (
-        <p className="text-xs text-[var(--color-danger)] flex items-start gap-1.5">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" />
-          <span className="break-words">{error}</span>
-        </p>
-      )}
-
-      <div className="flex items-center gap-2">
-        <button
-          onClick={onBackToBrowse}
-          disabled={busy}
-          className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] disabled:opacity-50"
-        >
-          Back
-        </button>
-        <p className="text-xs text-[var(--color-muted-foreground)]">
-          {busy
-            ? "Installing…"
-            : "Choose your options, then Apply & finish in the footer."}
-        </p>
-      </div>
-    </div>
-  );
-}
-
-// ── Installed ──
-
-function FrameworkInstalledStep({ result }: { result: ImportResult | null }) {
+function FrameworkDoneStep({
+  result,
+  setupNote,
+}: {
+  result: ImportResult | null;
+  setupNote: { kind: "ok" | "error"; text: string } | null;
+}) {
   return (
     <div className="space-y-5">
       <div>
@@ -995,324 +812,22 @@ function FrameworkInstalledStep({ result }: { result: ImportResult | null }) {
           </span>
         </p>
       )}
+      {setupNote && (
+        <p
+          className={`text-xs flex items-start gap-1.5 ${
+            setupNote.kind === "error"
+              ? "text-[var(--color-danger)]"
+              : "text-[var(--color-muted-foreground)]"
+          }`}
+        >
+          {setupNote.kind === "error" ? (
+            <AlertCircle size={14} className="mt-0.5 shrink-0" />
+          ) : (
+            <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
+          )}
+          <span className="break-words">{setupNote.text}</span>
+        </p>
+      )}
     </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Profile step (chastity lock + inventory first pass) — both optional
-// ---------------------------------------------------------------------------
-
-interface SetupItem {
-  id: number;
-  name: string;
-  category: string | null;
-  quantity: number;
-}
-
-/** Mirrors the backend `inventory_import_csv` result. */
-interface CsvImportResult {
-  items_added: number;
-  items_updated: number;
-  wishlist_added: number;
-  wishlist_updated: number;
-  note: string | null;
-}
-
-function ProfileStep() {
-  return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-xl font-semibold tracking-tight">
-          Your setup
-        </h2>
-        <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-          Both of these are optional — you can skip ahead and change everything
-          later.
-        </p>
-      </div>
-      <ChastitySetup />
-      <InventorySetup />
-    </div>
-  );
-}
-
-function ChastitySetup() {
-  const [secret, setSecret] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [locked, setLocked] = useState(false);
-
-  // Locking is always available — re-locking simply sets a fresh code.
-  const lock = async () => {
-    const trimmed = secret.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await invoke("chastity_lock", { secret: trimmed });
-      setSecret("");
-      setLocked(true);
-      await logActivity("chastity", "lock", "onboarding setup");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <section className="border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)] p-4 space-y-3">
-      <div className="flex items-start gap-3">
-        <div className="size-8 rounded-md bg-[var(--color-pink-100)] text-[var(--color-pink-700)] grid place-items-center shrink-0">
-          <Lock size={16} />
-        </div>
-        <div className="min-w-0">
-          <h3 className="text-sm font-medium">Chastity lock</h3>
-          <p className="text-xs text-[var(--color-muted-foreground)] mt-0.5">
-            Lock a real device (a lockbox, a cage…) with a secret code. The app
-            hides the code — once locked, only the agent can release you, and it
-            decides when through your training.
-          </p>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="password"
-          value={secret}
-          onChange={(e) => setSecret(e.target.value)}
-          placeholder="Code the device locks with"
-          autoComplete="off"
-          spellCheck={false}
-          disabled={busy}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              void lock();
-            }
-          }}
-          className="flex-1 min-w-[200px] font-mono text-sm border border-[var(--color-border)] rounded-md px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-[var(--color-pink-300)]"
-        />
-        <button
-          onClick={() => void lock()}
-          disabled={busy || !secret.trim()}
-          className="px-3 py-2 text-sm rounded-md bg-[var(--color-pink-400)] text-[var(--color-primary-foreground)] hover:bg-[var(--color-pink-500)] disabled:opacity-50 inline-flex items-center gap-2"
-        >
-          {busy ? <Loader2 size={14} className="animate-spin" /> : <Lock size={14} />}
-          Lock
-        </button>
-      </div>
-      {locked && (
-        <p className="text-xs text-[var(--color-success)] flex items-start gap-1.5">
-          <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
-          <span>Locked — only the agent can release you now.</span>
-        </p>
-      )}
-      {error && (
-        <p className="text-xs text-[var(--color-danger)] flex items-start gap-1.5">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" />
-          <span className="break-words">{error}</span>
-        </p>
-      )}
-    </section>
-  );
-}
-
-function InventorySetup() {
-  const [items, setItems] = useState<SetupItem[] | null>(null);
-  const [categories, setCategories] = useState<string[]>([]);
-  const [name, setName] = useState("");
-  const [category, setCategory] = useState("");
-  const [quantity, setQuantity] = useState("1");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [csvBusy, setCsvBusy] = useState(false);
-  const [importNote, setImportNote] = useState<string | null>(null);
-
-  const load = useCallback(() => {
-    Promise.all([
-      invoke<SetupItem[]>("inventory_list_items"),
-      invoke<string[]>("inventory_list_categories"),
-    ])
-      .then(([it, cats]) => {
-        setItems(it);
-        setCategories(cats);
-      })
-      .catch(() => setItems([]));
-  }, []);
-  useEffect(load, [load]);
-
-  const add = async () => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const item = await invoke<SetupItem>("inventory_add_item", {
-        name: trimmed,
-        category: category.trim() || null,
-        quantity: quantity ? parseInt(quantity, 10) || 1 : null,
-        notes: null,
-      });
-      await logActivity("inventory", "add_item", `#${item.id} ${item.name}`);
-      setName("");
-      setQuantity("1");
-      load();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const remove = async (id: number) => {
-    try {
-      await invoke("inventory_remove_item", { id });
-      await logActivity("inventory", "remove_item", `#${id}`);
-      load();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-
-  /** Merge a CSV previously exported from the Inventory tab (same format). */
-  const importCsv = async () => {
-    setCsvBusy(true);
-    setError(null);
-    setImportNote(null);
-    try {
-      const selected = await openDialog({
-        multiple: false,
-        filters: [{ name: "CSV", extensions: ["csv"] }],
-      });
-      if (!selected) return;
-      const path = typeof selected === "string" ? selected : selected[0];
-      const res = await invoke<CsvImportResult>("inventory_import_csv", {
-        path,
-      });
-      const added = res.items_added + res.wishlist_added;
-      const updated = res.items_updated + res.wishlist_updated;
-      await logActivity("inventory", "import_csv", `+${added} new, ${updated} updated`);
-      setImportNote(`Imported ${added} new, updated ${updated}.`);
-      load();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setCsvBusy(false);
-    }
-  };
-
-  return (
-    <section className="border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)] p-4 space-y-3">
-      <div className="flex items-start gap-3">
-        <div className="size-8 rounded-md bg-[var(--color-pink-100)] text-[var(--color-pink-700)] grid place-items-center shrink-0">
-          <PackageOpen size={16} />
-        </div>
-        <div className="min-w-0">
-          <h3 className="text-sm font-medium">Your gear</h3>
-          <p className="text-xs text-[var(--color-muted-foreground)] mt-0.5">
-            List what you own — the agent reads your inventory to tailor
-            training to your toys. You can edit the full list any time from the
-            Inventory tab.
-          </p>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="e.g. Silicone dildo"
-          disabled={busy}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              void add();
-            }
-          }}
-          className="flex-1 min-w-[160px] text-sm border border-[var(--color-border)] rounded-md px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-[var(--color-pink-300)]"
-        />
-        <input
-          list="onboarding-categories"
-          value={category}
-          onChange={(e) => setCategory(e.target.value)}
-          placeholder="Category (optional)"
-          disabled={busy}
-          className="w-40 text-sm border border-[var(--color-border)] rounded-md px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-[var(--color-pink-300)]"
-        />
-        <datalist id="onboarding-categories">
-          {categories.map((c) => (
-            <option key={c} value={c} />
-          ))}
-        </datalist>
-        <input
-          type="number"
-          min={1}
-          value={quantity}
-          onChange={(e) => setQuantity(e.target.value)}
-          disabled={busy}
-          className="w-16 text-sm border border-[var(--color-border)] rounded-md px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-[var(--color-pink-300)]"
-        />
-        <button
-          onClick={() => void add()}
-          disabled={busy || !name.trim()}
-          className="px-3 py-2 text-sm rounded-md bg-[var(--color-pink-400)] text-[var(--color-primary-foreground)] hover:bg-[var(--color-pink-500)] disabled:opacity-50"
-        >
-          Add
-        </button>
-        <button
-          onClick={() => void importCsv()}
-          disabled={csvBusy}
-          className="px-3 py-2 text-sm rounded-md border border-[var(--color-border)] hover:bg-[var(--color-pink-50)] disabled:opacity-50 inline-flex items-center gap-2"
-        >
-          {csvBusy && <Loader2 size={14} className="animate-spin" />}
-          Import CSV
-        </button>
-      </div>
-
-      {importNote && (
-        <p className="text-xs text-[var(--color-success)]">{importNote}</p>
-      )}
-
-      {items === null ? (
-        <Loader2 size={14} className="animate-spin text-[var(--color-muted-foreground)]" />
-      ) : items.length > 0 ? (
-        <ul className="flex flex-wrap gap-2">
-          {items.map((it) => (
-            <li
-              key={it.id}
-              className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-full border border-[var(--color-border)] text-xs"
-            >
-              <span>
-                {it.name}
-                {it.quantity > 1 && <span className="opacity-60"> ×{it.quantity}</span>}
-                {it.category && (
-                  <span className="opacity-60"> · {it.category}</span>
-                )}
-              </span>
-              <button
-                onClick={() => void remove(it.id)}
-                className="size-4 grid place-items-center rounded-full text-[var(--color-muted-foreground)] hover:bg-[var(--color-pink-100)] hover:text-[var(--color-danger)]"
-                aria-label={`Remove ${it.name}`}
-              >
-                <X size={12} />
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="text-xs text-[var(--color-muted-foreground)]">
-          Nothing added yet.
-        </p>
-      )}
-
-      {error && (
-        <p className="text-xs text-[var(--color-danger)] flex items-start gap-1.5">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" />
-          <span className="break-words">{error}</span>
-        </p>
-      )}
-    </section>
   );
 }

@@ -1,0 +1,40 @@
+{
+  "types": [
+    {
+      "id": "toy",
+      "name": "Toy",
+      "description": "Something you play with.",
+      "tags": ["quiet", "loud", "discreet"],
+      "metadata": [
+        { "id": "size", "label": "Size", "type": "number", "unit": "cm", "min": 0 },
+        { "id": "color", "label": "Color", "type": "string" },
+        { "id": "favorite", "label": "Favorite", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "id": "plug",
+      "name": "Plug",
+      "parent": "toy",
+      "description": "An insertable toy.",
+      "tags": ["insertable"],
+      "metadata": [{ "id": "vibrates", "label": "Vibrates", "type": "bool", "default": false }]
+    },
+    {
+      "id": "restraint",
+      "name": "Restraint",
+      "description": "Cuffs, rope, ties.",
+      "tags": ["rope", "cuffs", "collar"],
+      "metadata": [
+        { "id": "material", "label": "Material", "type": "string", "required": true },
+        { "id": "lockable", "label": "Lockable", "type": "bool" }
+      ]
+    },
+    {
+      "id": "care",
+      "name": "Care item",
+      "description": "Aftercare and hygiene supplies.",
+      "tags": ["aftercare", "hygiene"],
+      "metadata": [{ "id": "quantity", "label": "How many", "type": "number", "unit": "pcs", "min": 0, "default": 1 }]
+    }
+  ]
+}

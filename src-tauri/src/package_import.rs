@@ -1,37 +1,41 @@
 //! Framework import: extract a framework ZIP into the app's data
-//! directories, honouring a mandatory [`package_manifest::Manifest`] and an
-//! optional [`package_manifest::Config`].
+//! directories, honouring the mandatory [`package_manifest::Manifest`].
 //!
 //! A framework ZIP has the layout:
 //!
 //! ```text
 //! manifest.json          (required) identity + version + merge globs
-//! config.json            (optional) install-time option groups → parts
 //! base/
 //!   prompts/             → <data_dir>/prompts/        (prompt store)
 //!   agent_files/         → <data_dir>/agent_data/     (sandbox root)
+//!   agent_files/onboarding.js|.ts   (optional) the setup script
 //! <partA>/
-//!   prompts/             → … (only when the part is selected)
+//!   prompts/             → … (only once the setup script loads the part)
 //!   agent_files/         → …
 //! <partB>/ …
 //! ```
 //!
-//! `base/` is always installed. Each option group in `config.json` maps a
-//! user choice to a part folder; the selected parts are installed alongside
-//! base. Globs in the manifest (`owned_files` / `preserve` / `remove`) are
-//! matched against destination-relative paths, exactly as before.
+//! `base/` is always installed. Every other part folder is the onboarding
+//! script's call: it starts right after the base install and loads what
+//! the user chose through `tm:setup.load(part, filter?)` — the same merge
+//! this module performs, optionally limited to the files a
+//! destination-relative glob selects. What was loaded is recorded on the
+//! installed-framework record as [`LoadedPart`] entries, and an update
+//! re-applies exactly those before the script runs again. Manifest globs
+//! (`owned_files` / `preserve` / `remove`) are matched against
+//! destination-relative paths, exactly as before.
 //!
 //! ## Pipeline
 //!
-//! Install is split into two phases so the UI can show the config options
-//! before committing:
-//!
-//! 1. **Stage** ([`stage_zip_input`]): extract the ZIP to a temp dir, parse
-//!    the manifest + config. No writes to the live data folders.
-//! 2. **Install** ([`install_framework`]): given the staged root + the user's
-//!    choices, run cleanup (`remove` + `owned_files` pruning on update),
-//!    merge `base/` + the selected parts into prompts/ + agent_data/
-//!    (honouring `preserve`), and write the installed-framework record.
+//! 1. **Stage** ([`stage_to_persistent`]): extract the ZIP into the
+//!    staging dir, parse the manifest, validate the setup script. No
+//!    writes to the live data folders.
+//! 2. **Install** ([`install_framework`]): run cleanup (`remove` +
+//!    `owned_files` pruning on update), merge `base/` + the previously
+//!    loaded parts into prompts/ + agent_data/ (honouring `preserve`), and
+//!    write the installed-framework record. The staged package then moves
+//!    to [`installed_pkg_dir`]: the setup script's `load`/`unload` read
+//!    parts from it, now and on every later "run setup again".
 
 use std::collections::HashSet;
 use std::fs;
@@ -40,12 +44,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
-use serde_json::Value as JsonValue;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::package_manifest::{
     self, cleanup_before_merge, installed_from_manifest, write_installed_framework, Cleanup,
-    Config, GlobSet, Manifest, MergeRoots,
+    GlobSet, LoadedPart, Manifest, MergeRoots,
 };
 use crate::AppState;
 
@@ -73,69 +76,352 @@ pub struct ImportResult {
     /// Whether this install was an update (same framework id already
     /// installed) or a fresh install.
     pub updated: bool,
+    /// The installed framework ships an onboarding script — it has not
+    /// run for this install yet; start it (`crate::setup::start_setup_script`).
+    pub setup: bool,
     /// Optional human-readable note.
     pub note: Option<String>,
 }
 
-/// The framework identity + config surfaced to the UI after staging (so the
-/// options screen can render before any install happens).
+/// The framework identity surfaced to the UI after staging (so the
+/// install step can say what it will install before anything is written).
 #[derive(Serialize, Clone, Debug)]
 pub struct StagedFramework {
     pub manifest: Manifest,
-    pub config: Config,
     /// Update-channel URL this was staged from ("" for a local-ZIP stage).
     pub source_url: String,
+    /// The package ships an onboarding script (`base/agent_files/onboarding.js|.ts`).
+    pub has_setup: bool,
 }
 
 // ---------------------------------------------------------------------------
-// Staging (extract + parse, no writes to live dirs)
+// Part names, filters, and the merge primitives the install and
+// `tm:setup` share
 // ---------------------------------------------------------------------------
 
-// The staging pipeline lives in [`stage_to_persistent`] further down (it
-// needs the persistent `staging_dir` + `source_url`). Install is below.
+/// A loadable part name: one folder name (no separators, not `.`/`..`,
+/// not hidden) other than `base`, which is always installed.
+pub(crate) fn is_part_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name != "base"
+        && !name.contains(['/', '\\'])
+        && !name.starts_with('.')
+        && name.trim() == name
+}
+
+/// Compile a part filter — a destination-relative glob in the manifest's
+/// glob language (`rules/*.md`, `prompts/*.md`, `hypnos/**`); [`filter_keeps`]
+/// says how it routes between a part's two folders. `None` for no filter.
+pub(crate) fn compile_filter(filter: Option<&str>) -> Result<Option<GlobSet>, String> {
+    let Some(filter) = normalize_filter(filter) else {
+        return Ok(None);
+    };
+    let set = GlobSet::new(&[filter.clone()]);
+    if set.is_empty() {
+        return Err(format!("`{filter}` is not a valid glob"));
+    }
+    Ok(Some(set))
+}
+
+/// The canonical spelling of a part filter (trimmed, a leading `./`
+/// dropped) — what [`compile_filter`] matches and what loaded-part
+/// records and `loaded()`/`unload` compare. `None` for no filter.
+pub(crate) fn normalize_filter(filter: Option<&str>) -> Option<String> {
+    let filter = filter.map(str::trim).filter(|f| !f.is_empty())?;
+    Some(filter.strip_prefix("./").unwrap_or(filter).to_string())
+}
+
+/// Every part folder a package ships — top-level directories other than
+/// `base` holding a `prompts/` or `agent_files/` folder (what `load`
+/// could copy), sorted. Hidden folders (`.git` & co.) never count.
+pub(crate) fn list_parts(pkg_root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(pkg_root) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| is_part_name(name))
+        .filter(|name| {
+            let dir = pkg_root.join(name);
+            dir.join("prompts").is_dir() || dir.join("agent_files").is_dir()
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+/// Whether a compiled filter keeps the file at dest-relative `rel` of a
+/// part. A filter names a path inside the part, so it matches the file's
+/// own path in either folder — and, with the folder's prefix spelled out
+/// (`prompts/<rel>`, `agent_files/<rel>`), that folder alone.
+pub(crate) fn filter_keeps(filter: Option<&GlobSet>, is_prompt: bool, rel: &str) -> bool {
+    match filter {
+        None => true,
+        Some(set) => {
+            let prefixed = if is_prompt {
+                format!("prompts/{rel}")
+            } else {
+                format!("agent_files/{rel}")
+            };
+            set.matches(rel) || set.matches(&prefixed)
+        }
+    }
+}
+
+/// The manifest's spelling of a dest-relative file path: prompt-store
+/// files carry the `prompts/` prefix, sandbox files none.
+pub(crate) fn glob_key(is_prompt: bool, rel: &str) -> String {
+    if is_prompt {
+        format!("prompts/{rel}")
+    } else {
+        rel.to_string()
+    }
+}
+
+/// Every regular file under `dir` as forward-slash relative paths, in
+/// sorted order (merges and provider scans stay deterministic).
+/// Symlinks are skipped — never followed across the trust boundary an
+/// imported archive is.
+fn walk_rels(dir: &Path, rel: &str, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(meta) = entry.file_type() else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        if meta.is_dir() {
+            walk_rels(&entry.path(), &child, out);
+        } else if meta.is_file() {
+            out.push(child);
+        }
+    }
+}
+
+/// Every file a part folder of `pkg_root` ships: `(is_prompt, rel)`,
+/// unfiltered. `base` is addressed the same way as any other part.
+pub(crate) fn part_rels(pkg_root: &Path, part: &str) -> Vec<(bool, String)> {
+    let dir = pkg_root.join(part);
+    let mut out = Vec::new();
+    let mut rels = Vec::new();
+    walk_rels(&dir.join("prompts"), "", &mut rels);
+    out.extend(rels.drain(..).map(|rel| (true, rel)));
+    walk_rels(&dir.join("agent_files"), "", &mut rels);
+    out.extend(rels.drain(..).map(|rel| (false, rel)));
+    out
+}
+
+/// Merge `src` into `dest`, overwriting files that already exist unless
+/// a `preserve` glob matches them. `is_prompt` selects the manifest
+/// spelling of each file (`prompts/<rel>` or `<rel>`) the preserve globs
+/// are tested against; `keep` receives the bare dest-relative path and
+/// rejects files the copy skips. Parent directories are created only
+/// when a file is actually written, so a filtered merge never litters the
+/// destination with empty folders. Returns `(files_copied, files_preserved)`.
+pub(crate) fn merge_dir(
+    src: &Path,
+    dest: &Path,
+    is_prompt: bool,
+    preserve: &GlobSet,
+    keep: &dyn Fn(&str) -> bool,
+) -> io::Result<(usize, usize)> {
+    if !src.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut rels = Vec::new();
+    walk_rels(src, "", &mut rels);
+    let mut copied = 0usize;
+    let mut preserved = 0usize;
+    for rel in rels {
+        if !keep(&rel) {
+            continue;
+        }
+        let to = dest.join(&rel);
+        if to.exists() && !preserve.is_empty() && preserve.matches(&glob_key(is_prompt, &rel)) {
+            preserved += 1;
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src.join(&rel), &to)?;
+        copied += 1;
+    }
+    Ok((copied, preserved))
+}
+
+/// What a [`merge_part`] copy did — the shape `tm:setup.load` resolves
+/// with (`{ prompts, agentFiles, preserved }`).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Merged {
+    pub prompts: usize,
+    pub agent_files: usize,
+    /// Files left untouched because a `preserve` glob matched them.
+    pub preserved: usize,
+}
+
+/// Merge one part of the package (folder + optional filter) into the live
+/// roots — where the install's part pass and `tm:setup.load` both land.
+pub(crate) fn merge_part(
+    pkg_root: &Path,
+    part: &LoadedPart,
+    prompts_root: &Path,
+    agent_root: &Path,
+    preserve: &GlobSet,
+) -> io::Result<Merged> {
+    let filter = compile_filter(part.filter.as_deref()).map_err(io::Error::other)?;
+    let part_dir = pkg_root.join(&part.part);
+    let (prompts, prompts_preserved) = merge_dir(
+        &part_dir.join("prompts"),
+        prompts_root,
+        true,
+        preserve,
+        &|rel| filter_keeps(filter.as_ref(), true, rel),
+    )?;
+    let (agent, agent_preserved) = merge_dir(
+        &part_dir.join("agent_files"),
+        agent_root,
+        false,
+        preserve,
+        &|rel| filter_keeps(filter.as_ref(), false, rel),
+    )?;
+    Ok(Merged {
+        prompts,
+        agent_files: agent,
+        preserved: prompts_preserved + agent_preserved,
+    })
+}
+
+/// What [`unmerge_part`] took away.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unmerged {
+    /// Prompt-store files deleted (not restored from another provider).
+    pub prompts: usize,
+    /// Sandbox files deleted (not restored from another provider).
+    pub agent_files: usize,
+}
+
+/// Take loaded entries back out of the live roots (`tm:setup.unload`).
+///
+/// Every file the `removed` entries provide — within their filters — loses
+/// that provider: `base` and the `remaining` entries (in load order, so
+/// the latest load wins, as at install time) are checked for one that
+/// still ships the file, and its copy is restored over the dest file; a
+/// file nobody else provides is deleted. Files matching a `preserve` glob
+/// are never touched (user content). The part folders are read from
+/// `pkg_root`.
+pub(crate) fn unmerge_part(
+    pkg_root: &Path,
+    removed: &[LoadedPart],
+    remaining: &[LoadedPart],
+    prompts_root: &Path,
+    agent_root: &Path,
+    preserve: &GlobSet,
+) -> io::Result<Unmerged> {
+    let provides = |entry: &LoadedPart, is_prompt: bool, rel: &str| -> Option<PathBuf> {
+        let filter = compile_filter(entry.filter.as_deref()).ok().flatten();
+        if !filter_keeps(filter.as_ref(), is_prompt, rel) {
+            return None;
+        }
+        let file = pkg_root
+            .join(&entry.part)
+            .join(if is_prompt { "prompts" } else { "agent_files" })
+            .join(rel);
+        file.is_file().then_some(file)
+    };
+
+    let mut candidates = Vec::new();
+    for entry in removed {
+        candidates.extend(
+            part_rels(pkg_root, &entry.part)
+                .into_iter()
+                .filter(|(is_prompt, rel)| {
+                    compile_filter(entry.filter.as_deref())
+                        .map(|f| filter_keeps(f.as_ref(), *is_prompt, rel))
+                        .unwrap_or(true)
+                }),
+        );
+    }
+
+    let mut out = Unmerged::default();
+    for (is_prompt, rel) in candidates {
+        if !preserve.is_empty() && preserve.matches(&glob_key(is_prompt, &rel)) {
+            continue;
+        }
+        // The next provider down the stack, base first.
+        let mut restore = provides(
+            &LoadedPart {
+                part: "base".into(),
+                filter: None,
+            },
+            is_prompt,
+            &rel,
+        );
+        for entry in remaining {
+            if let Some(file) = provides(entry, is_prompt, &rel) {
+                restore = Some(file);
+            }
+        }
+        let dest = (if is_prompt { prompts_root } else { agent_root }).join(&rel);
+        match restore {
+            Some(src) if dest.is_file() => {
+                fs::copy(src, &dest)?;
+            }
+            None if dest.is_file() => {
+                fs::remove_file(&dest)?;
+                if is_prompt {
+                    out.prompts += 1;
+                } else {
+                    out.agent_files += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
 
 // ---------------------------------------------------------------------------
-// Install (merge base + selected parts into live dirs)
+// Install (merge base + loaded parts into live dirs)
 // ---------------------------------------------------------------------------
 
-/// Install a framework from an already-extracted root. Runs cleanup
-/// (`remove` + `owned_files` pruning on update), merges `base/` + the
-/// selected parts into the prompt store + agent sandbox (honouring
-/// `preserve`), and returns the import result.
+/// Install a framework from an already-extracted package root. Runs
+/// cleanup (`remove` + `owned_files` pruning on update), merges `base/` +
+/// the previously loaded parts into the prompt store + agent sandbox
+/// (honouring `preserve`), and returns the import result.
+///
+/// `parts` is the previous installed record's part list (same framework
+/// id): what the setup script loaded so far, re-applied so an update
+/// never drops the user's selection. Entries the new package no longer
+/// ships are skipped — and left off the new record. A fresh install
+/// passes `[]`: base lands, then the setup script loads the rest.
 ///
 /// `source_url` is saved into the installed record so update checks work
-/// later. `choices` is the user's config.json selection set, also saved.
-///
-/// `staged_root` = the extracted framework root containing `manifest.json`,
-/// `base/`, and any part folders. `data_dir` = `<app_data>`,
-/// `agent_root` = `<app_data>/agent_data`, `prompts_root` = `<app_data>/prompts`.
+/// later. `data_dir` = `<app_data>`, `agent_root` = `<app_data>/agent_data`,
+/// `prompts_root` = `<app_data>/prompts`.
 pub(crate) fn install_framework(
-    staged_root: &Path,
+    pkg_root: &Path,
     source_url: &str,
-    choices: &JsonValue,
     manifest: &Manifest,
-    config: &Config,
+    parts: &[LoadedPart],
     data_dir: &Path,
     agent_root: &Path,
     prompts_root: &Path,
 ) -> Result<ImportResult, String> {
     let bt0 = Instant::now();
 
-    let content_root = agent_root.to_path_buf();
-
-    // Resolve which parts to install from the config + choices.
-    let selected_parts = config.selected_parts(choices);
-    // base/ is always installed; selected parts after it (order matters only
-    // for last-wins on conflicts, which base-then-parts gives us).
-    let mut part_names: Vec<String> = vec!["base".to_string()];
-    part_names.extend(selected_parts.into_iter().filter(|p| {
-        // Guard against a choice accidentally naming "base" and against
-        // part folders that don't exist.
-        p != "base" && staged_root.join(p).is_dir()
-    }));
-
-    let mut note: Option<String> = None;
-    let base_dir = staged_root.join("base");
+    let base_dir = pkg_root.join("base");
     if !base_dir.is_dir() {
         return Err(
             "Framework ZIP is missing a 'base/' folder. The new layout requires \
@@ -152,16 +438,38 @@ pub(crate) fn install_framework(
         .map(|i| i.id == manifest.id)
         .unwrap_or(false);
 
+    // The parts this install lays down beyond base: the previously
+    // loaded ones the package still ships (last-wins order kept).
+    let mut applied: Vec<LoadedPart> = Vec::new();
+    for part in parts {
+        if is_part_name(&part.part) && pkg_root.join(&part.part).is_dir() && !applied.contains(part)
+        {
+            applied.push(part.clone());
+        }
+    }
+
     // Pre-merge cleanup: apply `remove` globs always, and `owned_files`
-    // pruning on a same-id update. The set of incoming rels is built from
-    // base + the selected parts (what this install will lay down).
-    let new_zip_rels = enumerate_install_rels(staged_root, &part_names);
+    // pruning on a same-id update. The set of incoming rels is what this
+    // install lays down — base plus the kept parts, filters honoured (a
+    // file a narrower filter no longer selects counts as absent).
+    let mut new_rels: HashSet<String> = HashSet::new();
+    for (is_prompt, rel) in part_rels(pkg_root, "base") {
+        new_rels.insert(glob_key(is_prompt, &rel));
+    }
+    for part in &applied {
+        let filter = compile_filter(part.filter.as_deref())?;
+        for (is_prompt, rel) in part_rels(pkg_root, &part.part) {
+            if filter_keeps(filter.as_ref(), is_prompt, &rel) {
+                new_rels.insert(glob_key(is_prompt, &rel));
+            }
+        }
+    }
     let roots = MergeRoots {
         prompts_root,
-        content_root: &content_root,
+        content_root: agent_root,
     };
     let Cleanup { removed, pruned } =
-        cleanup_before_merge(&roots, manifest, is_update, &new_zip_rels);
+        cleanup_before_merge(&roots, manifest, is_update, &new_rels);
     log::info!(
         "[install] cleanup: removed={}, pruned={}",
         removed,
@@ -175,21 +483,37 @@ pub(crate) fn install_framework(
     let mut prompts_files = 0usize;
     let mut agent_files = 0usize;
 
-    for part in &part_names {
-        let part_dir = staged_root.join(part);
-        let prompts_src = part_dir.join("prompts");
-        let agent_src = part_dir.join("agent_files");
-        if prompts_src.is_dir() {
-            let (n, p) = merge_dir(&prompts_src, prompts_root, "prompts/", &preserve)
-                .map_err(|e| format!("Failed to copy prompts ({}): {}", part, e))?;
+    // Base first, then the loaded parts in order (last-wins on a file
+    // more than one ships, which base-then-parts gives us).
+    let mut providers: Vec<LoadedPart> = vec![LoadedPart {
+        part: "base".into(),
+        filter: None,
+    }];
+    providers.extend(applied.iter().cloned());
+    for part in &providers {
+        let part_dir = pkg_root.join(&part.part);
+        let filter = compile_filter(part.filter.as_deref())?;
+        if part_dir.join("prompts").is_dir() {
+            let (n, p) = merge_dir(
+                &part_dir.join("prompts"),
+                prompts_root,
+                true,
+                &preserve,
+                &|rel| filter_keeps(filter.as_ref(), true, rel),
+            )
+            .map_err(|e| format!("Failed to copy prompts ({}): {}", part.part, e))?;
             prompts_files += n;
             preserved += p;
-        } else if part == "base" {
-            note = Some("No 'base/prompts/' folder found in framework.".to_string());
         }
-        if agent_src.is_dir() {
-            let (n, p) = merge_dir(&agent_src, &content_root, "", &preserve)
-                .map_err(|e| format!("Failed to copy agent_files ({}): {}", part, e))?;
+        if part_dir.join("agent_files").is_dir() {
+            let (n, p) = merge_dir(
+                &part_dir.join("agent_files"),
+                agent_root,
+                false,
+                &preserve,
+                &|rel| filter_keeps(filter.as_ref(), false, rel),
+            )
+            .map_err(|e| format!("Failed to copy agent_files ({}): {}", part.part, e))?;
             agent_files += n;
             preserved += p;
         }
@@ -197,69 +521,23 @@ pub(crate) fn install_framework(
 
     log::info!(
         "[install] merge ({} parts): prompts={}, agent={}, preserved={}",
-        part_names.len(),
+        applied.len() + 1,
         prompts_files,
         agent_files,
         preserved
     );
     log::info!("[install] took {:.2}s", bt0.elapsed().as_secs_f64());
 
-    // Record the installed framework (with source url + choices for later
-    // update checks and re-installs).
-    // Root-level onboarding.json (+ the subfiles its includes reference):
-    // install, or on update without one, remove. Include files the new flow
-    // no longer references are pruned so renamed/deleted subfiles don't
-    // linger. The old flow is resolved BEFORE the copy overwrites it.
-    let old_includes: Vec<String> = crate::onboarding::resolve_flow(data_dir, None)
-        .ok()
-        .flatten()
-        .map(|f| f.includes)
-        .unwrap_or_default();
-    let staged_flow = crate::onboarding::resolve_flow(staged_root, None)
-        .map_err(|e| format!("Failed to resolve onboarding: {e}"))?;
-    let staged_onboarding = staged_root.join("onboarding.json");
-    if let Some(flow) = &staged_flow {
-        std::fs::copy(&staged_onboarding, data_dir.join("onboarding.json"))
-            .map_err(|e| format!("Failed to copy onboarding.json: {e}"))?;
-        for rel in &flow.includes {
-            let dst = data_dir.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to copy onboarding include {rel}: {e}"))?;
-            }
-            fs::copy(staged_root.join(rel), &dst)
-                .map_err(|e| format!("Failed to copy onboarding include {rel}: {e}"))?;
-        }
-    } else if is_update {
-        let _ = std::fs::remove_file(data_dir.join("onboarding.json"));
-    }
-    for rel in old_includes {
-        let still_used = staged_flow
-            .as_ref()
-            .map(|f| f.includes.contains(&rel))
-            .unwrap_or(false);
-        if !still_used {
-            let _ = std::fs::remove_file(data_dir.join(&rel));
-        }
+    // The setup script ships in base and lands with it. An update whose
+    // package no longer has one must not leave the previous script
+    // behind — it would keep running a flow the framework dropped.
+    let setup = crate::setup::has_setup_script(pkg_root);
+    if !setup {
+        crate::setup::remove_installed_scripts(agent_root);
     }
 
-    let installed_part_folders: Vec<String> = part_names
-        .iter()
-        .filter(|p| p.as_str() != "base")
-        .cloned()
-        .collect();
-    let record = installed_from_manifest(manifest, source_url, choices, &installed_part_folders);
+    let record = installed_from_manifest(manifest, source_url, &applied);
     write_installed_framework(data_dir, &record)?;
-
-    // The record now carries the installed parts. When answers already
-    // exist (an update over a previously-onboarded install), regenerate the
-    // answer file so a changed flow — new output path, edited questions —
-    // takes effect without re-running the questionnaire.
-    if staged_flow.is_some() && data_dir.join("onboarding_answers.json").is_file() {
-        if let Err(e) = crate::onboarding::write_user_md(agent_root, data_dir) {
-            log::warn!("[install] onboarding answer file regen failed: {e}");
-        }
-    }
 
     Ok(ImportResult {
         kind: "framework".to_string(),
@@ -273,12 +551,51 @@ pub(crate) fn install_framework(
         removed,
         pruned,
         updated: is_update,
-        note,
+        setup,
+        note: None,
     })
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Staging helpers shared with commands
+// ---------------------------------------------------------------------------
+
+/// Where the installed framework's extracted package is kept
+/// (`<data_dir>/framework_pkg`): the setup script's `load`/`unload` read
+/// part folders from it, on the first run and on every "run setup again".
+pub(crate) fn installed_pkg_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("framework_pkg")
+}
+
+/// Move the freshly installed package from staging to
+/// [`installed_pkg_dir`], replacing the previous one. A rename that
+/// fails (another volume, a locked file) falls back to a copy. Staging is
+/// left empty either way.
+pub(crate) fn keep_installed_package(staging_dir: &Path, pkg_dir: &Path) -> Result<(), String> {
+    // Park the previous package beside the target so the new one lands
+    // on a clean path, then drop the old tree.
+    let old = pkg_dir.with_file_name("framework_pkg.old");
+    let _ = fs::remove_dir_all(&old);
+    if pkg_dir.exists() {
+        fs::rename(pkg_dir, &old)
+            .map_err(|e| format!("Could not replace the kept framework package: {e}"))?;
+    }
+    let moved = fs::rename(staging_dir, pkg_dir).or_else(|_| {
+        copy_dir(staging_dir, pkg_dir)?;
+        fs::remove_dir_all(staging_dir)?;
+        Ok::<(), io::Error>(())
+    });
+    let _ = fs::remove_dir_all(&old);
+    moved.map_err(|e| format!("Could not keep the framework package for setup: {e}"))?;
+    if let Some(parent) = pkg_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::create_dir_all(staging_dir).ok();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ZIP input + extraction
 // ---------------------------------------------------------------------------
 
 /// Open the picked ZIP for reading, returning a seekable reader.
@@ -310,7 +627,7 @@ pub(crate) async fn open_zip(app: &AppHandle, zip_path: &str) -> Result<ZipInput
     } else {
         let path = PathBuf::from(zip_path);
         if !path.exists() {
-            return Err(format!("ZIP file not found: {}", zip_path));
+            return Err(format!("ZIP file not found: {zip_path}"));
         }
         let file =
             fs::File::open(&path).map_err(|e| format!("Failed to open '{}': {}", zip_path, e))?;
@@ -403,105 +720,14 @@ pub(crate) fn resolve_package_root(dir: &Path) -> PathBuf {
     }
 }
 
-/// Recursively merge `src` into `dest`, overwriting files that already
-/// exist **unless** they match a `preserve` glob. `rel_prefix` is the
-/// destination-relative prefix of the current directory (e.g. `"prompts/"`
-/// for prompt-store files, `""` for sandbox-root files); a file's full rel
-/// for glob matching is `rel_prefix + file_name`. Returns
-/// `(files_copied, files_preserved)`.
-fn merge_dir(
-    src: &Path,
-    dest: &Path,
-    rel_prefix: &str,
-    preserve: &GlobSet,
-) -> io::Result<(usize, usize)> {
-    if !src.is_dir() {
-        return Ok((0, 0));
-    }
-    fs::create_dir_all(dest)?;
-    let mut copied = 0usize;
-    let mut preserved = 0usize;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
-        let name = entry.file_name().to_string_lossy().to_string();
-        let meta = entry.file_type()?;
-        if meta.is_dir() {
-            let child_prefix = format!("{rel_prefix}{name}/");
-            let (c, p) = merge_dir(&from, &to, &child_prefix, preserve)?;
-            copied += c;
-            preserved += p;
-        } else if meta.is_file() {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let rel = format!("{rel_prefix}{name}");
-            if to.exists() && !preserve.is_empty() && preserve.matches(&rel) {
-                preserved += 1;
-                continue;
-            }
-            fs::copy(&from, &to)?;
-            copied += 1;
-        }
-        // Symlinks are ignored — we don't follow them across the trust
-        // boundary represented by an imported archive.
-    }
-    Ok((copied, preserved))
-}
-
-/// Enumerate every file under `base/` + the given parts as a set of
-/// destination-relative forward-slash paths (tagged with `prompts/` for
-/// prompt-store files, bare for sandbox files). Used to decide which owned
-/// files are absent from the incoming install during the pruning pass.
-fn enumerate_install_rels(staged_root: &Path, parts: &[String]) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for part in parts {
-        let part_dir = staged_root.join(part);
-        let prompts_src = part_dir.join("prompts");
-        let agent_src = part_dir.join("agent_files");
-        if prompts_src.is_dir() {
-            collect_rels(&prompts_src, &prompts_src, "prompts/", &mut set);
-        }
-        if agent_src.is_dir() {
-            collect_rels(&agent_src, &agent_src, "", &mut set);
-        }
-    }
-    set
-}
-
-/// Recursive helper for [`enumerate_install_rels`]. `prefix` is prepended to
-/// each rel ("prompts/" for prompt-store files, "" for sandbox files).
-fn collect_rels(base: &Path, dir: &Path, prefix: &str, out: &mut HashSet<String>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let meta = match entry.file_type() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let name = entry.file_name().to_string_lossy().to_string();
-        if meta.is_dir() {
-            let child_prefix = format!("{prefix}{name}/");
-            collect_rels(base, &path, &child_prefix, out);
-        } else if meta.is_file() {
-            let rel = format!("{prefix}{name}");
-            out.insert(rel);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
 
 /// Tauri command: stage a framework from a picked ZIP file. Extracts + parses
-/// the manifest + config but performs no writes to the live data dirs.
-/// Returns the parsed framework so the UI can render the config options, or
-/// `null` if the user cancelled the file dialog.
+/// the manifest but performs no writes to the live data dirs. Returns the
+/// parsed framework so the UI can show what it will install, or `null` if
+/// the user cancelled the file dialog.
 #[tauri::command]
 pub async fn stage_framework_from_file(
     app: AppHandle,
@@ -574,25 +800,26 @@ pub async fn stage_framework_from_url(
     .map_err(|e| format!("Stage task failed: {}", e))?
 }
 
-/// Tauri command: re-read the currently staged framework (manifest + config),
-/// or `null` if nothing is staged. Lets the UI re-enter the options step.
+/// Tauri command: re-read the currently staged framework, or `null` if
+/// nothing is staged.
 #[tauri::command]
 pub fn get_staged_framework(state: State<'_, AppState>) -> Option<StagedFramework> {
     let meta = read_staged_meta(&state.staging_dir).ok()?;
     Some(StagedFramework {
         manifest: meta.manifest,
-        config: meta.config,
         source_url: meta.source_url,
+        has_setup: meta.has_setup,
     })
 }
 
-/// Tauri command: install the currently staged framework with the given
-/// choices. Runs the cleanup + merge pipeline and writes the installed
-/// record. Clears staging on success.
+/// Tauri command: install the currently staged framework. Base lands plus
+/// the parts the setup script loaded before (an update re-applies the
+/// user's selection); the staged package is kept for the setup script and
+/// staging is reset. When the result's `setup` is true the caller starts
+/// the script (`setup::start_setup_script`).
 #[tauri::command]
 pub async fn install_staged_framework(
     app: AppHandle,
-    choices: JsonValue,
     state: State<'_, AppState>,
 ) -> Result<ImportResult, String> {
     let staging_dir = state.staging_dir.clone();
@@ -602,21 +829,29 @@ pub async fn install_staged_framework(
 
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<ImportResult, String> {
         let meta = read_staged_meta(&staging_dir)?;
-        let result = install_framework(
+        // An update (same id) re-applies what the setup script loaded
+        // before; anything else installs base alone.
+        let parts = package_manifest::read_installed_framework(&data_dir)
+            .filter(|record| record.id == meta.manifest.id)
+            .map(|record| record.parts)
+            .unwrap_or_default();
+        let mut result = install_framework(
             &meta.root,
             &meta.source_url,
-            &choices,
             &meta.manifest,
-            &meta.config,
+            &parts,
             &data_dir,
             &agent_root,
             &prompts_root,
-        );
-        if result.is_ok() {
-            let _ = fs::remove_dir_all(&staging_dir);
-            fs::create_dir_all(&staging_dir).ok();
+        )?;
+        // The install is committed; keeping the package is what lets the
+        // setup script load parts — a failure here is reported, not fatal.
+        if let Err(e) = keep_installed_package(&staging_dir, &installed_pkg_dir(&data_dir)) {
+            result.note = Some(format!(
+                "{e} — the setup script cannot load parts until the framework is reinstalled."
+            ));
         }
-        result
+        Ok(result)
     })
     .await
     .map_err(|e| format!("Install task failed: {}", e))??;
@@ -648,15 +883,16 @@ pub async fn discard_staged_framework(state: State<'_, AppState>) -> Result<(), 
 struct StagedMeta {
     root: PathBuf,
     manifest: Manifest,
-    config: Config,
     source_url: String,
+    has_setup: bool,
 }
 
 /// Extract `zip_input` into a fresh `staging_dir`, resolve the framework
-/// root, parse manifest + config, and persist `source_url` alongside so a
-/// later install (possibly in a new app session) still knows where the
-/// framework came from. Returns the staged framework descriptor.
-fn stage_to_persistent<R: Read + Seek + Send + 'static>(
+/// root, parse the manifest + setup script, and persist `source_url`
+/// alongside so a later install (possibly in a new app session) still
+/// knows where the framework came from. Returns the staged framework
+/// descriptor.
+fn stage_to_persistent<R: Read + Seek>(
     zip_input: R,
     tmp_base: &Path,
     staging_dir: &Path,
@@ -665,8 +901,8 @@ fn stage_to_persistent<R: Read + Seek + Send + 'static>(
     // Extract into a temp dir first (validated), then copy into staging.
     fs::create_dir_all(tmp_base).ok();
     let temp = tempfile::tempdir_in(tmp_base)
-        .map_err(|e| format!("Failed to create temp dir: {}", e))?;
-    extract_zip(zip_input, temp.path()).map_err(|e| format!("Failed to extract ZIP: {}", e))?;
+        .map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    extract_zip(zip_input, temp.path()).map_err(|e| format!("Failed to extract ZIP: {e}"))?;
     let pkg_root = resolve_package_root(temp.path());
 
     let manifest = Manifest::from_pkg_root(&pkg_root)?;
@@ -679,39 +915,49 @@ fn stage_to_persistent<R: Read + Seek + Send + 'static>(
             app_version
         ));
     }
-    let config = Config::from_pkg_root(&pkg_root)?;
-    crate::onboarding::from_pkg_root(&pkg_root)?; // validates when present
+    // The pre-script layout (config.json part selection, onboarding.json
+    // questionnaire) is refused rather than half-installed: without its
+    // config the package would silently come down to base only.
+    for legacy in ["config.json", "onboarding.json"] {
+        if pkg_root.join(legacy).is_file() {
+            return Err(format!(
+                "This framework package was built for an older app version — it uses \
+                 `{legacy}` for setup. Frameworks now ship an onboarding script \
+                 (`base/agent_files/onboarding.js`); update the framework package."
+            ));
+        }
+    }
+    let has_setup = crate::setup::validate_package(&pkg_root)?;
 
     // Reset the persistent staging dir and copy the framework into it.
     let _ = fs::remove_dir_all(staging_dir);
     copy_dir(&pkg_root, staging_dir)
-        .map_err(|e| format!("Failed to stage framework: {}", e))?;
+        .map_err(|e| format!("Failed to stage framework: {e}"))?;
 
     // Persist the source url so install (possibly later) still knows it.
     let _ = fs::write(staging_dir.join(".source_url"), source_url);
 
     Ok(StagedFramework {
         manifest,
-        config,
         source_url: source_url.to_string(),
+        has_setup,
     })
 }
 
 /// Read the staged framework back from disk (used by `get_staged_framework`
 /// and `install_staged_framework`).
 fn read_staged_meta(staging_dir: &Path) -> Result<StagedMeta, String> {
-    if !staging_dir.is_dir() {
+    if !staging_dir.join("manifest.json").is_file() {
         return Err("No framework is staged.".into());
     }
     let manifest = Manifest::from_pkg_root(staging_dir)?;
-    let config = Config::from_pkg_root(staging_dir)?;
-    let source_url = fs::read_to_string(staging_dir.join(".source_url"))
-        .unwrap_or_default();
+    let source_url = fs::read_to_string(staging_dir.join(".source_url")).unwrap_or_default();
+    let has_setup = crate::setup::has_setup_script(staging_dir);
     Ok(StagedMeta {
         root: staging_dir.to_path_buf(),
         manifest,
-        config,
         source_url,
+        has_setup,
     })
 }
 
@@ -735,7 +981,7 @@ fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
 }
 
 /// Normalise a tauri dialog FilePath into a string the opener understands.
-fn file_path_to_string(p: &tauri_plugin_dialog::FilePath) -> String {
+pub(crate) fn file_path_to_string(p: &tauri_plugin_dialog::FilePath) -> String {
     match p {
         tauri_plugin_dialog::FilePath::Path(p) => p.to_string_lossy().to_string(),
         tauri_plugin_dialog::FilePath::Url(u) => u.to_string(),
@@ -749,332 +995,535 @@ fn file_path_to_string(p: &tauri_plugin_dialog::FilePath) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use package_manifest::OptionGroup;
     use tempfile::tempdir;
 
-    /// Build a fake framework root with base + parts, then run
-    /// [`install_framework`] against temp data dirs and assert what landed.
+    const MANIFEST: &str = r#"{ "id": "test-fw", "name": "Test", "description": "d", "version": "1.0.0" }"#;
+
+    /// Write a text file (parents created).
+    fn put(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    /// base/prompts/main_agent.md, base/agent_files/USER.md (preserved
+    /// user file), and two intensity parts that both ship
+    /// `intensity.md` + a `rules/` tree.
     fn build_framework_root(dir: &Path) {
-        // base/prompts/main_agent.md, base/agent_files/USER.md
-        let base = dir.join("base");
-        fs::create_dir_all(base.join("prompts")).unwrap();
-        fs::create_dir_all(base.join("agent_files")).unwrap();
-        fs::write(base.join("prompts").join("main_agent.md"), "prompt").unwrap();
-        fs::write(base.join("agent_files").join("USER.md"), "user").unwrap();
-        // part_light/agent_files/intensity.md
-        fs::create_dir_all(dir.join("part_light").join("agent_files")).unwrap();
-        fs::write(
-            dir.join("part_light").join("agent_files").join("intensity.md"),
-            "light",
-        )
-        .unwrap();
-        // part_hard/agent_files/intensity.md
-        fs::create_dir_all(dir.join("part_hard").join("agent_files")).unwrap();
-        fs::write(
-            dir.join("part_hard").join("agent_files").join("intensity.md"),
-            "hard",
-        )
-        .unwrap();
+        put(dir, "manifest.json", MANIFEST);
+        put(dir, "base/prompts/main_agent.md", "prompt");
+        put(dir, "base/agent_files/intensity.md", "base intensity");
+        put(dir, "base/prompts/rules/shared.md", "base shared");
+        put(dir, "part_light/agent_files/intensity.md", "light");
+        put(dir, "part_light/agent_files/rules/light.md", "light rule");
+        put(dir, "part_light/prompts/rules/light.md", "light prompt rule");
+        put(dir, "part_hard/agent_files/intensity.md", "hard");
+        put(dir, "part_hard/agent_files/rules/hard.md", "hard rule");
+        put(dir, "part_hard/prompts/rules/hard.md", "hard prompt rule");
     }
 
-    fn write_manifest(dir: &Path) {
-        fs::write(
-            dir.join("manifest.json"),
-            r#"{
-                "id": "test-fw",
-                "name": "Test",
-                "description": "d",
-                "version": "1.0.0"
-            }"#,
-        )
-        .unwrap();
+    struct Dirs {
+        _data: tempfile::TempDir,
+        data: PathBuf,
+        prompts: PathBuf,
+        agent: PathBuf,
     }
 
-    fn write_config(dir: &Path) {
-        fs::write(
-            dir.join("config.json"),
-            r#"{
-                "options": [
-                    {
-                        "type": "single",
-                        "id": "intensity",
-                        "title": "Intensity",
-                        "description": "",
-                        "default": "light",
-                        "choices": [
-                            { "id": "light", "label": "Light", "description": "", "part": "part_light" },
-                            { "id": "hard", "label": "Hard", "description": "", "part": "part_hard" }
-                        ]
-                    }
-                ]
-            }"#,
+    fn data_dirs() -> Dirs {
+        let data = tempdir().unwrap();
+        let prompts = data.path().join("prompts");
+        let agent = data.path().join("agent_data");
+        fs::create_dir_all(&prompts).unwrap();
+        fs::create_dir_all(&agent).unwrap();
+        Dirs {
+            data: data.path().to_path_buf(),
+            prompts,
+            agent,
+            _data: data,
+        }
+    }
+
+    fn whole(part: &str) -> LoadedPart {
+        LoadedPart {
+            part: part.into(),
+            filter: None,
+        }
+    }
+
+    fn filtered(part: &str, filter: &str) -> LoadedPart {
+        LoadedPart {
+            part: part.into(),
+            filter: Some(filter.into()),
+        }
+    }
+
+    fn install(pkg: &Path, parts: &[LoadedPart], d: &Dirs) -> ImportResult {
+        let manifest = Manifest::from_pkg_root(pkg).unwrap();
+        install_framework(
+            pkg,
+            "",
+            &manifest,
+            parts,
+            &d.data,
+            &d.agent,
+            &d.prompts,
         )
-        .unwrap();
+        .unwrap()
     }
 
     #[test]
     fn test_install_base_only() {
         let root = tempdir().unwrap();
         build_framework_root(root.path());
-        write_manifest(root.path());
-        let data = tempdir().unwrap();
-        let prompts = data.path().join("prompts");
-        let agent = data.path().join("agent_data");
-        fs::create_dir_all(&prompts).unwrap();
-        fs::create_dir_all(&agent).unwrap();
+        let d = data_dirs();
 
-        let manifest = Manifest::from_pkg_root(root.path()).unwrap();
-        let config = Config::from_pkg_root(root.path()).unwrap();
-        let res = install_framework(
-            root.path(),
-            "",
-            &serde_json::Value::Null,
-            &manifest,
-            &config,
-            data.path(),
-            &agent,
-            &prompts,
-        )
-        .unwrap();
-
-        // Empty config → only base installed: base/USER.md (1 agent file).
-        assert_eq!(res.prompts_files, 1);
+        let res = install(root.path(), &[], &d);
+        // No parts loaded: base alone (2 prompt files, 1 agent file).
+        assert_eq!(res.prompts_files, 2);
         assert_eq!(res.agent_files, 1);
-        assert!(prompts.join("main_agent.md").exists());
-        assert!(agent.join("USER.md").exists());
-        // No part selected → intensity.md not installed.
-        assert!(!agent.join("intensity.md").exists());
+        assert!(!res.setup && !res.updated);
+        assert!(d.prompts.join("main_agent.md").is_file());
+        assert_eq!(
+            fs::read_to_string(d.agent.join("intensity.md")).unwrap(),
+            "base intensity"
+        );
+        assert!(!d.agent.join("rules").exists(), "nothing from a part lands");
+        let rec = package_manifest::read_installed_framework(&d.data).unwrap();
+        assert!(rec.parts.is_empty());
     }
 
     #[test]
-    fn test_install_with_choices() {
+    fn test_install_lands_setup_script_and_flags_it() {
         let root = tempdir().unwrap();
         build_framework_root(root.path());
-        write_manifest(root.path());
-        write_config(root.path());
-        let data = tempdir().unwrap();
-        let prompts = data.path().join("prompts");
-        let agent = data.path().join("agent_data");
-        fs::create_dir_all(&prompts).unwrap();
-        fs::create_dir_all(&agent).unwrap();
-
-        let manifest = Manifest::from_pkg_root(root.path()).unwrap();
-        let config = Config::from_pkg_root(root.path()).unwrap();
-        let choices = serde_json::json!({ "intensity": "hard" });
-        let res = install_framework(
+        put(
             root.path(),
-            "https://example.com/index.json",
-            &choices,
-            &manifest,
-            &config,
-            data.path(),
-            &agent,
-            &prompts,
+            "base/agent_files/onboarding.js",
+            "/*---\ntitle: Setup\n---*/\nimport { parts } from \"tm:setup\";\n",
+        );
+        let d = data_dirs();
+
+        let res = install(root.path(), &[], &d);
+        assert!(res.setup, "the caller must start the script");
+        assert!(d.agent.join("onboarding.js").is_file());
+
+        // An update whose package dropped the script removes the stale
+        // one — it would keep running a flow the framework abandoned.
+        fs::remove_file(root.path().join("base/agent_files/onboarding.js")).unwrap();
+        let res = install(root.path(), &[], &d);
+        assert!(res.updated && !res.setup);
+        assert!(!d.agent.join("onboarding.js").exists());
+    }
+
+    #[test]
+    fn test_update_reapplies_loaded_parts() {
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        let d = data_dirs();
+        install(root.path(), &[], &d);
+
+        // The record says the setup script loaded the light part (whole)
+        // and the hard part narrowed to its prompt rules.
+        let mut rec = package_manifest::read_installed_framework(&d.data).unwrap();
+        rec.parts = vec![whole("part_light"), filtered("part_hard", "prompts/rules/*.md")];
+        package_manifest::write_installed_framework(&d.data, &rec).unwrap();
+
+        let res = install(root.path(), &rec.parts, &d);
+        assert!(res.updated);
+        assert_eq!(fs::read_to_string(d.agent.join("intensity.md")).unwrap(), "light");
+        assert!(d.agent.join("rules/light.md").is_file());
+        // Filter honoured: only the hard part's prompt rule, not its agent files.
+        assert!(d.prompts.join("rules/hard.md").is_file());
+        assert!(!d.agent.join("rules/hard.md").exists());
+        let back = package_manifest::read_installed_framework(&d.data).unwrap();
+        assert_eq!(back.parts, rec.parts, "the selection survives the update");
+
+        // A part the new package no longer ships is skipped and dropped.
+        fs::remove_dir_all(root.path().join("part_light")).unwrap();
+        let rec2 = package_manifest::read_installed_framework(&d.data).unwrap();
+        install(root.path(), &rec2.parts, &d);
+        let back = package_manifest::read_installed_framework(&d.data).unwrap();
+        assert_eq!(back.parts, vec![filtered("part_hard", "prompts/rules/*.md")]);
+    }
+
+    #[test]
+    fn test_merge_part_filter_selects_in_both_folders() {
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        let d = data_dirs();
+        let preserve = GlobSet::new(&[]);
+
+        // A path inside the part: matched in the prompt store AND the sandbox.
+        let m = merge_part(
+            root.path(),
+            &filtered("part_light", "rules/*.md"),
+            &d.prompts,
+            &d.agent,
+            &preserve,
         )
         .unwrap();
+        assert_eq!(m.prompts + m.agent_files, 2);
+        assert!(d.agent.join("rules/light.md").is_file());
+        assert!(d.prompts.join("rules/light.md").is_file());
+        assert!(!d.agent.join("intensity.md").exists(), "filtered out");
+        // A filtered merge creates no empty folders for what it skipped.
+        assert!(!d.prompts.join("main_agent.md").exists());
 
-        assert_eq!(res.agent_files, 2);
+        // The manifest spelling narrows a filter to the prompt store.
+        let d2 = data_dirs();
+        merge_part(
+            root.path(),
+            &filtered("part_hard", "prompts/rules/*.md"),
+            &d2.prompts,
+            &d2.agent,
+            &preserve,
+        )
+        .unwrap();
+        assert!(d2.prompts.join("rules/hard.md").is_file());
+        assert!(!d2.agent.join("rules").exists());
+
+        // The `agent_files/` spelling narrows the filter to the sandbox.
+        let d3 = data_dirs();
+        merge_part(
+            root.path(),
+            &filtered("part_hard", "agent_files/rules/**"),
+            &d3.prompts,
+            &d3.agent,
+            &preserve,
+        )
+        .unwrap();
+        assert!(d3.agent.join("rules/hard.md").is_file());
+        assert!(!d3.prompts.join("rules/hard.md").exists());
+
+        // `**` takes everything, like a whole part.
+        let d4 = data_dirs();
+        let m = merge_part(root.path(), &filtered("part_hard", "**"), &d4.prompts, &d4.agent, &preserve).unwrap();
+        assert_eq!(m.prompts + m.agent_files, 3);
+        let m = merge_part(root.path(), &whole("part_hard"), &d4.prompts, &d4.agent, &preserve).unwrap();
+        assert_eq!(m.prompts + m.agent_files, 3);
+
+        // No empty folders for what a filter skipped.
+        put(root.path(), "part_light/prompts/other/x.txt", "x");
+        let d5 = data_dirs();
+        merge_part(
+            root.path(),
+            &filtered("part_light", "rules/*.md"),
+            &d5.prompts,
+            &d5.agent,
+            &preserve,
+        )
+        .unwrap();
+        assert!(!d5.prompts.join("other").exists());
+        assert!(!d5.agent.join("rules/hard.md").exists());
+    }
+
+    #[test]
+    fn test_merge_honours_preserve() {
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        let d = data_dirs();
+        put(&d.agent, "rules/light.md", "mine");
+        let preserve = GlobSet::new(&["rules/**".to_string()]);
+        let m = merge_part(
+            root.path(),
+            &whole("part_light"),
+            &d.prompts,
+            &d.agent,
+            &preserve,
+        )
+        .unwrap();
+        assert_eq!((m.prompts + m.agent_files, m.preserved), (2, 1));
+        assert_eq!(fs::read_to_string(d.agent.join("rules/light.md")).unwrap(), "mine");
+    }
+
+    /// base + `part_light` + `part_hard` installed in that order (last
+    /// load wins): both intensities and rule trees are live, the hard
+    /// versions on top.
+    fn stacked(pkg: &Path, d: &Dirs) -> Vec<LoadedPart> {
+        let loaded = vec![whole("part_light"), whole("part_hard")];
+        install(pkg, &loaded, d);
+        loaded
+    }
+
+    #[test]
+    fn test_unmerge_restores_the_provider_below() {
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        let d = data_dirs();
+        let loaded = stacked(root.path(), &d);
+        assert_eq!(fs::read_to_string(d.agent.join("intensity.md")).unwrap(), "hard");
+
+        // Unload the hard part: its exclusive file goes, and the light
+        // intensity is back underneath.
+        let out = unmerge_part(
+            root.path(),
+            &[whole("part_hard")],
+            &loaded[..1],
+            &d.prompts,
+            &d.agent,
+            &GlobSet::new(&[]),
+        )
+        .unwrap();
+        assert_eq!((out.prompts, out.agent_files), (1, 1));
+        assert_eq!(fs::read_to_string(d.agent.join("intensity.md")).unwrap(), "light");
+        assert!(!d.agent.join("rules/hard.md").exists());
+
+        // Unload light too: base is the last provider standing.
+        let out = unmerge_part(
+            root.path(),
+            &[whole("part_light")],
+            &[],
+            &d.prompts,
+            &d.agent,
+            &GlobSet::new(&[]),
+        )
+        .unwrap();
+        assert_eq!((out.prompts, out.agent_files), (1, 1));
         assert_eq!(
-            fs::read_to_string(agent.join("intensity.md")).unwrap(),
-            "hard"
+            fs::read_to_string(d.agent.join("intensity.md")).unwrap(),
+            "base intensity"
         );
-
-        // Record saved with source_url + choices.
-        let rec = package_manifest::read_installed_framework(data.path()).unwrap();
-        assert_eq!(rec.source_url, "https://example.com/index.json");
-        assert_eq!(rec.choices, choices);
+        assert!(!d.agent.join("rules").join("light.md").exists());
+        assert!(d.prompts.join("rules/shared.md").is_file(), "base files stay");
     }
 
     #[test]
-    fn test_config_selected_parts_uses_default() {
-        let cfg = Config {
-            options: vec![OptionGroup::Single {
-                id: "intensity".into(),
-                title: "t".into(),
-                description: "".into(),
-                default: "medium".into(),
-                choices: vec![
-                    package_manifest::Choice {
-                        id: "light".into(),
-                        label: "l".into(),
-                        description: "".into(),
-                        part: "part_light".into(),
-                    },
-                    package_manifest::Choice {
-                        id: "medium".into(),
-                        label: "m".into(),
-                        description: "".into(),
-                        part: "part_medium".into(),
-                    },
-                ],
-            }],
-        };
-        // No choices → default ("medium").
-        let parts = cfg.selected_parts(&serde_json::Value::Null);
-        assert_eq!(parts, vec!["part_medium".to_string()]);
+    fn test_unmerge_with_filters_and_preserve() {
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        let d = data_dirs();
+        // The user edited a rule the framework also ships, and the
+        // manifest protects it.
+        let loaded = vec![filtered("part_hard", "rules/*.md")];
+        install(root.path(), &loaded, &d);
+        put(&d.agent, "rules/hard.md", "my edits");
+        let preserve = GlobSet::new(&["rules/hard.md".to_string()]);
 
-        // Explicit choice overrides default.
-        let parts = cfg.selected_parts(&serde_json::json!({ "intensity": "light" }));
-        assert_eq!(parts, vec!["part_light".to_string()]);
+        // Unloading the filtered entry removes exactly what it provided,
+        // except the preserved file.
+        let out = unmerge_part(
+            root.path(),
+            &loaded,
+            &[],
+            &d.prompts,
+            &d.agent,
+            &preserve,
+        )
+        .unwrap();
+        assert_eq!((out.prompts, out.agent_files), (1, 0));
+        assert_eq!(fs::read_to_string(d.agent.join("rules/hard.md")).unwrap(), "my edits");
+        assert!(!d.prompts.join("rules/hard.md").exists());
+
+        // A filter that no longer matches anything takes nothing away.
+        put(root.path(), "part_hard/agent_files/other.md", "x");
+        let out = unmerge_part(
+            root.path(),
+            &[filtered("part_hard", "nope/**")],
+            &[],
+            &d.prompts,
+            &d.agent,
+            &preserve,
+        )
+        .unwrap();
+        assert_eq!((out.prompts, out.agent_files), (0, 0));
+        assert!(d.prompts.join("main_agent.md").is_file());
     }
 
     #[test]
-    fn test_config_multiple_group() {
-        let cfg = Config {
-            options: vec![OptionGroup::Multiple {
-                id: "extras".into(),
-                title: "t".into(),
-                description: "".into(),
-                default: vec![],
-                choices: vec![
-                    package_manifest::Choice {
-                        id: "journal".into(),
-                        label: "j".into(),
-                        description: "".into(),
-                        part: "journal".into(),
-                    },
-                    package_manifest::Choice {
-                        id: "fitness".into(),
-                        label: "f".into(),
-                        description: "".into(),
-                        part: "fitness".into(),
-                    },
-                ],
-            }],
-        };
-        let parts =
-            cfg.selected_parts(&serde_json::json!({ "extras": ["journal", "fitness"] }));
-        assert_eq!(parts, vec!["journal".to_string(), "fitness".to_string()]);
+    fn test_part_names_and_filters() {
+        for good in ["rules", "my-part", "a.b"] {
+            assert!(is_part_name(good), "{good}");
+        }
+        for bad in ["", " ", "base", ".", "..", "a/b", "a\\b", ".git", " rules"] {
+            assert!(!is_part_name(bad), "{bad:?}");
+        }
+        assert!(compile_filter(None).unwrap().is_none());
+        assert!(compile_filter(Some("  ")).unwrap().is_none());
+        let f = compile_filter(Some("./agent_files/rules/*.md")).unwrap();
+        assert!(filter_keeps(f.as_ref(), false, "rules/a.md"));
+        assert!(!filter_keeps(f.as_ref(), false, "rules/sub/a.md"));
+        assert!(compile_filter(Some("")).unwrap().is_none());
+        assert_eq!(
+            normalize_filter(Some(" ./agent_files/rules/*.md ")),
+            Some("agent_files/rules/*.md".to_string())
+        );
+        assert_eq!(normalize_filter(Some("prompts/*.md")), Some("prompts/*.md".to_string()));
+        // The sandbox spelling stays in the sandbox; the prompt spelling
+        // stays in the prompt store; a bare path names both.
+        assert!(!filter_keeps(f.as_ref(), true, "rules/a.md"));
+        let p = compile_filter(Some("prompts/*.md")).unwrap();
+        assert!(filter_keeps(p.as_ref(), true, "a.md"));
+        assert!(!filter_keeps(p.as_ref(), false, "a.md"));
+        let bare = compile_filter(Some("rules/*.md")).unwrap();
+        assert!(filter_keeps(bare.as_ref(), true, "rules/a.md") && filter_keeps(bare.as_ref(), false, "rules/a.md"));
+        let all = compile_filter(Some("**")).unwrap();
+        assert!(filter_keeps(all.as_ref(), true, "deep/a.md") && filter_keeps(all.as_ref(), false, "b.txt"));
 
-        // Empty selection → no parts.
-        let parts = cfg.selected_parts(&serde_json::json!({ "extras": [] }));
-        assert!(parts.is_empty());
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        put(root.path(), "docs/readme.txt", "not a part");
+        put(root.path(), ".hidden/agent_files/x.md", "hidden");
+        put(root.path(), "empty_part/README.md", "no payload folders");
+        assert_eq!(list_parts(root.path()), vec!["part_hard", "part_light"]);
+        assert!(list_parts(&root.path().join("missing")).is_empty());
     }
 
     #[test]
     fn test_install_rejects_missing_base() {
         let root = tempdir().unwrap();
-        // No base/ folder, just a manifest.
-        write_manifest(root.path());
-        let data = tempdir().unwrap();
-        let prompts = data.path().join("prompts");
-        let agent = data.path().join("agent_data");
-
+        put(root.path(), "manifest.json", MANIFEST);
+        let d = data_dirs();
         let manifest = Manifest::from_pkg_root(root.path()).unwrap();
-        let config = Config::from_pkg_root(root.path()).unwrap();
         let err = install_framework(
             root.path(),
             "",
-            &serde_json::Value::Null,
             &manifest,
-            &config,
-            data.path(),
-            &agent,
-            &prompts,
+            &[],
+            &d.data,
+            &d.agent,
+            &d.prompts,
         )
         .unwrap_err();
-        assert!(err.contains("base/"));
+        assert!(err.contains("base/"), "{err}");
     }
 
     #[test]
-    fn test_install_copies_onboarding_includes_and_records_parts() {
+    fn test_pruning_follows_the_filters() {
         let root = tempdir().unwrap();
         build_framework_root(root.path());
-        write_manifest(root.path());
-        write_config(root.path());
-        // Onboarding with a custom output + a conditional include.
-        fs::create_dir_all(root.path().join("onboarding")).unwrap();
-        fs::write(
-            root.path().join("onboarding.json"),
-            r#"{ "output": "PROFILE.md", "items": [
-                { "kind": "question", "id": "exp", "answer": "open", "prompt": "Exp?" },
-                { "kind": "include", "src": "onboarding/adv.json",
-                  "showIf": { "part": "part_hard" } } ] }"#,
-        )
-        .unwrap();
-        fs::write(
-            root.path().join("onboarding").join("adv.json"),
-            r#"[ { "kind": "question", "id": "deep", "answer": "open", "prompt": "Deep?" } ]"#,
-        )
-        .unwrap();
+        put(
+            root.path(),
+            "manifest.json",
+            r#"{ "id": "test-fw", "name": "Test", "description": "d", "version": "1.0.0",
+                 "owned_files": ["rules/**", "prompts/rules/**"] }"#,
+        );
+        let d = data_dirs();
+        // v1 of the package shipped an extra rule; it is installed.
+        put(root.path(), "part_hard/agent_files/rules/extra.md", "extra");
+        install(root.path(), &[whole("part_hard")], &d);
+        assert!(d.agent.join("rules/extra.md").is_file());
 
-        let data = tempdir().unwrap();
-        let prompts = data.path().join("prompts");
-        let agent = data.path().join("agent_data");
-        fs::create_dir_all(&prompts).unwrap();
+        // v2 drops the file; the owned, now-absent rule is pruned on update.
+        fs::remove_file(root.path().join("part_hard/agent_files/rules/extra.md")).unwrap();
+        let rec = package_manifest::read_installed_framework(&d.data).unwrap();
+        let res = install(root.path(), &rec.parts, &d);
+        assert_eq!(res.pruned, 1, "{} {:?}", res.pruned, res);
+        assert!(!d.agent.join("rules/extra.md").exists());
+    }
+
+    /// A narrower filter makes the files it drops count as absent: on the
+    /// next update, an owned one is pruned and a base file is restored.
+    #[test]
+    fn test_pruning_when_the_filter_narrows() {
+        let root = tempdir().unwrap();
+        build_framework_root(root.path());
+        put(
+            root.path(),
+            "manifest.json",
+            r#"{ "id": "test-fw", "name": "Test", "description": "d", "version": "1.0.0",
+                 "owned_files": ["*.md", "rules/*.md"] }"#,
+        );
+        put(root.path(), "part_hard/agent_files/extra.md", "extra");
+        let d = data_dirs();
+        install(root.path(), &[whole("part_hard")], &d);
+        assert!(d.agent.join("extra.md").is_file());
+
+        // The same package with the part narrowed to its rules.
+        let res = install(root.path(), &[filtered("part_hard", "rules/*.md")], &d);
+        assert_eq!(res.pruned, 1, "{res:?}");
+        assert!(!d.agent.join("extra.md").exists());
+        // `intensity.md` is still shipped — by base: restored, not pruned.
+        assert_eq!(
+            fs::read_to_string(d.agent.join("intensity.md")).unwrap(),
+            "base intensity"
+        );
+        assert!(d.agent.join("rules/hard.md").is_file());
+    }
+
+    /// Build an in-memory ZIP with the given entries.
+    fn zip_of(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, text) in entries {
+            w.start_file(*name, options).unwrap();
+            w.write_all(text.as_bytes()).unwrap();
+        }
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn test_stage_parses_and_keeps_the_package() {
+        let tmp = tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let zip = zip_of(&[
+            ("manifest.json", MANIFEST),
+            ("base/prompts/main_agent.md", "prompt"),
+            ("base/agent_files/onboarding.js", "/*---\ntitle: Setup\n---*/\n"),
+            ("rules/prompts/a.md", "a"),
+        ]);
+        let staged = stage_to_persistent(zip, tmp.path(), &staging, "https://example.com/i.json")
+            .unwrap();
+        assert_eq!(staged.manifest.id, "test-fw");
+        assert!(staged.has_setup);
+        assert_eq!(staged.source_url, "https://example.com/i.json");
+        assert!(staging.join("base/prompts/main_agent.md").is_file());
+        assert_eq!(
+            fs::read_to_string(staging.join(".source_url")).unwrap(),
+            "https://example.com/i.json"
+        );
+
+        // A single wrapping folder is peeled off.
+        let zip = zip_of(&[("wrapped/manifest.json", MANIFEST), ("wrapped/base/prompts/a.md", "a")]);
+        let staged = stage_to_persistent(zip, tmp.path(), &staging, "").unwrap();
+        assert!(!staged.has_setup);
+        assert!(staging.join("base/prompts/a.md").is_file());
+
+        // Installing moves the staged tree to the kept-package slot and
+        // empties staging.
+        let data = tmp.path().join("data");
+        let agent = data.join("agent_data");
+        let prompts = data.join("prompts");
         fs::create_dir_all(&agent).unwrap();
-        // Pre-existing answers: the install must regenerate the answer
-        // file at the NEW output path.
-        fs::write(
-            data.path().join("onboarding_answers.json"),
-            r#"{ "exp": "lots", "deep": "yes" }"#,
-        )
-        .unwrap();
+        fs::create_dir_all(&prompts).unwrap();
+        let manifest = Manifest::from_pkg_root(&staging).unwrap();
+        install_framework(&staging, "", &manifest, &[], &data, &agent, &prompts).unwrap();
+        keep_installed_package(&staging, &installed_pkg_dir(&data)).unwrap();
+        let pkg = installed_pkg_dir(&data);
+        assert!(pkg.join("base/prompts/a.md").is_file(), "the package is kept for setup");
+        assert!(!staging.join("manifest.json").exists(), "staging is reset");
+        assert!(staging.is_dir());
+    }
 
-        let manifest = Manifest::from_pkg_root(root.path()).unwrap();
-        let config = Config::from_pkg_root(root.path()).unwrap();
-        let choices = serde_json::json!({ "intensity": "hard" });
-        install_framework(
-            root.path(),
-            "",
-            &choices,
-            &manifest,
-            &config,
-            data.path(),
-            &agent,
-            &prompts,
-        )
-        .unwrap();
+    #[test]
+    fn test_stage_refuses_the_pre_script_layout() {
+        let tmp = tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        for legacy in ["config.json", "onboarding.json"] {
+            let zip = zip_of(&[("manifest.json", MANIFEST), (legacy, "{}")]);
+            let err = stage_to_persistent(zip, tmp.path(), &staging, "").unwrap_err();
+            assert!(err.contains(legacy), "{err}");
+            assert!(err.contains("onboarding script"), "{err}");
+        }
+    }
 
-        // onboarding.json + its subfile landed in the data dir.
-        assert!(data.path().join("onboarding.json").is_file());
-        assert!(data.path().join("onboarding").join("adv.json").is_file());
-        // The record carries the selected part (drives showIf part checks).
-        let rec = package_manifest::read_installed_framework(data.path()).unwrap();
-        assert_eq!(rec.parts, vec!["part_hard".to_string()]);
-        // Answers were regenerated at the custom output path, with the
-        // part-gated include visible (part_hard IS installed).
-        let md = fs::read_to_string(agent.join("PROFILE.md")).unwrap();
-        assert!(md.contains("**Exp?** lots"));
-        assert!(md.contains("**Deep?** yes"));
-
-        // Re-install with the light part: adv.json is still referenced by
-        // the flow, so it stays; the profile regenerates without `deep`
-        // (its include is hidden for a part that isn't installed).
-        let choices = serde_json::json!({ "intensity": "light" });
-        install_framework(
-            root.path(),
-            "",
-            &choices,
-            &manifest,
-            &config,
-            data.path(),
-            &agent,
-            &prompts,
-        )
-        .unwrap();
-        assert!(data.path().join("onboarding").join("adv.json").is_file());
-        let rec = package_manifest::read_installed_framework(data.path()).unwrap();
-        assert_eq!(rec.parts, vec!["part_light".to_string()]);
-        let md = fs::read_to_string(agent.join("PROFILE.md")).unwrap();
-        assert!(md.contains("**Exp?** lots"));
-        assert!(!md.contains("Deep?"));
-
-        // An update that drops onboarding entirely removes the flow AND
-        // its subfiles.
-        fs::remove_file(root.path().join("onboarding.json")).unwrap();
-        install_framework(
-            root.path(),
-            "",
-            &choices,
-            &manifest,
-            &config,
-            data.path(),
-            &agent,
-            &prompts,
-        )
-        .unwrap();
-        assert!(!data.path().join("onboarding.json").exists());
-        assert!(!data.path().join("onboarding").join("adv.json").exists());
+    #[test]
+    fn test_stage_rejects_an_invalid_setup_script() {
+        let tmp = tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        // A script wearing the routine grammar (a `schedule:` key).
+        let zip = zip_of(&[
+            ("manifest.json", MANIFEST),
+            (
+                "base/agent_files/onboarding.js",
+                "/*---\ntitle: Setup\nschedule: daily\n---*/\n",
+            ),
+        ]);
+        let err = stage_to_persistent(zip, tmp.path(), &staging, "").unwrap_err();
+        assert!(err.contains("schedule"), "{err}");
     }
 }

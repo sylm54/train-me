@@ -20,7 +20,7 @@ of a session flow.
 
 ## Lifecycle rules
 
-- The user locks themselves (via onboarding or a `state: locked` gate);
+- The user locks themselves (Settings' chastity card, the `lock` widget, or a `state: locked` gate);
   once locked, only you can unlock. Locking is user-only by design — you
   can read the state and unlock headlessly, never lock.
 - `chastity unlock` (bash) unlocks headless — the hidden code stays

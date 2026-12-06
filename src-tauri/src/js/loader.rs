@@ -1,8 +1,10 @@
 //! `TmModuleLoader` — the per-run module loader.
 //!
 //! - `tm:*` specifiers resolve to the run's synthetic modules
-//!   (`tm:ui`, `tm:audio`, `tm:fs`, `tm:db`, `tm:data`, `tm:agent`) — an
-//!   unknown `tm:` specifier is a load error naming the known set.
+//!   (`tm:ui`, `tm:audio`, `tm:fs`, `tm:db`, `tm:data`, `tm:agent`, and —
+//!   on onboarding runs ONLY — `tm:setup`); an unknown `tm:` specifier is
+//!   a load error naming the known set, and `tm:setup` in any other run
+//!   kind is a load error saying so.
 //! - Every other specifier resolves to a file under the agent sandbox
 //!   root: `./`/`../`/`/`-relative specifiers against the referrer's
 //!   path, bare specifiers against the root. Every resolution goes
@@ -37,6 +39,8 @@ pub struct TmModuleLoader {
     core: SharedCore,
     vars: serde_json::Map<String, Value>,
     run_id: String,
+    /// Whether `tm:setup` resolves (onboarding runs only).
+    setup: bool,
     /// One `Module` per resolved path (or `tm:` specifier) per run.
     cache: RefCell<HashMap<String, Module>>,
 }
@@ -47,12 +51,14 @@ impl TmModuleLoader {
         core: SharedCore,
         vars: serde_json::Map<String, Value>,
         run_id: String,
+        setup: bool,
     ) -> Self {
         Self {
             agent_dir,
             core,
             vars,
             run_id,
+            setup,
             cache: RefCell::new(HashMap::new()),
         }
     }
@@ -67,10 +73,22 @@ impl TmModuleLoader {
                 super::modules::data::build(&self.core, &self.vars, &self.run_id, ctx)
             }
             "tm:agent" => super::modules::agent::build(&self.core, ctx),
+            // The install-touching surface belongs to the onboarding
+            // script alone; elsewhere the specifier names itself.
+            "tm:setup" if self.setup => super::modules::setup::build(&self.core, ctx),
+            "tm:setup" => {
+                return Err(JsNativeError::syntax()
+                    .with_message(
+                        "tm:setup is only available to the framework's onboarding script \
+                         (onboarding.js) — it loads framework parts and edits prompt files",
+                    )
+                    .into());
+            }
             other => {
                 return Err(JsNativeError::syntax()
                     .with_message(format!(
-                        "unknown tm: module \"{other}\" (known: tm:ui, tm:audio, tm:fs, tm:db, tm:data, tm:agent)"
+                        "unknown tm: module \"{other}\" (known: tm:ui, tm:audio, tm:fs, tm:db, \
+                         tm:data, tm:agent, tm:setup)"
                     ))
                     .into());
             }

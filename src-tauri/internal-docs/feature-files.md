@@ -1,15 +1,16 @@
 ---
-description: Feature-file grammar — comment front matter + ES-module bodies for routines, tasks (with goal blocks), programs, and screens; JSON store entries; the action vocabulary; engine semantics.
+description: Feature-file grammar — comment front matter + ES-module bodies for routines, tasks (with goal blocks), programs, screens and the onboarding script; JSON store entries and item types; the action vocabulary; engine semantics.
 ---
 
 # Feature Files
 
 The single grammar: **feature files are script files with a comment
 front-matter block** — `routines/*`, `tasks/*` (optionally goal
-templates), `js/*` (programs), `screens/*` — `.js`, or `.ts`
-TypeScript. The body is an ES module driving the run through the `tm:`
-module imports (see `docs/internal/runtime-api.md`; the typed contract
-is `docs/internal/tm.d.ts`). Store entries are JSON.
+templates), `js/*` (programs), `screens/*`, and the framework's setup
+script `onboarding.js` — `.js`, or `.ts` TypeScript. The body is an ES
+module driving the run through the `tm:` module imports (see
+`docs/internal/runtime-api.md`; the typed contract is
+`docs/internal/tm.d.ts`). Store entries and item types are JSON.
 
 Worked examples of every file type live in `examples/`. After authoring,
 run `validate_files` and fix every `error`.
@@ -171,6 +172,111 @@ while (true) {
 
 Opening a screen requires the app UI — there is no headless screen.
 
+## Onboarding script — `onboarding.js` (sandbox root)
+
+The framework's **setup script**. A framework package ships it as
+`base/agent_files/onboarding.js`, so the base install lands it at the
+sandbox root, and it starts by itself right after: it is what does all
+of the setup — which optional parts to load, the user's profile and
+preferences, listing the gear they own — and it runs again whenever the
+user picks "Run setup" in Settings. Front matter is `title` and nothing
+else (like a screen: no scheduling, no occurrence, no actions). It
+always runs attached, the body resolving ends the setup (a throw ends it
+with the reason shown), and nothing is rolled back.
+
+It is an ordinary script with one extra module, **`tm:setup`** — the
+only body that may import it:
+
+```js
+/*---
+title: Set up your training
+---*/
+import { show } from "tm:ui";
+import { parts, loaded, load, unload, writePrompt } from "tm:setup";
+
+// Parts: only `base/` is installed until the script loads one.
+const available = await parts();               // folders of the package besides base/
+const installed = (await loaded()).map((p) => p.part); // what earlier runs left
+const pick = await show("parts", {
+  type: "multiselect", prompt: "Which modules should I install?",
+  items: available, initial: installed,
+});
+const chosen = (await pick.done) ?? installed;
+for (const part of installed) if (!chosen.includes(part)) await unload(part);
+for (const part of chosen) await load(part);
+
+// The user, through the ordinary question widgets.
+const exp = await show("experience", { type: "rating", prompt: "How experienced are you?" });
+
+// What they own: the inventory editor, typed by item_types.json.
+const gear = await show("gear", { type: "items", prompt: "List what you own:" });
+
+// The answers go where the agent reads them: the prompt files the system
+// prompt embeds (`{{embed 'profile.md'}}`).
+await writePrompt("profile.md", `# User profile\n\n- Experience: ${await exp.done} of 10\n`);
+const inventory = await gear.done; // the stored items — tm:data.items() reads them later
+```
+
+- **Parts** — `load(part, filter?)` merges a part of the package into the
+  live install and records it (a framework update re-applies the loaded
+  parts); `unload(part, filter?)` takes a load back out. The optional
+  **filter** is a destination-relative glob that loads a *slice* of a
+  part (`rules/*.md` — that path in the prompt store or the sandbox
+  alike; `prompts/rules/*.md` / `agent_files/hypnos/**` — one of them), so
+  a part need not be split into many. Loading a part whole covers its
+  earlier slices; `unload(part)` takes them all. Unloading what is not
+  loaded is an error — check `loaded()` first.
+- **Prompt files** — `listPrompts`, `readPrompt`, `writePrompt`,
+  `appendPrompt`, `editPrompt(path, oldString, newString, { all? })`,
+  `removePrompt` address the **prompt store** the way `tm:fs` addresses
+  the sandbox. Sandbox files (what the agent itself reads and writes,
+  pulled in by `{{include './FILE.md'}}`) still go through `tm:fs`.
+- **Running again** — the script runs after every install and on every
+  "Run setup": `loaded()` opens on what is installed, `writePrompt`
+  replaces a file wholesale (safe to repeat), while `appendPrompt` and
+  `editPrompt` need a guard (test the target first — `oldString` must
+  occur exactly once unless `{ all: true }`).
+
+`validate_files` checks `onboarding.js` like a screen: the `title`-only
+front matter and a body that parses (or typechecks). A complete,
+commented example: `examples/onboarding.js`.
+
+## Item types — `item_types.json` (sandbox root)
+
+The inventory is **typed**, and the framework decides the types. The file
+declares each type's tags (its categories) and the metadata fields that
+describe an item of it:
+
+```json
+{
+  "types": [
+    { "id": "toy", "name": "Toy", "description": "Something you play with.",
+      "tags": ["quiet", "loud"],
+      "metadata": [
+        { "id": "size", "label": "Size", "type": "number", "unit": "cm", "min": 0 },
+        { "id": "color", "label": "Color", "type": "string" },
+        { "id": "favorite", "label": "Favorite", "type": "bool", "default": false } ] },
+    { "id": "plug", "parent": "toy", "tags": ["insertable"],
+      "metadata": [{ "id": "vibrates", "type": "bool", "default": false }] }
+  ]
+}
+```
+
+- An **item** is a `name`, a `description`, a `type`, the `tags` of that
+  type it carries, and a `meta` value per metadata field. Adding one is
+  picking the type and filling in its fields — the app builds the form.
+- A `parent` makes the type **inherit** the parent's tags and fields (a
+  field redefined by the child keeps the parent's slot).
+- Field `type` is `number`, `string` or `bool`; optional `label` (default
+  the id), `unit`, `min`/`max`, `default`, `required`.
+- **`other`** always exists and is never declared: the free-form catch-all
+  (any tags, any key/value `meta`). A framework without the file simply
+  has an untyped inventory.
+- The types drive the `items` widget, the Inventory tab,
+  `tm:data.items()` / `itemTypes()` and the agent's `inventory` builtin
+  (read-only). A broken file is reported, never fatal: what parses is
+  used. Example: `examples/item_types.json`.
+
 ## Store — `store/*.json`
 
 `title` (warned if missing), `price` (int ≥ 0, required), optional
@@ -220,7 +326,10 @@ never executed) or **typechecks as TypeScript** (strict, erasable syntax
 only, against `tm.d.ts` + sandbox siblings), action objects valid (known
 type, roulette rules, exemption scope), references resolve (`script.src`
 exists and lints clean, `task.template` maps to an existing non-goal
-template, `js.src` maps to an existing program). Warnings: unknown keys,
+template, `js.src` maps to an existing program). The sandbox root's
+`onboarding.js` is checked as the setup script (a `title`-only block
+plus a valid body) and `item_types.json` as the item-type vocabulary
+(every bad type or field reported). Warnings: unknown keys,
 on-demand + positive points without explicit `limit`, non-ascending
 `timeouts`, missing store `title`, empty body.
 

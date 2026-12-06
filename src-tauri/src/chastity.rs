@@ -4,7 +4,8 @@
 //!   - the `chastity` bash builtin (agent-facing; supports `info` and
 //!     `unlock` only — the agent may NOT lock the user)
 //!   - dedicated Tauri commands (UI-facing: the user locks via the UI —
-//!     onboarding or a `chastity` feature block's lock gate — and the
+//!     Settings' chastity card, the `lock` widget or a `chastity`
+//!     feature block's lock gate — and the
 //!     feature-block unlock gate releases the lock and reveals the code)
 //!
 //! The agent never sees the file directly — the bash sandbox is mounted
@@ -84,7 +85,8 @@ fn now_rfc3339() -> String {
 ///                                         the agent may call this)
 ///
 /// The agent may NOT lock the user — locking is a user-only action (the
-/// onboarding setup or a `chastity` feature block's lock gate). Note that
+/// Settings, the `lock` widget or a `chastity` feature block's lock
+/// gate). Note that
 /// a bash unlock does NOT reveal the hidden code; only an unlocked-gate
 /// feature block shows it to the user, so pair `chastity unlock` with one
 /// when the user needs their code back.
@@ -168,7 +170,8 @@ impl Builtin for ChastityBuiltin {
         Some(
             "chastity: Read lock state or unlock the user. Subcommands: info, unlock. \
              The agent cannot lock the user — only the user can lock themselves \
-             (onboarding or a chastity lock gate). A bash unlock does not reveal \
+             (Settings, the lock widget or a chastity lock gate). A bash \
+             unlock does not reveal \
              the hidden code; embed a chastity feature block with state: unlocked \
              in a routine/task when the user should get their code back.",
         )
@@ -212,8 +215,8 @@ pub fn get_chastity_state(state: State<'_, crate::AppState>) -> Result<ChastityS
     Ok(ChastityState::load(&state_path(&state)))
 }
 
-/// Lock with a new secret. UI-initiated (onboarding setup or a session's
-/// lock gate). Resets the reveal flag for the fresh code.
+/// Lock with a new secret. UI-initiated (Settings' chastity card, the
+/// `lock` widget or a session's lock gate). Resets the reveal flag for the fresh code.
 #[tauri::command]
 pub fn chastity_lock(
     secret: String,

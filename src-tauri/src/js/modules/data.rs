@@ -9,7 +9,14 @@
 //! export function goalProgress(template: string, opts?: { days?: number }): Promise<{ day: string; count: number; target: number; unit: "count" | "minutes"; status: string }[]>;
 //! export function chastity(): Promise<{ locked: boolean; lockedAt: string | null }>;
 //! export function today(): Promise<{ day: string; balance: number; timeline: …; goals: …; tasks: … }>;
+//! export function items(): Promise<Item[]>;
+//! export function itemTypes(): Promise<ItemType[]>;
 //! ```
+//!
+//! `items`/`itemTypes` read the typed item inventory (`inventory.rs`):
+//! the user's items and the item types the framework declares in
+//! `item_types.json` (children flattened onto their inherited tags and
+//! metadata fields, the implicit `other` type included).
 //!
 //! `vars` is a frozen plain object baked into the run's synthetic module
 //! at start (the same values `build_run_context` computed). `runId`
@@ -38,6 +45,8 @@ pub const EXPORTS: &[&str] = &[
     "goalProgress",
     "chastity",
     "today",
+    "items",
+    "itemTypes",
 ];
 
 pub fn build(
@@ -91,6 +100,8 @@ pub fn build(
                 )?;
                 m.set_export(&JsString::from("chastity"), method(&core.0, ctx, data_chastity))?;
                 m.set_export(&JsString::from("today"), method(&core.0, ctx, data_today))?;
+                m.set_export(&JsString::from("items"), method(&core.0, ctx, data_items))?;
+                m.set_export(&JsString::from("itemTypes"), method(&core.0, ctx, data_item_types))?;
                 Ok(())
             },
             (CoreCapture(core.clone()), vars_obj, run_id_js),
@@ -178,6 +189,14 @@ fn data_chastity(_t: &JsValue, _args: &[JsValue], core: &SharedCore, ctx: &mut C
 
 fn data_today(_t: &JsValue, _args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
     Ok(spawn_op(core, ctx, OpKind::DataToday))
+}
+
+fn data_items(_t: &JsValue, _args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(spawn_op(core, ctx, OpKind::DataItems))
+}
+
+fn data_item_types(_t: &JsValue, _args: &[JsValue], core: &SharedCore, ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(spawn_op(core, ctx, OpKind::DataItemTypes))
 }
 
 /// An optional finite number argument (`points(days?)`).

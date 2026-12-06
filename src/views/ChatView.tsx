@@ -4,8 +4,8 @@
  * Wires the native Rust agent loop to `useChat` through a proxy transport
  * (`lib/agent.ts` → the `agent_run` Tauri command) and renders a streaming
  * message list. The backend owns the loop: settings/provider config, system
- * prompt composition (rebuilt when its inputs change — onboarding answers,
- * framework installs), tool execution, subagents, per-step usage events
+ * prompt composition (rebuilt when its inputs change — framework
+ * installs, the setup script's edits), tool execution, subagents, per-step usage events
  * (the `agent-event` Tauri event, see `lib/agent-events.ts`), and transcript
  * persistence (saved up-front and after every step, so the UI does not
  * double-write it). The UI still mirrors the finished transcript to the
@@ -92,12 +92,11 @@ import {
 import { useSettings } from "@/lib/settings";
 import { playCompletionSound } from "@/lib/completionSound";
 import { createMainAgentTransport } from "@/lib/agent";
-import type { AgentSettings } from "@/lib/types";
+import type { AgentSettings, TierlistPlacement } from "@/lib/types";
 import { useAgentEvents, useSessionUsage, type AgentEvent } from "@/lib/agent-events";
 import { useRenderStore } from "@/lib/renderRegistry";
 import { resolveTaskInstance, type SessionRequest } from "@/lib/v2";
 import { TierlistEditor } from "@/components/TierlistEditor";
-import type { TierlistPlacement } from "@/lib/onboarding";
 import {
   chatEmbedComponents,
   chatEmbedRehypePlugins,
@@ -2278,8 +2277,8 @@ type AskedQuestionOutput =
 
 /**
  * Format an answer for display: strings verbatim, arrays joined, tierlist
- * placements tier by tier — `(tierlist) S: a, b | B: c`, the same shape the
- * onboarding answer file uses.
+ * placements tier by tier — `(tierlist) S: a, b | B: c`, the shape the
+ * `tierlist` widget's done value has.
  */
 function formatAnswer(
   answer: string | number | string[] | Record<string, string[]>,

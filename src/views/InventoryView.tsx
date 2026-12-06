@@ -1,17 +1,20 @@
 /**
- * Inventory view: display + manage items and wishlist (backed by SQLite).
+ * Inventory view: the user's typed items (backed by SQLite).
  *
- * Data lives in `<app_data>/agent_data/inventory.db` (inside the agent
- * sandbox) and is accessed via the `inventory_*` Tauri commands, which
- * route through the bash sandbox's embedded `sqlite` engine.
+ * An item is a name, a description, an item type, the tags of that type
+ * it carries and a value per metadata field. The types are the
+ * framework's (`agent_data/item_types.json`); `other` is the free-form
+ * catch-all. Data lives in `<state_dir>/inventory.db` — outside the
+ * agent sandbox — and is reached only through the `inventory_*` Tauri
+ * commands (src-tauri/src/inventory.rs).
  *
- * Both the user (via this view) and the agent (via the `sqlite` builtin)
- * have full read/write access to both the `items` and `wishlist` tables.
+ * The user edits here through the shared ItemForm; the agent only reads
+ * the inventory (`inventory` builtin, `tm:data.items()`) and adds to it
+ * through the `items` widget. The inventory exports as JSON, and a
+ * backup merges back in — including the CSV an older version exported.
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
   Check,
@@ -21,127 +24,51 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  ShoppingBag,
   Trash2,
   Upload,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { ItemForm } from "@/components/ItemForm";
 import { tauriErrorToString } from "@/lib/types";
 import { logActivity } from "@/lib/activity";
-import { isAndroid } from "@/lib/export";
+import {
+  addItem,
+  exportInventory,
+  fetchItems,
+  fetchItemTypes,
+  formatMetaValue,
+  importInventory,
+  OTHER_TYPE,
+  removeItem,
+  updateItem,
+  type Item,
+  type ItemInput,
+  type ItemType,
+} from "@/lib/inventory";
 
-// ──────────────────────────────────────────────────────────────────────────
-// Types (mirror Rust `InventoryItem` / `WishlistItem` in inventory.rs)
-// ──────────────────────────────────────────────────────────────────────────
-
-interface InventoryItem {
-  id: number;
-  name: string;
-  category: string | null;
-  quantity: number;
-  notes: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-interface WishlistItem {
-  id: number;
-  name: string;
-  category: string | null;
-  priority: string | null;
-  notes: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-/** Result of the backend `inventory_export_csv` command. */
-interface InventoryCsvExportResult {
-  /** Number of data rows written. */
-  files: number;
-  /** Total bytes written. */
-  bytes: number;
-  /** Non-fatal warnings, one per line. */
-  note: string | null;
-}
-
-/** Result of the backend `inventory_import_csv` command. */
-interface InventoryCsvImportResult {
-  items_added: number;
-  items_updated: number;
-  wishlist_added: number;
-  wishlist_updated: number;
-  note: string | null;
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Helpers
-// ──────────────────────────────────────────────────────────────────────────
-
-function priorityBadgeTone(p: string | null): {
-  variant: "default" | "secondary" | "outline";
-  className: string;
-} {
-  switch ((p ?? "").toLowerCase()) {
-    case "high":
-      return {
-        variant: "default",
-        className: "bg-[var(--color-pink-600)] text-white border-transparent",
-      };
-    case "medium":
-      return {
-        variant: "secondary",
-        className:
-          "bg-[var(--color-pink-100)] text-[var(--color-pink-700)] border-transparent",
-      };
-    case "low":
-      return {
-        variant: "outline",
-        className:
-          "text-[var(--color-muted-foreground)] border-[var(--color-border)]",
-      };
-    default:
-      return {
-        variant: "outline",
-        className:
-          "text-[var(--color-muted-foreground)] border-[var(--color-border)]",
-      };
-  }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Component
-// ──────────────────────────────────────────────────────────────────────────
+type FileStatus =
+  | { kind: "ok"; text: string }
+  | { kind: "warn"; text: string }
+  | { kind: "error"; text: string };
 
 export function InventoryView() {
-  const [items, setItems] = useState<InventoryItem[]>([]);
-  const [wishlist, setWishlist] = useState<WishlistItem[]>([]);
-  const [categories, setCategories] = useState<string[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [types, setTypes] = useState<ItemType[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  // CSV im/export state
-  const [csvBusy, setCsvBusy] = useState(false);
-  const [csvStatus, setCsvStatus] = useState<
-    | { kind: "ok"; text: string }
-    | { kind: "error"; text: string }
-    | null
-  >(null);
+  // JSON import/export state
+  const [fileBusy, setFileBusy] = useState(false);
+  const [fileStatus, setFileStatus] = useState<FileStatus | null>(null);
 
   const refresh = useCallback(async () => {
-    setLoading(true);
     setError(null);
     try {
-      const [it, wl, cats] = await Promise.all([
-        invoke<InventoryItem[]>("inventory_list_items"),
-        invoke<WishlistItem[]>("inventory_list_wishlist"),
-        invoke<string[]>("inventory_list_categories"),
-      ]);
+      const [it, ty] = await Promise.all([fetchItems(), fetchItemTypes()]);
       setItems(it);
-      setWishlist(wl);
-      setCategories(cats);
+      setTypes(ty);
     } catch (e) {
       setError(tauriErrorToString(e));
     } finally {
@@ -150,7 +77,7 @@ export function InventoryView() {
   }, []);
 
   useEffect(() => {
-    refresh();
+    void refresh();
   }, [refresh]);
 
   const handleRefresh = useCallback(async () => {
@@ -162,164 +89,87 @@ export function InventoryView() {
     }
   }, [refresh]);
 
-  const addItem = useCallback(
-    async (name: string, category: string, quantity: string, notes: string) => {
-      const item = await invoke<InventoryItem>("inventory_add_item", {
-        name,
-        category: category || null,
-        quantity: quantity ? parseInt(quantity, 10) : null,
-        notes: notes || null,
-      });
+  const handleAdd = useCallback(
+    async (input: ItemInput) => {
+      const item = await addItem(input);
       await logActivity("inventory", "add_item", `#${item.id} ${item.name}`);
       await refresh();
     },
     [refresh],
   );
 
-  const updateItem = useCallback(
-    async (
-      id: number,
-      name: string,
-      category: string,
-      quantity: number,
-      notes: string,
-    ) => {
-      await invoke("inventory_update_item", {
-        id,
-        name,
-        category: category || null,
-        quantity,
-        notes: notes || null,
-      });
-      await logActivity("inventory", "update_item", `#${id} ${name}`);
+  const handleUpdate = useCallback(
+    async (id: number, input: ItemInput) => {
+      await updateItem(id, input);
+      await logActivity("inventory", "update_item", `#${id} ${input.name}`);
       await refresh();
     },
     [refresh],
   );
 
-  const removeItem = useCallback(
+  const handleRemove = useCallback(
     async (id: number) => {
-      await invoke("inventory_remove_item", { id });
+      await removeItem(id);
       await logActivity("inventory", "remove_item", `#${id}`);
       await refresh();
     },
     [refresh],
   );
 
-  const addWishlist = useCallback(
-    async (name: string, category: string, priority: string, notes: string) => {
-      const item = await invoke<WishlistItem>("inventory_add_wishlist_item", {
-        name,
-        category: category || null,
-        priority: priority || null,
-        notes: notes || null,
-      });
-      await logActivity(
-        "inventory",
-        "add_wishlist",
-        `#${item.id} ${item.name}`,
-      );
-      await refresh();
-    },
-    [refresh],
-  );
-
-  const buyWishlistItem = useCallback(
-    async (item: WishlistItem) => {
-      await invoke<InventoryItem>("inventory_add_item", {
-        name: item.name,
-        category: item.category,
-        quantity: 1,
-        notes: item.notes,
-      });
-      await invoke("inventory_remove_wishlist_item", { id: item.id });
-      await logActivity(
-        "inventory",
-        "buy_wishlist",
-        `#${item.id} ${item.name}`,
-      );
-      await refresh();
-    },
-    [refresh],
-  );
-
-  /** Export both tables to a single CSV (type column distinguishes rows). */
-  const exportCsv = useCallback(async () => {
-    setCsvBusy(true);
-    setCsvStatus(null);
+  /** Export the inventory as JSON (a save dialog on desktop, the share
+   *  sheet on Android). */
+  const handleExport = useCallback(async () => {
+    setFileBusy(true);
+    setFileStatus(null);
     try {
-      // Android: skip the save dialog (returns an unusable content:// URI) —
-      // the backend writes to Downloads/train-me/ and shares instead.
-      let target: string | null = null;
-      if (!(await isAndroid())) {
-        target = await saveDialog({
-          defaultPath: "inventory.csv",
-          filters: [{ name: "CSV", extensions: ["csv"] }],
-        });
-        if (!target) return; // user cancelled
-      }
-      const res = await invoke<InventoryCsvExportResult>(
-        "inventory_export_csv",
-        { outPath: target },
-      );
-      await logActivity("inventory", "export_csv", `${res.files} rows`);
-      setCsvStatus({
+      const note = await exportInventory();
+      if (note === undefined) return; // cancelled
+      await logActivity("inventory", "export_json", `${items.length} items`);
+      setFileStatus({
         kind: "ok",
-        text: `Exported ${res.files} row${res.files === 1 ? "" : "s"}.`,
+        text: note ?? `Exported ${items.length} item(s).`,
       });
     } catch (e) {
-      setCsvStatus({ kind: "error", text: tauriErrorToString(e) });
+      setFileStatus({ kind: "error", text: tauriErrorToString(e) });
     } finally {
-      setCsvBusy(false);
+      setFileBusy(false);
     }
-  }, []);
+  }, [items.length]);
 
-  /** Import (upsert) rows from a CSV previously produced by exportCsv. */
-  const importCsv = useCallback(async () => {
-    setCsvBusy(true);
-    setCsvStatus(null);
+  /** Merge a backup in (JSON, or the CSV an older version exported). */
+  const handleImport = useCallback(async () => {
+    setFileBusy(true);
+    setFileStatus(null);
     try {
-      const selected = await openDialog({
-        multiple: false,
-        filters: [{ name: "CSV", extensions: ["csv"] }],
-      });
-      if (!selected) return; // user cancelled
-      const path = typeof selected === "string" ? selected : selected[0];
-      const res = await invoke<InventoryCsvImportResult>(
-        "inventory_import_csv",
-        { path },
-      );
+      const res = await importInventory();
+      if (!res) return; // cancelled
       await logActivity(
         "inventory",
-        "import_csv",
-        `+${res.items_added}~${res.items_updated} items, +${res.wishlist_added}~${res.wishlist_updated} wishlist`,
+        "import",
+        `${res.imported} new, ${res.updated} updated`,
       );
       await refresh();
-      setCsvStatus({
-        kind: "ok",
+      const skipped = res.skipped > 0 ? `, ${res.skipped} skipped` : "";
+      const shown = res.warnings.slice(0, 5).join("\n");
+      const more = res.warnings.length - 5;
+      setFileStatus({
+        kind: res.warnings.length > 0 ? "warn" : "ok",
         text:
-          `Imported ${res.items_added + res.wishlist_added} new + ` +
-          `${res.items_updated + res.wishlist_updated} updated.`,
+          `Imported ${res.imported} new, updated ${res.updated}${skipped}.` +
+          (shown ? `\n${shown}` : "") +
+          (more > 0 ? `\n… and ${more} more` : ""),
       });
     } catch (e) {
-      setCsvStatus({ kind: "error", text: tauriErrorToString(e) });
+      setFileStatus({ kind: "error", text: tauriErrorToString(e) });
     } finally {
-      setCsvBusy(false);
+      setFileBusy(false);
     }
   }, [refresh]);
 
-  const busy = loading || refreshing || csvBusy;
+  const busy = loading || refreshing || fileBusy;
 
   return (
     <div className="flex-1 overflow-y-auto">
-      {/* Shared category autocomplete source: distinct categories already
-          used across items + wishlist, so the category inputs can suggest
-          them while still allowing free-text entry for new categories. */}
-      <datalist id="inventory-categories">
-        {categories.map((c) => (
-          <option key={c} value={c} />
-        ))}
-      </datalist>
       <div className="max-w-5xl mx-auto p-4 sm:p-6 space-y-6">
         <header className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -331,7 +181,8 @@ export function InventoryView() {
                 Inventory
               </h1>
               <p className="text-xs text-[var(--color-muted-foreground)] mt-1">
-                Import/export items & wishlist as CSV.
+                What you own, typed by the framework's item types. Backup
+                and restore as JSON.
               </p>
             </div>
           </div>
@@ -339,33 +190,33 @@ export function InventoryView() {
             <Button
               variant="outline"
               size="sm"
-              onClick={exportCsv}
-              disabled={busy || csvBusy}
+              onClick={() => void handleExport()}
+              disabled={busy}
             >
-              {csvBusy ? (
+              {fileBusy ? (
                 <Loader2 className="animate-spin" />
               ) : (
                 <Download />
               )}
-              <span className="hidden sm:inline">Export CSV</span>
+              <span className="hidden sm:inline">Export</span>
             </Button>
             <Button
               variant="outline"
               size="sm"
-              onClick={importCsv}
-              disabled={busy || csvBusy}
+              onClick={() => void handleImport()}
+              disabled={busy}
             >
-              {csvBusy ? (
+              {fileBusy ? (
                 <Loader2 className="animate-spin" />
               ) : (
                 <Upload />
               )}
-              <span className="hidden sm:inline">Import CSV</span>
+              <span className="hidden sm:inline">Import</span>
             </Button>
             <Button
               variant="outline"
               size="sm"
-              onClick={handleRefresh}
+              onClick={() => void handleRefresh()}
               disabled={busy}
             >
               {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
@@ -374,20 +225,20 @@ export function InventoryView() {
           </div>
         </header>
 
-        {csvStatus && !csvBusy && (
+        {fileStatus && !fileBusy && (
           <div
-            className={`flex items-start gap-2 rounded-lg border p-3 text-sm ${
-              csvStatus.kind === "ok"
+            className={`flex items-start gap-2 rounded-lg border p-3 text-sm whitespace-pre-line ${
+              fileStatus.kind === "ok"
                 ? "border-[var(--color-success)] text-[var(--color-success)]"
-                : "border-[var(--color-danger)] bg-[var(--color-pink-50)] text-[var(--color-danger)]"
+                : "border-[var(--color-warning)] bg-[var(--color-surface-muted)] text-[var(--color-foreground)]"
             }`}
           >
-            {csvStatus.kind === "ok" ? (
+            {fileStatus.kind === "ok" ? (
               <Check size={16} className="mt-0.5 shrink-0" />
             ) : (
               <AlertCircle size={16} className="mt-0.5 shrink-0" />
             )}
-            <span className="break-words">{csvStatus.text}</span>
+            <span className="break-words">{fileStatus.text}</span>
           </div>
         )}
 
@@ -401,28 +252,22 @@ export function InventoryView() {
           </div>
         )}
 
-        {loading && (
+        {loading ? (
           <div className="flex items-center justify-center gap-2 text-sm text-[var(--color-muted-foreground)] py-12">
             <Loader2 size={16} className="animate-spin" />
             Loading…
           </div>
-        )}
-
-        {!loading && (
+        ) : (
           <>
             <ItemsSection
               items={items}
-              onAdd={addItem}
-              onUpdate={updateItem}
-              onRemove={removeItem}
+              types={types}
+              onAdd={handleAdd}
+              onUpdate={handleUpdate}
+              onRemove={handleRemove}
               disabled={busy}
             />
-            <WishlistSection
-              wishlist={wishlist}
-              onAdd={addWishlist}
-              onBuy={buyWishlistItem}
-              disabled={busy}
-            />
+            <TypesLegend types={types} />
           </>
         )}
       </div>
@@ -431,30 +276,21 @@ export function InventoryView() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Items section
+// Items
 // ──────────────────────────────────────────────────────────────────────────
 
 interface ItemsSectionProps {
-  items: InventoryItem[];
-  onAdd: (
-    name: string,
-    category: string,
-    quantity: string,
-    notes: string,
-  ) => Promise<void>;
-  onUpdate: (
-    id: number,
-    name: string,
-    category: string,
-    quantity: number,
-    notes: string,
-  ) => Promise<void>;
+  items: Item[];
+  types: ItemType[];
+  onAdd: (input: ItemInput) => Promise<void>;
+  onUpdate: (id: number, input: ItemInput) => Promise<void>;
   onRemove: (id: number) => Promise<void>;
   disabled: boolean;
 }
 
 function ItemsSection({
   items,
+  types,
   onAdd,
   onUpdate,
   onRemove,
@@ -462,6 +298,28 @@ function ItemsSection({
 }: ItemsSectionProps) {
   const [showAdd, setShowAdd] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
+  /** Type filter: `null` = every type. */
+  const [filter, setFilter] = useState<string | null>(null);
+
+  const shown =
+    filter === null ? items : items.filter((item) => item.type === filter);
+  // Types worth a filter chip: the declared ones plus any type an item
+  // still carries that the framework has since dropped.
+  const dropped = items
+    .map((i) => i.type)
+    .filter((id) => !types.some((t) => t.id === id))
+    .filter((id, i, all) => all.indexOf(id) === i);
+  const filterable = [
+    ...types.filter((t) => t.id !== OTHER_TYPE).map((t) => t.id),
+    ...dropped,
+    OTHER_TYPE,
+  ];
+
+  const remove = async (item: Item) => {
+    if (!window.confirm(`Remove "${item.name}" from the inventory?`)) return;
+    setEditing(null);
+    await onRemove(item.id);
+  };
 
   return (
     <section className="border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)] overflow-hidden">
@@ -469,13 +327,16 @@ function ItemsSection({
         <div className="min-w-0 flex items-baseline gap-2">
           <h2 className="text-base font-semibold">Items</h2>
           <span className="text-xs text-[var(--color-muted-foreground)]">
-            {items.length} {items.length === 1 ? "row" : "rows"}
+            {items.length} {items.length === 1 ? "item" : "items"}
           </span>
         </div>
         <Button
           variant="outline"
           size="sm"
-          onClick={() => setShowAdd((v) => !v)}
+          onClick={() => {
+            setShowAdd((v) => !v);
+            setEditing(null);
+          }}
           disabled={disabled}
         >
           <Plus />
@@ -485,503 +346,299 @@ function ItemsSection({
 
       <div className="p-4 space-y-3">
         {showAdd && (
-          <AddItemForm
-            onCancel={() => setShowAdd(false)}
-            onSubmit={async (n, c, q, no) => {
-              await onAdd(n, c, q, no);
-              setShowAdd(false);
-            }}
-          />
+          <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-background)] p-3">
+            <ItemForm
+              types={types}
+              initial={null}
+              defaultType={filter ?? undefined}
+              submitLabel="Add item"
+              cancelLabel="Cancel"
+              disabled={disabled}
+              onSubmit={async (input) => {
+                await onAdd(input);
+                setShowAdd(false);
+              }}
+              onCancel={() => setShowAdd(false)}
+            />
+          </div>
         )}
 
         {items.length === 0 ? (
           <div className="text-center py-6 text-sm text-[var(--color-muted-foreground)]">
-            No items yet. Click <strong>Add</strong> to create one.
+            Nothing listed yet. Click <strong>Add</strong> — or let the
+            framework's setup ask.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-sm">
-              <thead>
-                <tr>
-                  {["Name", "Category", "Qty", "Notes", ""].map((h) => (
-                    <th
-                      key={h}
-                      className="border-b border-[var(--color-border)] px-3 py-2 text-left font-medium text-[var(--color-muted-foreground)] whitespace-nowrap"
-                    >
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item, ri) => (
-                  <tr
-                    key={item.id}
-                    className={
-                      ri % 2 === 0
-                        ? "bg-transparent"
-                        : "bg-[var(--color-surface-muted)]"
-                    }
-                  >
-                    {editing === item.id ? (
-                      <EditItemRow
-                        item={item}
-                        onCancel={() => setEditing(null)}
-                        onSubmit={async (n, c, q, no) => {
-                          await onUpdate(item.id, n, c, q, no);
-                          setEditing(null);
-                        }}
-                      />
-                    ) : (
-                      <>
-                        <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap font-medium">
-                          {item.name}
-                        </td>
-                        <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap">
-                          {item.category ?? "—"}
-                        </td>
-                        <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap">
-                          {item.quantity}
-                        </td>
-                        <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top max-w-md whitespace-normal">
-                          {item.notes ?? ""}
-                        </td>
-                        <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap">
-                          <div className="flex gap-1">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 w-7 p-0"
-                              onClick={() => setEditing(item.id)}
-                              disabled={disabled}
-                              aria-label="Edit"
-                            >
-                              <Pencil size={14} />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 w-7 p-0 text-[var(--color-danger)] hover:text-[var(--color-danger)]"
-                              onClick={() => onRemove(item.id)}
-                              disabled={disabled}
-                              aria-label="Remove"
-                            >
-                              <Trash2 size={14} />
-                            </Button>
-                          </div>
-                        </td>
-                      </>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </section>
-  );
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Wishlist section
-// ──────────────────────────────────────────────────────────────────────────
-
-interface WishlistSectionProps {
-  wishlist: WishlistItem[];
-  onAdd: (
-    name: string,
-    category: string,
-    priority: string,
-    notes: string,
-  ) => Promise<void>;
-  onBuy: (item: WishlistItem) => Promise<void>;
-  disabled: boolean;
-}
-
-function WishlistSection({
-  wishlist,
-  onAdd,
-  onBuy,
-  disabled,
-}: WishlistSectionProps) {
-  const [showAdd, setShowAdd] = useState(false);
-
-  return (
-    <section className="border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)] overflow-hidden">
-      <header className="flex items-baseline justify-between gap-3 px-5 py-3 border-b border-[var(--color-border)] bg-[var(--color-pink-50)]">
-        <div className="min-w-0 flex items-baseline gap-2">
-          <h2 className="text-base font-semibold flex items-center gap-2">
-            <ShoppingBag size={14} />
-            Wishlist
-          </h2>
-          <span className="text-xs text-[var(--color-muted-foreground)]">
-            {wishlist.length} {wishlist.length === 1 ? "row" : "rows"}
-          </span>
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => setShowAdd((v) => !v)}
-          disabled={disabled}
-        >
-          <Plus />
-          Add
-        </Button>
-      </header>
-
-      <div className="p-4 space-y-3">
-        {showAdd && (
-          <AddWishlistForm
-            onCancel={() => setShowAdd(false)}
-            onSubmit={async (n, c, p, no) => {
-              await onAdd(n, c, p, no);
-              setShowAdd(false);
-            }}
-          />
-        )}
-
-        {wishlist.length === 0 ? (
-          <div className="text-center py-6 text-sm text-[var(--color-muted-foreground)]">
-            No wishlist items yet. Click <strong>Add</strong> to create one.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-sm">
-              <thead>
-                <tr>
-                  {["Name", "Category", "Priority", "Notes", ""].map((h) => (
-                    <th
-                      key={h}
-                      className="border-b border-[var(--color-border)] px-3 py-2 text-left font-medium text-[var(--color-muted-foreground)] whitespace-nowrap"
-                    >
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {wishlist.map((item, ri) => (
-                  <tr
-                    key={item.id}
-                    className={
-                      ri % 2 === 0
-                        ? "bg-transparent"
-                        : "bg-[var(--color-surface-muted)]"
-                    }
-                  >
-                    <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap font-medium">
-                      {item.name}
-                    </td>
-                    <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap">
-                      {item.category ?? "\u2014"}
-                    </td>
-                    <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap">
-                      <Badge {...priorityBadgeTone(item.priority)}>
-                        {item.priority ?? "\u2014"}
-                      </Badge>
-                    </td>
-                    <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top max-w-md whitespace-normal">
-                      {item.notes ?? ""}
-                    </td>
-                    <td className="border-b border-[var(--color-border)] px-3 py-1.5 align-top whitespace-nowrap">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7"
-                        onClick={() => onBuy(item)}
-                        disabled={disabled}
+          <>
+            {filterable.length > 1 && (
+              <div className="flex flex-wrap gap-1.5">
+                <FilterChip
+                  label="All"
+                  on={filter === null}
+                  onClick={() => setFilter(null)}
+                />
+                {filterable.map((id) => {
+                  const type = types.find((t) => t.id === id);
+                  return (
+                    <FilterChip
+                      key={id}
+                      label={type?.name ?? `${id} (removed type)`}
+                      on={filter === id}
+                      onClick={() => setFilter((f) => (f === id ? null : id))}
+                    />
+                  );
+                })}
+              </div>
+            )}
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-sm">
+                <thead>
+                  <tr>
+                    {["Item", "Type", "Tags", "Details", ""].map((h, i) => (
+                      <th
+                        key={i}
+                        className="border-b border-[var(--color-border)] px-3 py-2 text-left font-medium text-[var(--color-muted-foreground)] whitespace-nowrap"
                       >
-                        <Check size={14} />
-                        Bought
-                      </Button>
-                    </td>
+                        {h}
+                      </th>
+                    ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {shown.map((item, ri) => {
+                    const type = types.find((t) => t.id === item.type);
+                    const meta = metaEntries(item, types);
+                    const zebra =
+                      ri % 2 === 0
+                        ? "bg-transparent"
+                        : "bg-[var(--color-surface-muted)]";
+                    return (
+                      <tr key={item.id} className={zebra}>
+                        {editing === item.id ? (
+                          <td
+                            colSpan={5}
+                            className="border-b border-[var(--color-border)] px-3 py-3"
+                          >
+                            <ItemForm
+                              types={types}
+                              initial={item}
+                              submitLabel="Save"
+                              cancelLabel="Cancel"
+                              disabled={disabled}
+                              onSubmit={async (input) => {
+                                await onUpdate(item.id, input);
+                                setEditing(null);
+                              }}
+                              onCancel={() => setEditing(null)}
+                            />
+                          </td>
+                        ) : (
+                          <>
+                            <td className="border-b border-[var(--color-border)] px-3 py-2 align-top">
+                              <div className="font-medium">{item.name}</div>
+                              {item.description && (
+                                <div className="max-w-xs text-xs text-[var(--color-muted-foreground)] whitespace-normal">
+                                  {item.description}
+                                </div>
+                              )}
+                            </td>
+                            <td className="border-b border-[var(--color-border)] px-3 py-2 align-top whitespace-nowrap">
+                              <Badge variant="secondary">
+                                {type?.name ?? `${item.type} (removed type)`}
+                              </Badge>
+                            </td>
+                            <td className="border-b border-[var(--color-border)] px-3 py-2 align-top">
+                              <div className="flex flex-wrap gap-1">
+                                {item.tags.length === 0 ? (
+                                  <span className="text-[var(--color-muted-foreground)]">
+                                    —
+                                  </span>
+                                ) : (
+                                  item.tags.map((tag) => (
+                                    <span
+                                      key={tag}
+                                      className="rounded-full border border-[var(--color-border)] px-2 py-0.5 text-xs"
+                                    >
+                                      {tag}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            </td>
+                            <td className="border-b border-[var(--color-border)] px-3 py-2 align-top">
+                              <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                                {meta.length === 0 ? (
+                                  <span className="text-[var(--color-muted-foreground)]">
+                                    —
+                                  </span>
+                                ) : (
+                                  meta.map(([key, entry]) => (
+                                    <span key={key} className="whitespace-nowrap">
+                                      <span className="text-[var(--color-muted-foreground)]">
+                                        {entry.label}
+                                      </span>{" "}
+                                      {entry.value}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            </td>
+                            <td className="border-b border-[var(--color-border)] px-3 py-2 align-top whitespace-nowrap">
+                              <div className="flex gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 w-7 p-0"
+                                  onClick={() => {
+                                    setEditing(item.id);
+                                    setShowAdd(false);
+                                  }}
+                                  disabled={disabled}
+                                  aria-label="Edit"
+                                >
+                                  <Pencil size={14} />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 w-7 p-0 text-[var(--color-danger)] hover:text-[var(--color-danger)]"
+                                  onClick={() => void remove(item)}
+                                  disabled={disabled}
+                                  aria-label="Remove"
+                                >
+                                  <Trash2 size={14} />
+                                </Button>
+                              </div>
+                            </td>
+                          </>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {shown.length === 0 && (
+              <p className="text-center text-xs text-[var(--color-muted-foreground)]">
+                No items of this type.
+              </p>
+            )}
+          </>
         )}
       </div>
     </section>
   );
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Inline forms
-// ──────────────────────────────────────────────────────────────────────────
-
-interface AddItemFormProps {
-  onCancel: () => void;
-  onSubmit: (
-    name: string,
-    category: string,
-    quantity: string,
-    notes: string,
-  ) => Promise<void>;
-}
-
-function AddItemForm({ onCancel, onSubmit }: AddItemFormProps) {
-  const [name, setName] = useState("");
-  const [category, setCategory] = useState("");
-  const [quantity, setQuantity] = useState("1");
-  const [notes, setNotes] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-
-  const submit = async () => {
-    if (!name.trim()) {
-      setErr("Name is required.");
-      return;
-    }
-    setBusy(true);
-    setErr(null);
-    try {
-      await onSubmit(
-        name.trim(),
-        category.trim(),
-        quantity.trim(),
-        notes.trim(),
-      );
-    } catch (e) {
-      setErr(tauriErrorToString(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="border border-dashed border-[var(--color-border)] rounded-md p-3 space-y-2 bg-[var(--color-surface-muted)]">
-      <div className="grid grid-cols-1 sm:grid-cols-[2fr_1fr_0.5fr] gap-2">
-        <Input
-          placeholder="Name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          disabled={busy}
-          autoFocus
-        />
-        <CategoryInput
-          listId="inventory-categories"
-          value={category}
-          onChange={setCategory}
-          disabled={busy}
-        />
-        <Input
-          placeholder="Qty"
-          value={quantity}
-          onChange={(e) => setQuantity(e.target.value)}
-          disabled={busy}
-          inputMode="numeric"
-        />
-      </div>
-      <Input
-        placeholder="Notes (optional)"
-        value={notes}
-        onChange={(e) => setNotes(e.target.value)}
-        disabled={busy}
-      />
-      {err && <div className="text-xs text-[var(--color-danger)]">{err}</div>}
-      <div className="flex gap-2 justify-end">
-        <Button variant="outline" size="sm" onClick={onCancel} disabled={busy}>
-          Cancel
-        </Button>
-        <Button size="sm" onClick={submit} disabled={busy}>
-          {busy ? <Loader2 className="animate-spin" /> : null}
-          Save
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-interface EditItemRowProps {
-  item: InventoryItem;
-  onCancel: () => void;
-  onSubmit: (
-    name: string,
-    category: string,
-    quantity: number,
-    notes: string,
-  ) => Promise<void>;
-}
-
-function EditItemRow({ item, onCancel, onSubmit }: EditItemRowProps) {
-  const [name, setName] = useState(item.name);
-  const [category, setCategory] = useState(item.category ?? "");
-  const [quantity, setQuantity] = useState(item.quantity.toString());
-  const [notes, setNotes] = useState(item.notes ?? "");
-  const [busy, setBusy] = useState(false);
-
-  const submit = async () => {
-    setBusy(true);
-    try {
-      await onSubmit(
-        name.trim() || item.name,
-        category.trim(),
-        Math.max(0, parseInt(quantity, 10) || 0),
-        notes.trim(),
-      );
-    } catch {
-      // surface via state if needed
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <td colSpan={5} className="bg-[var(--color-surface-muted)] p-2">
-      <div className="grid grid-cols-1 sm:grid-cols-[2fr_1fr_0.5fr] gap-2 mb-2">
-        <Input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          disabled={busy}
-          placeholder="Name"
-        />
-        <CategoryInput
-          listId="inventory-categories"
-          value={category}
-          onChange={setCategory}
-          disabled={busy}
-        />
-        <Input
-          value={quantity}
-          onChange={(e) => setQuantity(e.target.value)}
-          disabled={busy}
-          placeholder="Qty"
-          inputMode="numeric"
-        />
-      </div>
-      <Input
-        value={notes}
-        onChange={(e) => setNotes(e.target.value)}
-        disabled={busy}
-        placeholder="Notes"
-        className="mb-2"
-      />
-      <div className="flex gap-2 justify-end">
-        <Button variant="outline" size="sm" onClick={onCancel} disabled={busy}>
-          Cancel
-        </Button>
-        <Button size="sm" onClick={submit} disabled={busy}>
-          {busy ? <Loader2 className="animate-spin" /> : null}
-          Save
-        </Button>
-      </div>
-    </td>
-  );
-}
-
-interface AddWishlistFormProps {
-  onCancel: () => void;
-  onSubmit: (
-    name: string,
-    category: string,
-    priority: string,
-    notes: string,
-  ) => Promise<void>;
-}
-
-function AddWishlistForm({ onCancel, onSubmit }: AddWishlistFormProps) {
-  const [name, setName] = useState("");
-  const [category, setCategory] = useState("");
-  const [priority, setPriority] = useState("");
-  const [notes, setNotes] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-
-  const submit = async () => {
-    if (!name.trim()) {
-      setErr("Name is required.");
-      return;
-    }
-    setBusy(true);
-    setErr(null);
-    try {
-      await onSubmit(
-        name.trim(),
-        category.trim(),
-        priority.trim(),
-        notes.trim(),
-      );
-    } catch (e) {
-      setErr(tauriErrorToString(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="border border-dashed border-[var(--color-border)] rounded-md p-3 space-y-2 bg-[var(--color-surface-muted)]">
-      <div className="grid grid-cols-1 sm:grid-cols-[2fr_1fr_1fr] gap-2">
-        <Input
-          placeholder="Name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          disabled={busy}
-          autoFocus
-        />
-        <CategoryInput
-          listId="inventory-categories"
-          value={category}
-          onChange={setCategory}
-          disabled={busy}
-        />
-        <Input
-          placeholder="Priority (low/medium/high)"
-          value={priority}
-          onChange={(e) => setPriority(e.target.value)}
-          disabled={busy}
-        />
-      </div>
-      <Input
-        placeholder="Notes (optional)"
-        value={notes}
-        onChange={(e) => setNotes(e.target.value)}
-        disabled={busy}
-      />
-      {err && <div className="text-xs text-[var(--color-danger)]">{err}</div>}
-      <div className="flex gap-2 justify-end">
-        <Button variant="outline" size="sm" onClick={onCancel} disabled={busy}>
-          Cancel
-        </Button>
-        <Button size="sm" onClick={submit} disabled={busy}>
-          {busy ? <Loader2 className="animate-spin" /> : null}
-          Save
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Category autocomplete input
-// ──────────────────────────────────────────────────────────────────────────
-
-/**
- * A text input for the inventory category, backed by a shared `<datalist>`
- * (id `inventory-categories`) that's rendered once at the view root. The
- * datalist lets the browser autocomplete from previously-used categories
- * (distinct values across both `items` and `wishlist`); the field stays a
- * free-text input so new categories can still be typed.
- */
-function CategoryInput({
-  listId,
-  value,
-  onChange,
-  disabled,
+function FilterChip({
+  label,
+  on,
+  onClick,
 }: {
-  listId: string;
-  value: string;
-  onChange: (v: string) => void;
-  disabled?: boolean;
+  label: string;
+  on: boolean;
+  onClick: () => void;
 }) {
   return (
-    <Input
-      list={listId}
-      placeholder="Category (optional)"
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      disabled={disabled}
-    />
+    <button
+      type="button"
+      aria-pressed={on}
+      onClick={onClick}
+      className={[
+        "rounded-full border px-2.5 py-0.5 text-xs transition-colors",
+        on
+          ? "border-[var(--color-pink-400)] bg-[var(--color-pink-50)] text-[var(--color-pink-700)]"
+          : "border-[var(--color-border)] text-[var(--color-muted-foreground)] hover:bg-[var(--color-pink-50)]",
+      ].join(" ")}
+    >
+      {label}
+    </button>
+  );
+}
+
+/** An item's metadata as `(key, {label, value})` — in its type's field
+ *  order where the type is known. */
+function metaEntries(
+  item: Item,
+  types: ItemType[],
+): [string, { label: string; value: string }][] {
+  const type = types.find((t) => t.id === item.type);
+  if (!type || type.id === OTHER_TYPE) {
+    return Object.entries(item.meta).map(([key, value]) => [
+      key,
+      { label: `${key}:`, value: String(value) },
+    ]);
+  }
+  return type.metadata
+    .filter((field) => {
+      const v = item.meta[field.id];
+      return v !== undefined && v !== null && v !== "";
+    })
+    .map((field) => [
+      field.id,
+      {
+        label: `${field.label}:`,
+        value: formatMetaValue(field, item.meta[field.id]),
+      },
+    ]);
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Types legend
+// ──────────────────────────────────────────────────────────────────────────
+
+/** What the framework's item types are — each one's tags and fields.
+ *  Collapsed: reference, not a workflow. */
+function TypesLegend({ types }: { types: ItemType[] }) {
+  const declared = types.filter((t) => t.id !== OTHER_TYPE);
+  if (declared.length === 0) return null;
+
+  return (
+    <details className="border border-[var(--color-border)] rounded-lg bg-[var(--color-surface)]">
+      <summary className="cursor-pointer select-none px-5 py-3 text-sm font-medium">
+        Item types{" "}
+        <span className="text-xs font-normal text-[var(--color-muted-foreground)]">
+          {declared.length} declared by the framework
+        </span>
+      </summary>
+      <div className="space-y-3 border-t border-[var(--color-border)] p-4">
+        {declared.map((type) => (
+          <div key={type.id} className="text-sm">
+            <div className="font-medium">
+              {type.name}
+              {type.parent && (
+                <span className="ml-2 text-xs font-normal text-[var(--color-muted-foreground)]">
+                  a kind of{" "}
+                  {types.find((t) => t.id === type.parent)?.name ?? type.parent}
+                </span>
+              )}
+            </div>
+            {type.description && (
+              <p className="text-xs text-[var(--color-muted-foreground)]">
+                {type.description}
+              </p>
+            )}
+            <p className="text-xs text-[var(--color-muted-foreground)]">
+              Tags: {type.tags.length > 0 ? type.tags.join(", ") : "—"}
+              {type.metadata.length > 0 && (
+                <>
+                  {" · "}
+                  {type.metadata
+                    .map(
+                      (f) =>
+                        `${f.label} (${f.type}${f.unit ? ` ${f.unit}` : ""}${f.required ? ", required" : ""})`,
+                    )
+                    .join(", ")}
+                </>
+              )}
+            </p>
+          </div>
+        ))}
+        <p className="text-xs text-[var(--color-muted-foreground)]">
+          Every item also fits <strong>Other</strong> — untyped, with free
+          tags and details.
+        </p>
+      </div>
+    </details>
   );
 }

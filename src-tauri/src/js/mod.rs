@@ -17,6 +17,11 @@
 //! `tm_teardown_run` (teardown without an engine fail — navigation) and
 //! `tm_audio_control` (the chrome strip's pause/resume/stop route
 //! through Rust so `end` settles).
+//!
+//! Run kinds: routine and task sessions, programs (`js/*`), screens
+//! (`screens/*`), and the framework's ONBOARDING script (`onboarding.js`
+//! at the sandbox root — started by `crate::setup` after the base install,
+//! always attached, the only kind that may import `tm:setup`).
 
 pub mod audio;
 pub mod builtin;
@@ -42,7 +47,10 @@ use ops::{
     AudioCtl, AudioEventKind, OpRequest, RuntimeEnv, RunKind, RunMode, RunShared, Snapshot,
     WorkerMsg,
 };
-pub use ops::{AudioCtl as TmAudioCtl, RunMode as TmRunMode};
+pub use ops::{
+    AudioCtl as TmAudioCtl, LoadedPart as TmLoadedPart, RunMode as TmRunMode,
+    SetupEnv as TmSetupEnv,
+};
 pub use worker::{SettleInfo, SettleOutcome};
 
 /// Everything a run context needs to start.
@@ -61,6 +69,10 @@ pub struct StartSpec {
     pub mode: RunMode,
     /// 1-based file line of the body's first line (error remap).
     pub body_first_line: usize,
+    /// The `tm:setup` backing — `Some` for the framework's onboarding
+    /// script ONLY (`RunKind::Onboarding`); every other starter passes
+    /// `None`, which makes `tm:setup` unimportable in that run.
+    pub setup: Option<Arc<ops::SetupEnv>>,
 }
 
 /// A live run as the registry holds it.
@@ -167,6 +179,7 @@ impl Runtime {
             self.inner.op_tx.clone(),
             worker_tx.clone(),
             gen,
+            spec.setup,
         );
 
         let worker_spec = worker::WorkerSpec {
@@ -211,6 +224,16 @@ impl Runtime {
                     // longer arrive dies with the run, not with the
                     // process.
                     pending_starts().lock().remove(&run_id_cleanup);
+                    // An onboarding run rewrites the prompt store
+                    // (`tm:setup`): whatever it wrote is live now, so the
+                    // webview rebuilds its cached system prompt — also
+                    // when the view hosting the run is already gone.
+                    if shared_cleanup.kind == RunKind::Onboarding {
+                        if let RunMode::Attached(app) = &shared_cleanup.mode {
+                            use tauri::Emitter;
+                            let _ = app.emit(crate::PROMPT_INPUTS_CHANGED, ());
+                        }
+                    }
                 }
                 // The run's `tm:db` connections die with it (natural
                 // settle and consumed teardown; `give_up_blocking` calls

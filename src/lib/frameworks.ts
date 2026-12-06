@@ -1,23 +1,29 @@
 /**
- * Framework staging + install helpers, shared by onboarding and Settings.
+ * Framework staging, install and setup helpers, shared by onboarding and
+ * Settings.
  *
  * A framework is a ZIP with the layout:
  *
- *   manifest.json   (identity + version + merge globs)
- *   config.json     (optional: install-time option groups → parts)
- *   base/{prompts,agent_files}/
- *   <part>/{prompts,agent_files}/
+ *   manifest.json                 (identity + version + merge globs)
+ *   base/{prompts,agent_files}/   (always installed)
+ *   base/agent_files/onboarding.js|.ts   (optional: the setup script)
+ *   <part>/{prompts,agent_files}/ (loaded by the setup script)
  *
- * The app installs in two phases so the user can configure the framework
- * before anything is written:
+ * The app installs the base, then hands the rest to the framework's own
+ * onboarding script: it asks the user whatever it wants through the
+ * ordinary widgets, loads the parts they chose (`tm:setup.load`), and
+ * writes the answers into prompt files. So the flow is:
  *
- *   1. stage — download/extract/parse the framework (no writes to live dirs).
- *   2. install — merge base + selected parts into prompts/ + agent_data/.
+ *   1. stage    — download/extract/validate the framework (no writes to
+ *                 the live data folders).
+ *   2. install  — merge the base (plus the parts an earlier setup loaded,
+ *                 on an update) into prompts/ + agent_data/, and keep the
+ *                 package for the setup script.
+ *   3. setup    — when the install result says `setup`, start the script
+ *                 and host it on a Stage.
  *
- * This module wraps the Tauri commands for both phases plus the update-
- * channel check and the installed-framework queries. It replaces the old
- * `packages.ts` (which folded both frameworks and specialisations into one
- * one-shot import).
+ * This module wraps the Tauri commands for all three plus the
+ * update-channel check and the installed-framework queries.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -33,59 +39,22 @@ export interface FrameworkManifest {
   version: string;
 }
 
-// ── config.json (option groups → parts) ───────────────────────────────────
-
-/** A single selectable choice within an option group. */
-export interface FrameworkChoice {
-  id: string;
-  label: string;
-  description: string;
-  /** Part folder merged into the install when this choice is active. */
+/** One part the setup script loaded beyond `base/`, and the glob its
+ *  copy was narrowed to (`null`/absent for a whole part). */
+export interface LoadedPart {
   part: string;
+  filter?: string | null;
 }
 
-/**
- * An option group. `single` = radio (exactly one choice); `multiple` =
- * checkbox (zero or more). Tagged union keyed on `type`.
- */
-export type FrameworkOptionGroup =
-  | {
-      type: "single";
-      id: string;
-      title: string;
-      description: string;
-      default: string;
-      choices: FrameworkChoice[];
-    }
-  | {
-      type: "multiple";
-      id: string;
-      title: string;
-      description: string;
-      default: string[];
-      choices: FrameworkChoice[];
-    };
+// ── Staging / install / setup result shapes ───────────────────────────────
 
-/** Parsed `config.json`. Missing file → `{ options: [] }`. */
-export interface FrameworkConfig {
-  options: FrameworkOptionGroup[];
-}
-
-/**
- * The user's choices, keyed by group id.
- * - `single` group → a choice-id string.
- * - `multiple` group → an array of choice-ids.
- */
-export type FrameworkChoices = Record<string, string | string[]>;
-
-// ── Staging / install result shapes ───────────────────────────────────────
-
-/** A framework parsed and held in the staging area, ready to configure. */
+/** A framework parsed and held in the staging area, ready to install. */
 export interface StagedFramework {
   manifest: FrameworkManifest;
-  config: FrameworkConfig;
   /** Update-channel URL this was staged from ("" for a local-ZIP stage). */
   sourceUrl: string;
+  /** The package ships an onboarding script: setup follows the install. */
+  hasSetup: boolean;
 }
 
 /** Result returned by the install command. */
@@ -101,6 +70,9 @@ export interface ImportResult {
   removed: number;
   pruned: number;
   updated: boolean;
+  /** The installed framework ships an onboarding script — run it
+   *  (`startSetupScript`) to finish the setup. */
+  setup: boolean;
   note: string | null;
 }
 
@@ -113,8 +85,15 @@ export interface InstalledFramework {
   installed_at: string;
   /** Update-channel URL this framework was installed from ("" if local). */
   source_url: string;
-  /** The config.json choices made at install time (loose JSON object). */
-  choices: Record<string, unknown>;
+  /** The parts the setup script loaded beyond the base. */
+  parts: LoadedPart[];
+}
+
+/** What `start_setup_script` returns — the run to host on a Stage. */
+export interface SetupStart {
+  run_id: string;
+  title: string;
+  kind: string;
 }
 
 // ── Update channel ────────────────────────────────────────────────────────
@@ -180,8 +159,9 @@ export async function fetchFrameworkInfo(
 /**
  * Stage a framework from an update-channel index URL. Fetches the index,
  * downloads + verifies the ZIP (streaming progress to `onProgress`), and
- * extracts + parses it into the staging area. No writes to the live data
- * folders. Throws on network / parse errors (callers surface the message).
+ * extracts + validates it into the staging area. No writes to the live
+ * data folders. Throws on network / validation errors (callers surface
+ * the message).
  */
 export async function stageFromUrl(
   url: string,
@@ -210,9 +190,8 @@ export async function stageFromFile(): Promise<StagedFramework | null> {
 }
 
 /**
- * Re-read the currently staged framework (manifest + config + source url), or
- * `null` if nothing is staged. Lets the UI re-enter the options step without
- * re-downloading.
+ * Re-read the currently staged framework, or `null` if nothing is staged
+ * (lets the UI resume an interrupted install without re-downloading).
  */
 export async function getStaged(): Promise<StagedFramework | null> {
   try {
@@ -225,19 +204,38 @@ export async function getStaged(): Promise<StagedFramework | null> {
 // ── Install / discard commands ────────────────────────────────────────────
 
 /**
- * Install the currently staged framework with the given choices. Runs the
- * cleanup + merge pipeline and writes the installed record. Clears the
- * staging area on success. Returns the import result.
+ * Install the currently staged framework: the base lands (plus the parts
+ * an earlier setup loaded, on an update) and the package is kept for the
+ * setup script. Returns the import result — its `setup` says whether the
+ * onboarding script should run next.
  */
-export async function installStaged(
-  choices: FrameworkChoices,
-): Promise<ImportResult> {
-  return invoke<ImportResult>("install_staged_framework", { choices });
+export async function installStaged(): Promise<ImportResult> {
+  return invoke<ImportResult>("install_staged_framework");
 }
 
 /** Discard anything currently staged. */
 export async function discardStaged(): Promise<void> {
   await invoke("discard_staged_framework");
+}
+
+// ── Setup script ──────────────────────────────────────────────────────────
+
+/**
+ * Start the installed framework's onboarding script (`onboarding.js` at
+ * the sandbox root). The returned run id hosts a Stage like any other
+ * script; the run settles on its own when the script exits.
+ */
+export function startSetupScript(): Promise<SetupStart> {
+  return invoke<SetupStart>("start_setup_script");
+}
+
+/** Whether the installed framework ships an onboarding script. */
+export async function setupScriptAvailable(): Promise<boolean> {
+  try {
+    return await invoke<boolean>("setup_script_available");
+  } catch {
+    return false;
+  }
 }
 
 // ── Installed-framework queries ───────────────────────────────────────────
@@ -291,52 +289,18 @@ export function summarizeImportResult(r: ImportResult): {
   return { main: parts.join(" "), detail: r.note };
 }
 
+/** The parts a framework has loaded, as a short human list (`rules,
+ *  hypnos (hard/**)`) — empty string when there are none. */
+export function summarizeParts(parts: LoadedPart[]): string {
+  return parts
+    .map((p) => (p.filter ? `${p.part} (${p.filter})` : p.part))
+    .join(", ");
+}
+
 /** Format a byte count as a human-readable string. */
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-// ── Choices helpers ───────────────────────────────────────────────────────
-
-/**
- * Build a default choices object from a config (each group's declared
- * default). Used to pre-fill the options screen the first time it's shown.
- */
-export function defaultChoices(config: FrameworkConfig): FrameworkChoices {
-  const out: FrameworkChoices = {};
-  for (const g of config.options) {
-    out[g.id] = g.type === "single" ? g.default : [...g.default];
-  }
-  return out;
-}
-
-/**
- * Merge a saved choices set into a config, dropping choices that are no
- * longer valid in the current config (e.g. an option the author removed in
- * a new version). Missing options fall back to their declared default.
- * Used when installing an update with the user's previous choices.
- */
-export function reconcileChoices(
-  config: FrameworkConfig,
-  saved: FrameworkChoices | null,
-): FrameworkChoices {
-  const out: FrameworkChoices = {};
-  for (const g of config.options) {
-    const prev = saved?.[g.id];
-    if (g.type === "single") {
-      const validIds = new Set(g.choices.map((c) => c.id));
-      const s = typeof prev === "string" && validIds.has(prev) ? prev : g.default;
-      out[g.id] = s;
-    } else {
-      const validIds = new Set(g.choices.map((c) => c.id));
-      const arr = Array.isArray(prev)
-        ? prev.filter((c) => typeof c === "string" && validIds.has(c))
-        : [];
-      out[g.id] = arr.length > 0 || !g.default.length ? arr : [...g.default];
-    }
-  }
-  return out;
 }

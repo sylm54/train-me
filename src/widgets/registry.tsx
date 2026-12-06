@@ -10,18 +10,24 @@
 
 import type { ComponentType } from "react";
 import { BeatmeterWidget } from "@/widgets/beatmeter";
+import { BoolGridWidget } from "@/widgets/boolgrid";
 import { ButtonsWidget } from "@/widgets/buttons";
 import { ChartWidget } from "@/widgets/chart";
 import { ChecklistWidget } from "@/widgets/checklist";
 import { InputWidget } from "@/widgets/input";
+import { ItemsWidget } from "@/widgets/items";
 import { LockWidget } from "@/widgets/lock";
 import { MediaWidget } from "@/widgets/media";
+import { MultiselectWidget } from "@/widgets/multiselect";
+import { RankingWidget } from "@/widgets/ranking";
+import { RatingWidget } from "@/widgets/rating";
 import { ProgressWidget } from "@/widgets/progress";
 import { SliderWidget } from "@/widgets/slider";
 import { StackWidget } from "@/widgets/stack";
 import { StatWidget } from "@/widgets/stat";
 import { TextWidget } from "@/widgets/text";
 import { TierlistWidget } from "@/widgets/tierlist";
+import { TierGridWidget } from "@/widgets/tiergrid";
 import { TimerWidget } from "@/widgets/timer";
 import { VoiceWidget } from "@/widgets/voice";
 
@@ -102,3 +108,10 @@ defineWidget("stack", { component: StackWidget });
 defineWidget("progress", { component: ProgressWidget });
 defineWidget("stat", { component: StatWidget });
 defineWidget("chart", { component: ChartWidget });
+// The question widgets beyond buttons/input/tierlist, and the inventory editor.
+defineWidget("multiselect", { component: MultiselectWidget });
+defineWidget("rating", { component: RatingWidget });
+defineWidget("ranking", { component: RankingWidget });
+defineWidget("tiergrid", { component: TierGridWidget });
+defineWidget("boolgrid", { component: BoolGridWidget });
+defineWidget("items", { component: ItemsWidget });

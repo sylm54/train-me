@@ -24,6 +24,12 @@ what the engine and your scripts recorded.
 - `screens/*.js|.ts` — stay-mounted UI surfaces the user opens; never
   resolve, torn down on navigation, record nothing.
 - `store/*.json` — point-priced rewards, optionally stocked/restocked.
+- `onboarding.js` (sandbox root) — the framework's setup script: it
+  runs right after a framework is installed and again from Settings'
+  "Run setup". It loads the optional parts (`tm:setup`), asks the user
+  through the widgets, and writes the answers into prompt files.
+- `item_types.json` (sandbox root) — the typed inventory vocabulary:
+  the item types, their tags and metadata fields.
 - anywhere (e.g. `hypnos/*.xml`) — TTS audio scripts, played by bodies
   (`tm:audio`) and `script` actions, pre-rendered in the background.
 
@@ -46,12 +52,14 @@ text is the card label.
 ## Data you can inspect
 
 - bash builtins: `points` (balance), `chastity` (lock status/unlock),
-  `inventory` (items + wishlist), `redgifs` (visual source vocabulary),
+  `inventory` (typed items, read-only), `redgifs` (visual source vocabulary),
   `js` (run a `js/*` program and wait for it — agent-only),
   `sqlite` (query `activity.db` read-only).
 - From a script body, the `tm:` modules: `tm:data` (points series,
-  occurrence/goal history, lock state, the Today view), `tm:fs`/`tm:db`
-  (your own files and SQLite), `tm:agent` (`wake`, `decide`).
+  occurrence/goal history, lock state, the Today view, the inventory),
+  `tm:fs`/`tm:db` (your own files and SQLite), `tm:agent` (`wake`,
+  `decide`), and — in the onboarding script only — `tm:setup` (load
+  parts, edit prompt files).
 - `activity.db` — SQLite log of everything the engine and scripts
   recorded.
 
@@ -75,4 +83,5 @@ text is the card label.
 | Voice practice widgets (analyzers, targets, scoring) | `docs/internal/voice-training.md` |
 | Chastity gates and the lock lifecycle | `docs/internal/chastity.md` |
 | File/SQLite rules, points/inventory/chastity commands, activity.db schema | `docs/internal/data.md` |
+| Packaging a framework (layout, manifest, the setup script, updates) | `FRAMEWORKS.md` in the train-me repo |
 | TTS XML tag reference for audio scripts | `docs/internal/tts-tags.md` |

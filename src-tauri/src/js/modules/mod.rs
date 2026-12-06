@@ -2,13 +2,15 @@
 //! as synthetic modules whose initializers `set_export` native functions
 //! (`src-tauri/src/js/modules/*`). The loader recognizes exactly the
 //! bare specifiers `tm:ui`, `tm:audio`, `tm:fs`, `tm:db`, `tm:data`,
-//! `tm:agent`; anything else is a load error naming the known set.
+//! `tm:agent`, and — on onboarding runs only — `tm:setup`; anything else
+//! is a load error naming the known set.
 
 pub mod agent;
 pub mod audio;
 pub mod data;
 pub mod db;
 pub mod fs;
+pub mod setup;
 pub mod ui;
 
 use boa_engine::module::SyntheticModuleInitializer;

@@ -11,9 +11,20 @@ description: Agent data access, the `points` and `inventory` bash builtins, chas
 
 ## Inventory (`inventory` bash builtin)
 
-- `inventory items` / `inventory items <id>` — read-only list of owned items.
-- `inventory wishlist` — list; `inventory wishlist add <name> [category] [priority] [notes...]` / `inventory wishlist remove <id>` — full read/write.
-- The user manages items via the UI.
+- `inventory items` / `inventory items <id>` — every owned item / one item.
+- `inventory types` / `inventory types <id>` — the item types the framework
+  declares / one of them.
+- **Read-only.** Items are the user's: they add, change and remove them —
+  through the `items` widget a script shows, or the Inventory tab. The
+  agent only reads.
+- An item is a `name`, a `description`, a `type`, the `tags` of that type
+  it carries, and a `meta` value per metadata field of the type. The types
+  come from the framework's `item_types.json` (sandbox root): each declares
+  its tags, its metadata fields (`number`, `string` or `bool`, with an
+  optional unit, range, default and `required`), and optionally a `parent`
+  type it inherits both from. `other` always exists and is free-form — any
+  tags, any key/value `meta`.
+- From a script body: `items()` and `itemTypes()` from `tm:data`.
 
 ## Chastity (`chastity` bash builtin)
 
