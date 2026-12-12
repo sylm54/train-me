@@ -2116,3 +2116,45 @@ fn start_screen_rejects_bad_paths_grammar_and_headless() {
     assert!(err.contains("no headless screen"), "{err}");
     assert_eq!(rt.live_run_count(), 0, "refused open leaves no run context behind");
 }
+
+// ── Settle guarantee ────────────────────────────────────────────────────────
+
+/// A worker that never reported its end (engine error, panic) is reported
+/// by the thread owner — once, and never for a run that already settled
+/// or whose id a replacement took over.
+#[test]
+fn unreported_settle_is_emitted_once_and_only_when_owed() {
+    use std::sync::atomic::Ordering;
+    let fresh = || {
+        let (op_tx, _op_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (worker_tx, _worker_rx) = std::sync::mpsc::channel();
+        super::ops::RunShared::new(
+            "program:owed:1".into(),
+            RunKind::Program,
+            "owed".into(),
+            PathBuf::new(),
+            PathBuf::new(),
+            RunMode::Headless,
+            op_tx,
+            worker_tx,
+            1,
+            None,
+        )
+    };
+    let shared = fresh();
+    assert!(super::worker::settle_unreported(&shared, "program:owed:1", "engine died"));
+    // Reported now — a second report would settle the view twice.
+    assert!(!super::worker::settle_unreported(&shared, "program:owed:1", "again"));
+    assert!(shared.settled_emitted.load(Ordering::Relaxed));
+
+    // A settle the worker already sent (or give-up's pre-mark).
+    let shared = fresh();
+    shared.settled_emitted.store(true, Ordering::Relaxed);
+    assert!(!super::worker::settle_unreported(&shared, "program:owed:1", "late"));
+
+    // A superseded run: the id belongs to its replacement.
+    let shared = fresh();
+    shared.superseded.store(true, Ordering::Relaxed);
+    assert!(!super::worker::settle_unreported(&shared, "program:owed:1", "late"));
+    assert!(!shared.settled_emitted.load(Ordering::Relaxed));
+}

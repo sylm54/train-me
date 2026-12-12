@@ -40,15 +40,24 @@ export function Stage({ runId, className }: StageProps) {
     renderer?.getVersion ?? (() => 0),
   );
   const records = renderer?.getAll() ?? [];
+  const attachError = renderer?.getAttachError() ?? null;
 
   return (
     <div className={cn("relative min-h-0 min-w-0 overflow-y-auto", className)}>
       {records.length === 0 || !renderer ? (
-        <div className="grid h-full place-items-center rounded-xl border border-dashed border-[var(--color-border)]">
-          <span className="text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
-            Stage
-          </span>
-        </div>
+        attachError ? (
+          // The run is live but neither snapshot answered: say why rather
+          // than sit on an empty placeholder (the renderer keeps retrying).
+          <div className="grid h-full place-items-center rounded-xl border border-dashed border-[var(--color-danger)] p-4 text-center text-xs text-[var(--color-danger)]">
+            <span>This run could not be loaded: {attachError}</span>
+          </div>
+        ) : (
+          <div className="grid h-full place-items-center rounded-xl border border-dashed border-[var(--color-border)]">
+            <span className="text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
+              Stage
+            </span>
+          </div>
+        )
       ) : (
         <div className="mx-auto flex w-full max-w-2xl flex-col items-stretch gap-4">
           {records.map((record) => (

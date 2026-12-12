@@ -428,7 +428,7 @@ added. Area E needs no new boa crates; rusqlite is already a dependency
 | `tm-widget-op` | `{ run_id, seq, op: "add"\|"patch"\|"remove", id, record? }` | widget tree ops; `record = { id, type, props, state }` (Rust-validated); `patch` is the merged new props |
 | `tm-audio-op` | `{ run_id, seq, op, handle, src?, args? }` | `prepare`, `play`, `pause`, `resume`, `stop`, `setVolume`, `setSpeed`, `seek`, `loopZone`, **`prepareDone`** (as-built addition — clears the audio chrome row) — driven by the webview audio manager |
 | `tm-widget-request` | `{ run_id, widget_id, op: "save", name, req_id }` | script-initiated widget round-trip (voice save) |
-| `tm-run-settled` | `{ run_id, ok, reason?, lines, balance }` | run finished/failed/abandoned. As-built addition: `lines`/`balance` ride the settle event so the session view renders its outcome screen without a second invoke |
+| `tm-run-settled` | `{ run_id, ok, reason?, lines, balance }` | run finished/failed/abandoned. As-built addition: `lines`/`balance` ride the settle event so the session view renders its outcome screen without a second invoke. Exactly once per run, whatever way the worker ends: one that dies without reporting (engine error, panic) is reported by the thread owner (`worker::settle_unreported`) — a mounted view is never left waiting |
 | `v2-notify` | `{ title, body }` | `notify()` — reused as-is (NoticeToasts already fronts it) |
 
 Ordering, as built — **two streams, only one of them ordered.** `seq` is
@@ -451,7 +451,14 @@ worst case a transiently mis-ordered control op.
 
 `seq`'s safe job today is de-overlapping attach on the *widget* stream:
 the renderer takes the snapshot's `seq` and drops live events with
-`seq <= last` (`runRenderer.ts:145` — events racing the snapshot reply).
+`seq <= last` (`RunRenderer.apply` — events racing the snapshot reply).
+The inverse race is closed too: an op the live listener applied *while*
+a snapshot was in flight postdates that snapshot (seq order is the
+worker's), so the re-seed replays it instead of wiping it — before, a
+widget shown in that window vanished for good. A refused attach (the
+worker not reaching its loop inside the 2 s, a run already gone) is
+retried with backoff while a view is mounted, and its reason surfaces on
+the Stage (`getAttachError`) instead of an empty placeholder.
 That guard is only sound because the widget stream has one emitting
 thread; a *forward* gap (3 → 7) is an emitter bug, not something
 renderers paper over — no resync path exists or is planned.

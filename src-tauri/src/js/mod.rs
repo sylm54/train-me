@@ -18,6 +18,11 @@
 //! `tm_audio_control` (the chrome strip's pause/resume/stop route
 //! through Rust so `end` settles).
 //!
+//! Whatever way a worker ends, its run settles exactly once on the wire:
+//! one that dies without reporting (engine error, panic) is reported by
+//! the thread owner (`worker::settle_unreported`) — a mounted view is
+//! never left waiting on a run that already left.
+//!
 //! Run kinds: routine and task sessions, programs (`js/*`), screens
 //! (`screens/*`), and the framework's ONBOARDING script (`onboarding.js`
 //! at the sandbox root — started by `crate::setup` after the base install,
@@ -243,7 +248,18 @@ impl Runtime {
                 // leaves the replacement's pool alone.
                 ops::drop_run_dbs(&run_id_cleanup, shared_cleanup.gen);
                 if let Ok(info) = &result {
+                    // A panic is caught by `run_worker` as a Failure that
+                    // never got its `tm-run-settled` (the body had left
+                    // the reporting path) — the view still gets its
+                    // answer.
+                    if let SettleOutcome::Failure(reason) = &info.outcome {
+                        worker::settle_unreported(&shared_cleanup, &run_id_cleanup, reason);
+                    }
                     worker::publish_settle(&shared_cleanup, info.clone());
+                } else if let Err(reason) = &result {
+                    // The engine itself failed (init, job queue): no body
+                    // ever ran to report it.
+                    worker::settle_unreported(&shared_cleanup, &run_id_cleanup, reason);
                 }
                 result
             })

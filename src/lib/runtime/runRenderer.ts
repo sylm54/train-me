@@ -6,7 +6,9 @@
  * `tm_attach_run` snapshot on first subscribe (late attach: session
  * open, screen navigation, program overlay). The Stage renders whatever
  * the store holds; nothing here validates — Rust validated every record
- * before it crossed.
+ * before it crossed. A refused attach is retried with backoff, and while
+ * it keeps failing its reason is readable (`getAttachError`) — an empty
+ * Stage is never left without a say.
  *
  * Widget components report back through the invoke commands
  * (`tm_widget_event` / `tm_widget_state` / `tm_widget_done`), and the
@@ -58,6 +60,10 @@ interface WidgetRequestEvent {
   req_id: number;
 }
 
+/** Backoff before each extra attach attempt once both snapshots of a
+ * pass were refused (see `RunRenderer.wire`). */
+const ATTACH_RETRY_DELAYS = [500, 1000, 2000];
+
 export class RunRenderer {
   private records = new Map<string, WidgetRecord>();
   private order: string[] = [];
@@ -67,6 +73,15 @@ export class RunRenderer {
   private seq = 0;
   private unlisteners: UnlistenFn[] = [];
   private refCount = 0;
+  /** Live ops applied while a snapshot is in flight — they postdate it. */
+  private racing: WidgetOpEvent[] = [];
+  private attaching = false;
+  /** The last refused attach and how many refused in a row — readable
+   * through `getAttachError` once both snapshots of a pass refused. */
+  private attachError: string | null = null;
+  private attachFailures = 0;
+  /** The current `wire` pass — a disposed one stops retrying. */
+  private wirePass = 0;
 
   constructor(readonly runId: string) {}
 
@@ -84,6 +99,11 @@ export class RunRenderer {
   };
 
   getVersion = (): number => this.version;
+
+  /** Why the run could not be attached — null until both snapshots of a
+   * pass refused, and again once one lands. */
+  getAttachError = (): string | null =>
+    this.attachFailures >= 2 ? this.attachError : null;
 
   /** Live records in creation order. */
   getAll(): WidgetRecord[] {
@@ -104,6 +124,7 @@ export class RunRenderer {
   private wire(): void {
     if (this.unlisteners.length > 0 || this.wired) return;
     this.wired = true;
+    const pass = ++this.wirePass;
     void (async () => {
       this.unlisteners.push(
         await listen<WidgetOpEvent>("tm-widget-op", (e) => {
@@ -123,16 +144,35 @@ export class RunRenderer {
       // that raced the first snapshot is guaranteed to be IN the second.
       await this.attach();
       await this.attach();
+      // Both snapshots refused (a worker slow to reach its loop, a run
+      // that already left): ask again with backoff while somebody is
+      // watching. Until one lands the reason stays readable
+      // (`getAttachError`) — a stage that cannot fill itself says why
+      // instead of sitting on an empty placeholder.
+      for (const delay of ATTACH_RETRY_DELAYS) {
+        if (this.attachError === null || pass !== this.wirePass || this.refCount === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (pass !== this.wirePass || this.refCount === 0) break;
+        await this.attach();
+      }
     })();
   }
 
   /** Fetch and apply one attach snapshot. */
   private async attach(): Promise<void> {
+    // A dispose mid-flight (quick unmount) retires the pass: a snapshot
+    // that outlived it lands on nobody's state.
+    const pass = this.wirePass;
+    this.attaching = true;
     try {
       const snap = await invoke<{
         seq: number;
         records: { id: string; type: string; props: Record<string, unknown>; state: Record<string, unknown> }[];
       }>("tm_attach_run", { runId: this.runId });
+      if (pass !== this.wirePass) return;
+      this.attaching = false;
+      const racing = this.racing;
+      this.racing = [];
       this.seq = snap.seq;
       this.records.clear();
       this.order = [];
@@ -140,10 +180,23 @@ export class RunRenderer {
         this.records.set(r.id, { id: r.id, type: r.type, props: r.props, state: r.state });
         this.order.push(r.id);
       }
+      // Ops the live listener applied meanwhile were emitted AFTER this
+      // snapshot was taken (seq order is the worker's): the re-seed above
+      // dropped them, so they are replayed. Older ones the snapshot
+      // already reflects fail `apply`'s seq check on their own.
+      for (const op of racing) this.apply(op);
+      this.attachError = null;
+      this.attachFailures = 0;
       this.bump();
-    } catch {
-      // The run may have settled between mount and attach; the
-      // settle event handles the transition.
+    } catch (e) {
+      if (pass !== this.wirePass) return;
+      this.attaching = false;
+      this.racing = [];
+      // The run may have settled between mount and attach; the settle
+      // event handles the transition. If none does, `wire` asks again.
+      this.attachError = e instanceof Error ? e.message : String(e);
+      this.attachFailures++;
+      this.bump();
     }
   }
 
@@ -152,6 +205,7 @@ export class RunRenderer {
   private apply(op: WidgetOpEvent): void {
     if (op.seq <= this.seq) return;
     this.seq = op.seq;
+    if (this.attaching) this.racing.push(op);
     switch (op.op) {
       case "add":
       case "patch": {
@@ -207,6 +261,9 @@ export class RunRenderer {
     for (const un of this.unlisteners) un();
     this.unlisteners = [];
     this.wired = false;
+    this.wirePass++;
+    this.attaching = false;
+    this.racing = [];
     // A run renderer is reused across Stage re-mounts; keep records so a
     // quick navigation back doesn't flash empty — the next subscribe
     // re-attaches and re-syncs from the snapshot anyway.

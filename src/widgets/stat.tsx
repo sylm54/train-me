@@ -9,6 +9,7 @@
  * Props arrive Rust-validated (`js/widgets.rs`).
  */
 
+import { useEffect } from "react";
 import type { WidgetComponentProps } from "@/widgets/registry";
 
 export interface StatRow {
@@ -24,7 +25,14 @@ export interface StatWidgetProps {
 
 export function StatWidget({
   props,
+  control,
 }: WidgetComponentProps<StatWidgetProps>) {
+  // The completion the header promises: a script parked on `await w.done`
+  // never moves again without it.
+  useEffect(() => {
+    control.complete(true);
+  }, [control]);
+
   return (
     <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-background)] p-4">
       {props.title !== undefined && (

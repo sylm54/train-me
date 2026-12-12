@@ -152,6 +152,34 @@ pub(super) fn publish_settle(shared: &Arc<RunShared>, info: SettleInfo) {
     std::sync::Condvar::notify_all(&shared.settle_cv);
 }
 
+/// The settle a worker that could not report its own end owes its view.
+/// Every exit the body drives reports itself through `emit_settled`
+/// (success, failure, teardown); the two that cannot are an engine-level
+/// error (`run_worker_inner`'s `?` returns) and a panic — either would
+/// leave a mounted Stage empty for good, with nothing to say. Reports
+/// `false` when a settle already went out (or the run was superseded, so
+/// the id belongs to its replacement).
+pub(super) fn settle_unreported(shared: &RunShared, run_id: &str, reason: &str) -> bool {
+    use std::sync::atomic::Ordering;
+    if shared.superseded.load(Ordering::Relaxed) {
+        return false;
+    }
+    if shared.settled_emitted.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    shared.emit(
+        "tm-run-settled",
+        serde_json::json!({
+            "run_id": run_id,
+            "ok": false,
+            "reason": reason,
+            "lines": [],
+            "balance": null,
+        }),
+    );
+    true
+}
+
 fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_string()
