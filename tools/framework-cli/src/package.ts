@@ -15,7 +15,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSy
 import { join, resolve } from "path";
 
 const EXCLUDE = new Set([
-  "dist", ".git", ".dev", ".github", ".agents", "tools", "node_modules",
+  "dist", ".git", ".dev", ".github", ".agents", ".claude", "tools", "node_modules",
   "README.md", "AGENTS.md", "skills-lock.json",
   // Repo tooling manifests/lockfiles — never framework content.
   "package.json", "package-lock.json", "bun.lock", "bun.lockb",
