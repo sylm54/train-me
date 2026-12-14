@@ -204,6 +204,20 @@ tsr_jsstring = "=0.4.0"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 env_logger = "0.11"
 
+# Mobile-only JS-engine override: boa 0.22's default `JsValueInner` is
+# NaN-boxed — heap pointers are stored in the low 48 bits of a f64, and any
+# pointer with bits outside that box panics at runtime ("this platform is
+# not compatible with a nan-boxed `JsValueInner`"). Android ARM64 hands out
+# top-byte-tagged pointers (e.g. 0xB400007D1B960000), so the first tagged
+# heap value killed the whole script runtime — onboarding (tm:setup) died
+# with exactly that panic. `jsvalue-enum` switches mobile builds to the
+# enum-based inner representation (the fix boa's own panic message
+# prescribes); desktop keeps the 8-byte NaN box, whose plain addresses
+# never trip the mask. Cargo unions the features of this declaration with
+# the one above, so this only ADDS `jsvalue-enum` on mobile targets.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+boa_engine = { version = "0.22.0", default-features = false, features = ["annex-b", "jsvalue-enum"] }
+
 [dev-dependencies]
 tempfile = "3"
 # audio_server router tests: drive the axum Router with `oneshot` and read
